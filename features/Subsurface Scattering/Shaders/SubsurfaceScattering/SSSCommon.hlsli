@@ -24,7 +24,7 @@ cbuffer PerFrameSSS : register(b1)
 	float SSSS_FOVY;
 	uint BurleySamples;
 	uint ScatterMode;
-	uint pad;
+	uint MaxHistoryFrames;  // temporal Burley: accumulation cap, 0 when history is invalid
 };
 
 uint SSSDecodeProfile(float encodedProfile)

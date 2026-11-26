@@ -42,6 +42,8 @@ void Skin::LoadSettings(json& a_json)
 		number("WetFadeTime", next.WetFadeTime, 0, 50);
 		number("StartSweat", next.StartSweat, 0, 1);
 		number("FullSweat", next.FullSweat, 0, 1);
+		next.EnableWrinkles = a_json.value("EnableWrinkles", next.EnableWrinkles);
+		number("WrinkleStrength", next.WrinkleStrength, 0, 3);
 		if (a_json.contains("WetParams")) {
 			next.WetParams = a_json.at("WetParams").get<float4>();
 			const auto& w = next.WetParams;
@@ -66,7 +68,8 @@ void Skin::SaveSettings(json& a_json)
 	a_json = { { "EnableSkin", settings.EnableSkin }, { "DefaultProfile", profile },
 		{ "DetailTexture", settings.DetailTexture }, { "MaterialOutputFolder", settings.MaterialOutputFolder },
 		{ "ExtraSkinWetness", settings.ExtraSkinWetness }, { "WetFadeTime", settings.WetFadeTime },
-		{ "StartSweat", settings.StartSweat }, { "FullSweat", settings.FullSweat }, { "WetParams", settings.WetParams } };
+		{ "StartSweat", settings.StartSweat }, { "FullSweat", settings.FullSweat }, { "WetParams", settings.WetParams },
+		{ "EnableWrinkles", settings.EnableWrinkles }, { "WrinkleStrength", settings.WrinkleStrength } };
 }
 
 void Skin::RestoreDefaultSettings()
@@ -105,6 +108,14 @@ void Skin::DrawSettings()
 	if (Util::Button(T("feature.skin.reload_skin_resources", "Reload skin resources")))
 		ReloadResources();
 	DrawGlobalSettings();
+	ImGui::Checkbox(T("feature.skin.enable_wrinkles", "Expression wrinkles"), &settings.EnableWrinkles);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T("feature.skin.enable_wrinkles_tooltip", "Turns the surface normals of heads with model-space normal maps to follow facial expressions. Each head type is prepared once, in the background, from its expression morphs."));
+	}
+	{
+		auto disabled = Util::DisableGuard(!settings.EnableWrinkles);
+		ImGui::SliderFloat(T("feature.skin.wrinkle_strength", "Wrinkle strength"), &settings.WrinkleStrength, 0, 3, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+	}
 	if (changed)
 		Invalidate();
 }
@@ -116,6 +127,36 @@ void Skin::DrawDebugSection()
 		return;
 
 	std::lock_guard lock(mutex);
+
+	ImGui::Checkbox(T("feature.skin.debug_face_weights", "Show face weights"), &debugExpressionWeights);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T("feature.skin.debug_face_weights_tooltip", "Tints heads by facial animation: red for brows, green for mouth, blue for eyes. Not saved."));
+	}
+	if (ImGui::TreeNode(T("feature.skin.debug_player_face_weights", "Player face weights (left / right)"))) {
+		const auto& w = playerFaceWeights;
+		ImGui::Text(T("feature.skin.debug_face_brows", "Brow raise %.2f / %.2f  Brow furrow %.2f / %.2f"), w.browRaiseLeft, w.browRaiseRight, w.browFurrowLeft, w.browFurrowRight);
+		ImGui::Text(T("feature.skin.debug_face_eyes", "Squint %.2f / %.2f  Blink %.2f / %.2f"), w.squintLeft, w.squintRight, w.blinkLeft, w.blinkRight);
+		ImGui::Text(T("feature.skin.debug_face_mouth", "Smile %.2f  Snarl %.2f  Shout %.2f  Sad %.2f"), w.smile, w.snarl, w.shout, w.sad);
+		ImGui::Text(T("feature.skin.debug_face_speech", "Strongest lip-sync shape %.2f"), *std::max_element(std::begin(w.phonemes), std::end(w.phonemes)));
+		ImGui::TreePop();
+	}
+
+	ImGui::Checkbox(T("feature.skin.debug_wrinkle_normals", "Show wrinkle normal change"), &debugWrinkleNormals);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T("feature.skin.debug_wrinkle_normals_tooltip", "Shows how far the current expression turns each head normal. Black means no change. Not saved."));
+	}
+	if (ImGui::TreeNode(T("feature.skin.debug_wrinkle_maps", "Wrinkle maps"))) {
+		for (const auto& map : SkinWrinkles::Entries()) {
+			if (!map->done)
+				ImGui::Text(T("feature.skin.debug_wrinkle_map_baking", "%s: baking"), map->path.c_str());
+			else if (!map->valid)
+				ImGui::Text(T("feature.skin.debug_wrinkle_map_failed", "%s: not available, see the log"), map->path.c_str());
+			else
+				ImGui::Text(T("feature.skin.debug_wrinkle_map_ready", "%s: %u vertices, %u layers missing"), map->path.c_str(), map->vertexCount, map->missingLayers);
+		}
+		ImGui::TreePop();
+	}
+
 	const auto entry = textures.find(settings.DetailTexture);
 	if (entry == textures.end() || !entry->second->resource.view)
 		return;

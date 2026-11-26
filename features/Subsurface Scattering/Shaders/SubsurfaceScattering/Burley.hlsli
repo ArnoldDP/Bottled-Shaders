@@ -49,14 +49,11 @@ float3 GetScalingFactor(float3 albedo)
 	return 3.5f + 100.f * pow(abs(value), 4);
 }
 
-float4 BurleyNormalizedSS(uint2 DTid, float2 texCoord, float sssAmount, uint profile, float4 originalSceneColor)
+// Scattered irradiance for one SSS pixel: linear, albedo already removed by the prepass.
+// Noise is randomised per pixel and per frame, so it averages out under temporal accumulation.
+float3 BurleyScatter(uint2 DTid, float2 texCoord, float sssAmount, uint profile, float centerDepth)
 {
-	float centerDepth = SharedData::GetScreenDepth(DepthTexture[DTid].x);
-
 	float4 centerColor = ColorTexture[DTid];
-	if (sssAmount == 0 || centerDepth <= 0) {
-		return originalSceneColor;
-	}
 
 	float4 surfaceAlbedoSample = AlbedoTexture[DTid];
 	float3 surfaceAlbedo = SSSDecodeAlbedo(surfaceAlbedoSample.xyz);
@@ -136,7 +133,18 @@ float4 BurleyNormalizedSS(uint2 DTid, float2 texCoord, float sssAmount, uint pro
 	}
 
 	colorSum *= any(weightSum == 0.0f) ? 0.0f : (1.0f / weightSum);
-	colorSum = lerp(colorSum, originalIrradiance, saturate(centerWeight));
+	return lerp(colorSum, originalIrradiance, saturate(centerWeight));
+}
+
+float4 BurleyNormalizedSS(uint2 DTid, float2 texCoord, float sssAmount, uint profile, float4 originalSceneColor)
+{
+	float centerDepth = SharedData::GetScreenDepth(DepthTexture[DTid].x);
+	if (sssAmount == 0 || centerDepth <= 0) {
+		return originalSceneColor;
+	}
+
+	float3 colorSum = BurleyScatter(DTid, texCoord, sssAmount, profile, centerDepth);
+	float3 surfaceAlbedo = SSSDecodeAlbedo(AlbedoTexture[DTid].xyz);
 
 	float3 color = SSSApplyAlbedo(colorSum, ColorManagement::SceneToLinear(originalSceneColor.rgb), surfaceAlbedo, SSS_SCATTER_MODE_POST);
 	color = ColorManagement::LinearToScene(color);

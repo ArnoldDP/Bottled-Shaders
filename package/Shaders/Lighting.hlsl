@@ -263,13 +263,20 @@ VS_OUTPUT main(VS_INPUT input)
 
 #	if defined(SKINNED)
 	float3x3 boneRSMatrix = Skinned::GetBoneRSMatrix(Bones, actualIndices, input.BoneWeights);
+	boneRSMatrix = mul(boneRSMatrix, Skinned::DeformRotation(input.Position.w));  // OTouch: soft-body skin turns its normals (identity without OTouch)
 #	endif
 
 #	if !defined(MODELSPACENORMALS)
-	float3x3 tbn = float3x3(
-		float3(input.Position.w, input.Normal.w * 2 - 1, input.Bitangent.w * 2 - 1),
-		input.Bitangent.xyz * 2.0.xxx + -1.0.xxx,
-		input.Normal.xyz * 2.0.xxx + -1.0.xxx);
+	float3 tbnAxis1 = input.Bitangent.xyz * 2.0.xxx + -1.0.xxx;
+	float3 tbnAxis2 = input.Normal.xyz * 2.0.xxx + -1.0.xxx;
+	float2 tbnAxis0YZ = float2(input.Normal.w * 2 - 1, input.Bitangent.w * 2 - 1);
+#		if defined(SKINNED)
+	// OTouch: a soft-body vertex has a turn in Position.w, so its x is rebuilt (unchanged without OTouch)
+	float tbnAxis0X = Skinned::DeformSafeTangentX(input.Position.w, tbnAxis0YZ, tbnAxis1, tbnAxis2);
+#		else
+	float tbnAxis0X = input.Position.w;
+#		endif
+	float3x3 tbn = float3x3(float3(tbnAxis0X, tbnAxis0YZ), tbnAxis1, tbnAxis2);
 	float3x3 tbnTr = transpose(tbn);
 
 #		if defined(SKINNED)
@@ -1990,6 +1997,17 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 	uint numLights = min(7, uint(NumLightNumShadowLight.x));
 	uint numShadowLights = min(4, uint(NumLightNumShadowLight.y));
+
+#	if defined(CS_SKIN_SHADING) && defined(MODELSPACENORMALS) && defined(SKINNED)
+	// Expression wrinkles: turn the model-space normal the way the current expression turns the surface.
+	// The sculpted normal map stays the base, so scars and veins keep their detail.
+	float3 skinWrinkleDelta = 0;
+	[branch] if (skinEnabled && Skin::skinWrinkleParams.x > 0.0f)
+	{
+		skinWrinkleDelta = Skin::WrinkleNormalDelta(uv, SampNormalSampler);
+		normal.xyz = normalize(normal.xyz + skinWrinkleDelta);
+	}
+#	endif
 
 #	if defined(MODELSPACENORMALS) && !defined(SKINNED)
 	float3 worldNormal = normal.xyz;
@@ -3925,6 +3943,18 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	psout.MotionVectors.zw = float2(0.0, psout.Diffuse.w);
 	psout.Specular = float4(specularColor, psout.Diffuse.w);
 	psout.Albedo = float4(outputAlbedo, psout.Diffuse.w);
+
+#		if defined(SKIN) && defined(CS_SKIN_SHADING)
+	// Advanced Skin debug view: replace head shading with the actor's face weights
+	if (skinEnabled && Skin::skinDebugParams.x > 0.5f) {
+		psout.Diffuse.xyz = Skin::FaceWeightsDebugColor();
+#			if defined(MODELSPACENORMALS) && defined(SKINNED)
+		if (Skin::skinDebugParams.x > 1.5f)
+			psout.Diffuse.xyz = saturate(abs(skinWrinkleDelta) * 4.0f);
+#			endif
+		psout.Specular.xyz = 0;
+	}
+#		endif
 
 #		if defined(WETNESS_EFFECTS)
 	indirectLobeWeights.specular += wetnessReflectance;

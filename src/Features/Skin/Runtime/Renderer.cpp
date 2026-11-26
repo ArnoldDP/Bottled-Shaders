@@ -211,6 +211,13 @@ Skin::GeometryEntry& Skin::Observe(RE::BSGeometry* a_geometry, RE::BSShaderPrope
 		entry.activeKey.clear();
 		entry.head = SkinSurfaces::IsHead(a_geometry);
 		entry.thickness = SkinSurfaces::HasThickness(a_property);
+		entry.wrinkles = nullptr;
+		entry.vertexCount = 0;
+		if (entry.head && a_property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kModelSpaceNormals)) {
+			if (auto* shape = a_geometry->AsTriShape())
+				entry.vertexCount = shape->GetTrishapeRuntimeData().vertexCount;
+			entry.wrinkles = SkinWrinkles::Request(actor);
+		}
 		entry.ready = false;
 	}
 	return entry;
@@ -328,6 +335,80 @@ Skin::SkinData Skin::GetCommonBufferData()
 	return MakeData(Resolve({}, settings.DefaultProfile), false);
 }
 
+Skin::FaceWeights Skin::GetFaceWeights(RE::BSGeometry* a_geometry)
+{
+	auto* userData = a_geometry ? a_geometry->GetUserData() : nullptr;
+	if (!userData || !userData->IsActor())
+		return {};
+
+	const uint32_t formID = userData->formID;
+	const uint32_t currentFrame = globals::state->frameCount;
+	if (actorFaceWeightsMap.size() > 1024) {
+		std::erase_if(actorFaceWeightsMap, [currentFrame](const auto& entry) {
+			return currentFrame - entry.second.frameCount > 1;
+		});
+	}
+	auto [it, inserted] = actorFaceWeightsMap.try_emplace(formID);
+	auto& cached = it->second;
+	if (!inserted && cached.frameCount == currentFrame)
+		return cached.weights;
+	cached.frameCount = currentFrame;
+	cached.weights = {};
+
+	auto* animation = static_cast<RE::Actor*>(userData)->GetFaceGenAnimationData();
+	if (!animation)
+		return cached.weights;
+
+	using Keyframe = RE::BSFaceGenKeyframeMultiple;
+	FaceWeights weights;
+	{
+		// The game thread animates these values; the lock is the one the engine itself takes.
+		RE::BSSpinLockGuard locker(animation->lock);
+		const auto read = [](const Keyframe& a_keyframe, uint32_t a_index) {
+			if (!a_keyframe.values || a_index >= a_keyframe.count)
+				return 0.0f;
+			const float value = a_keyframe.values[a_index];
+			return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.0f;
+		};
+		const auto expression = [&](uint32_t a_index) { return read(animation->expression3, a_index); };
+		const auto modifier = [&](uint32_t a_index) { return read(animation->modifier3, a_index); };
+		const auto phoneme = [&](uint32_t a_index) { return read(animation->phoneme3, a_index); };
+
+		const float anger = std::max({ expression(Keyframe::DialogueAnger), expression(Keyframe::MoodAnger), expression(Keyframe::CombatAnger) });
+		const float fear = std::max(expression(Keyframe::DialogueFear), expression(Keyframe::MoodFear));
+		const float happy = std::max(expression(Keyframe::DialogueHappy), expression(Keyframe::MoodHappy));
+		const float sad = std::max(expression(Keyframe::DialogueSad), expression(Keyframe::MoodSad));
+		const float surprise = std::max(expression(Keyframe::DialogueSurprise), expression(Keyframe::MoodSurprise));
+		const float puzzled = std::max(expression(Keyframe::DialoguePuzzled), expression(Keyframe::MoodPuzzled));
+		const float disgusted = std::max(expression(Keyframe::DialogueDisgusted), expression(Keyframe::MoodDisgusted));
+		const float shout = expression(Keyframe::CombatShout);
+
+		// Expressions without a layer of their own borrow the nearest one, on both sides.
+		const float raise = std::max(surprise, fear);
+		const float furrow = std::max(anger, puzzled * 0.5f);
+		weights.browRaiseLeft = std::max(modifier(Keyframe::BrowUpLeft), raise);
+		weights.browRaiseRight = std::max(modifier(Keyframe::BrowUpRight), raise);
+		weights.browFurrowLeft = std::max({ modifier(Keyframe::BrowDownLeft), modifier(Keyframe::BrowInLeft), furrow });
+		weights.browFurrowRight = std::max({ modifier(Keyframe::BrowDownRight), modifier(Keyframe::BrowInRight), furrow });
+		// The smile layer is baked from the happy expression itself, eyes included.
+		weights.squintLeft = modifier(Keyframe::SquintLeft);
+		weights.squintRight = modifier(Keyframe::SquintRight);
+		weights.blinkLeft = modifier(Keyframe::BlinkLeft);
+		weights.blinkRight = modifier(Keyframe::BlinkRight);
+		weights.smile = happy;
+		weights.snarl = std::max(disgusted, anger);
+		weights.shout = shout;
+		weights.sad = sad;
+		for (uint32_t i = 0; i < std::size(weights.phonemes); ++i)
+			weights.phonemes[i] = phoneme(i);
+	}
+
+	cached.weights = weights;
+	if (userData->IsPlayerRef())
+		playerFaceWeights = weights;
+	return weights;
+}
+
 void Skin::RestoreSampler()
 {
 	std::lock_guard lock(mutex);
@@ -345,6 +426,7 @@ void Skin::BSLightingShader_SetupGeometry(RE::BSRenderPass* a_pass)
 	RestoreSampler();
 	pendingViews = {};
 	pendingSubsurface = nullptr;
+	pendingWrinkles = nullptr;
 	currentWetness = { 0, 0, 0, 0 };
 	texturesDirty = true;
 	if (!PerGeometryCB)
@@ -368,6 +450,17 @@ void Skin::BSLightingShader_SetupGeometry(RE::BSRenderPass* a_pass)
 			auto& entry = Observe(a_pass->geometry, a_pass->shaderProperty);
 			data.profile = MakeData(Resolve({}, settings.DefaultProfile), entry.head);
 			data.profile.skinDetailParams.w = 0;
+			if (entry.head) {
+				const auto face = GetFaceWeights(a_pass->geometry);
+				std::memcpy(data.faceWeights, &face, sizeof(face));
+				data.debugParams.x = debugWrinkleNormals ? 2.0f : debugExpressionWeights ? 1.0f : 0.0f;
+				// The vertex count ties the map to this shape: other head parts under the same node have their own.
+				if (const auto& wrinkles = entry.wrinkles; settings.EnableWrinkles && wrinkles && wrinkles->done && wrinkles->valid &&
+														   wrinkles->vertexCount == entry.vertexCount) {
+					pendingWrinkles = wrinkles->view.get();
+					data.wrinkleParams.x = settings.WrinkleStrength;
+				}
+			}
 			if (entry.ready && entry.revision == revision && entry.characterRevision == characterRevision) {
 				data.profile = MakeData(entry.effective, entry.head);
 				for (size_t i = 0; i < entry.textures.size(); ++i) {
@@ -402,6 +495,7 @@ void Skin::SetShaderResources(ID3D11DeviceContext* a_context)
 		a_context->PSSetShaderResources(slots[i], 1, &view);
 	}
 	a_context->PSSetShaderResources(99, 1, &pendingSubsurface);
+	a_context->PSSetShaderResources(75, 1, &pendingWrinkles);
 	if (pendingViews[2] && detailSampler) {
 		a_context->PSGetSamplers(15, 1, savedSampler.put());
 		auto* sampler = detailSampler.get();

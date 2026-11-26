@@ -8,6 +8,7 @@
 #include "Skin/Persistence/Characters.h"
 #include "Skin/Runtime/Surfaces.h"
 #include "Skin/Runtime/Textures.h"
+#include "Skin/Runtime/Wrinkles.h"
 
 #include <mutex>
 
@@ -72,6 +73,8 @@ struct Skin : Feature
 		float4 WetParams{ 512.0f, 0.7f, 10.0f, 4.0f };
 		/// Mod folder that receives material files saved by the editor; empty means the game's Data folder.
 		std::string MaterialOutputFolder;
+		bool EnableWrinkles = true;
+		float WrinkleStrength = 1.0f;
 	} settings;
 
 	struct alignas(16) SkinData
@@ -90,9 +93,23 @@ struct Skin : Feature
 		float4 skinPerGeometry;
 		float4 materialFlags;
 		SkinData profile;
+		float4 faceWeights[7];  ///< Head only: `FaceWeights`, one value per wrinkle layer.
+		float4 debugParams;   ///< x: debug view (1 face weights, 2 wrinkle normal change).
+		float4 wrinkleParams;  ///< x: wrinkle strength, 0 when the head has no wrinkle map.
 	};
 	static_assert(sizeof(SkinData) == 128);
-	static_assert(sizeof(PerGeometryData) == 160);
+	static_assert(sizeof(PerGeometryData) == 304);
+
+	/// Facial animation reduced to one weight per wrinkle layer, each 0-1, in `SkinWrinkles` layer order.
+	struct FaceWeights
+	{
+		float browRaiseLeft = 0, browRaiseRight = 0, browFurrowLeft = 0, browFurrowRight = 0;
+		float squintLeft = 0, squintRight = 0, blinkLeft = 0, blinkRight = 0;
+		float smile = 0, snarl = 0, shout = 0, sad = 0;
+		float phonemes[16]{};  ///< Lip sync, in the engine's phoneme order.
+	};
+	static_assert(sizeof(FaceWeights) == SkinWrinkles::LayerCount * sizeof(float));
+	static_assert(sizeof(FaceWeights) == sizeof(PerGeometryData::faceWeights));
 	SkinData GetCommonBufferData();
 
 	enum class Layer
@@ -132,6 +149,8 @@ private:
 		SkinMaterials::Material effective;
 		std::array<std::shared_ptr<TextureEntry>, SkinMaterials::TextureCount> textures;
 		std::string diagnostic;
+		std::shared_ptr<SkinWrinkles::Entry> wrinkles;  ///< Head with model-space normals only.
+		uint32_t vertexCount = 0;
 		uint32_t frame = 0;
 		uint64_t revision = 0;
 		uint64_t characterRevision = 0;
@@ -212,6 +231,7 @@ private:
 	std::unordered_map<uint32_t, ActorWetnessCacheEntry> actorWetnessMap;
 	std::array<winrt::com_ptr<ID3D11ShaderResourceView>, SkinMaterials::TextureCount> pendingViews;
 	ID3D11ShaderResourceView* pendingSubsurface = nullptr;
+	ID3D11ShaderResourceView* pendingWrinkles = nullptr;
 	winrt::com_ptr<ID3D11SamplerState> detailSampler;
 	winrt::com_ptr<ID3D11SamplerState> savedSampler;
 	bool samplerBound = false;
@@ -281,6 +301,17 @@ private:
 	void DrawGlobalSettings();
 	float GetWaterHeight(const RE::TESObjectREFR* a_ref, const RE::NiPoint3& a_pos);
 	float4 GetWetness(RE::BSGeometry* a_geometry);
+	/// Reads the owning actor's final expression, modifier and phoneme values; cached per actor per frame.
+	FaceWeights GetFaceWeights(RE::BSGeometry* a_geometry);
+	struct FaceWeightsCacheEntry
+	{
+		FaceWeights weights;
+		uint32_t frameCount = 0;
+	};
+	std::unordered_map<uint32_t, FaceWeightsCacheEntry> actorFaceWeightsMap;
+	FaceWeights playerFaceWeights;        ///< Last values read for the player, for the debug readout.
+	bool debugExpressionWeights = false;  ///< Not saved: tints heads by their face weights.
+	bool debugWrinkleNormals = false;     ///< Not saved: shows how far wrinkles turn each head normal.
 	struct Hooks
 	{
 		struct SetupGeometry

@@ -30,7 +30,19 @@ SamplerState PointSampler : register(s0);
 	uint profile = SSSDecodeProfile(mask.y);
 	float sssAmount = SSSGetAmount(mask, profile);
 
-#if defined(BURLEY)
+#if defined(BURLEY) && defined(TEMPORAL)
+
+	// Sample pass of temporal Burley: write the noisy scattered irradiance for
+	// BurleyTemporalCS.hlsl to accumulate; albedo is reapplied there.
+	if (sssAmount > 0.0) {
+		float centerDepth = SharedData::GetScreenDepth(DepthTexture[DTid.xy].x);
+		float3 irradiance = ColorTexture[DTid.xy].rgb;
+		if (centerDepth > 0)
+			irradiance = BurleyScatter(DTid.xy, texCoord, sssAmount, profile, centerDepth);
+		SSSRW[DTid.xy] = float4(max(0, irradiance), 1);
+	}
+
+#elif defined(BURLEY)
 
 	if (sssAmount > 0.0) {
 		float4 color = BurleyNormalizedSS(DTid.xy, texCoord, sssAmount, profile, SSSRW[DTid.xy]);

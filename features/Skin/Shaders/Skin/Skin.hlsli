@@ -24,7 +24,44 @@ namespace Skin
 		float4 skinPerGeometry;
 		float4 skinMaterialFlags;
 		SharedData::SkinData skinPerGeometryProfile;
+		// Head only, one weight per wrinkle layer: [0] brow raise left, right, brow furrow left, right;
+		// [1] squint left, right, blink left, right; [2] smile, snarl, shout, sad; [3..6] the 16 lip-sync shapes
+		float4 skinFaceWeights[7];
+		float4 skinDebugParams;   // x: debug view (1 face weights, 2 wrinkle normal change)
+		float4 skinWrinkleParams; // x: wrinkle strength, 0 when the head has no wrinkle map
 	};
+
+	// One layer per face weight: how that expression turns the head's model-space normal, baked per head type
+	// from its expression morphs. R10G10B10A2 holding -1..1 around 512.
+	Texture2DArray<float4> TexSkinWrinkles : register(t75);
+
+	float3 WrinkleNormalDelta(float2 uv, SamplerState samplerState)
+	{
+		const float2 uvDX = ddx(uv);
+		const float2 uvDY = ddy(uv);
+		float3 delta = 0;
+		for (uint layer = 0; layer < 28; ++layer) {
+			const float weight = skinFaceWeights[layer >> 2][layer & 3];
+			[branch] if (weight > 0.004f)
+			{
+				const float3 encoded = TexSkinWrinkles.SampleGrad(samplerState, float3(uv, layer), uvDX, uvDY).xyz;
+				delta += weight * (encoded * (1023.0f / 511.0f) - 512.0f / 511.0f);
+			}
+		}
+		return delta * skinWrinkleParams.x;
+	}
+
+	// Debug tint: red = brows, green = mouth, blue = eyes, over a dim grey so an idle face stays visible.
+	float3 FaceWeightsDebugColor()
+	{
+		const float4 browWeights = skinFaceWeights[0];
+		const float4 eyeWeights = skinFaceWeights[1];
+		const float4 mouthWeights = max(max(skinFaceWeights[2], skinFaceWeights[3]), max(max(skinFaceWeights[4], skinFaceWeights[5]), skinFaceWeights[6]));
+		const float brows = max(max(browWeights.x, browWeights.y), max(browWeights.z, browWeights.w));
+		const float mouth = max(max(mouthWeights.x, mouthWeights.y), max(mouthWeights.z, mouthWeights.w));
+		const float eyes = max(max(eyeWeights.x, eyeWeights.y), max(eyeWeights.z, eyeWeights.w));
+		return 0.05 + 0.95 * saturate(float3(brows, mouth, eyes));
+	}
 
 	SharedData::SkinData GetSkinData()
 	{

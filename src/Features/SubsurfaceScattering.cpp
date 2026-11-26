@@ -20,6 +20,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	BaseProfile,
 	HumanProfile,
 	BurleySamples,
+	BurleyTemporal,
+	BurleyTemporalSamples,
+	BurleyMaxHistory,
 	MeanFreePathBase,
 	MeanFreePathHuman,
 	EnableFoliageProfile,
@@ -98,7 +101,19 @@ void SubsurfaceScattering::DrawSettings()
 		updateKernels |= ImGui::ColorEdit3(T(TKEY("falloff"), "Falloff"), (float*)&settings.HumanProfile.Falloff);
 		ImGui::PopID();
 	} else if (settings.SSMode == 1) {
-		ImGui::SliderInt(T(TKEY("burley_samples"), "Burley Samples"), (int*)&settings.BurleySamples, 1, 64, "%d", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::Checkbox(T(TKEY("burley_temporal"), "Temporal Accumulation"), (bool*)&settings.BurleyTemporal);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("burley_temporal_tooltip"), "Reuses scattering from previous frames, so fewer samples per frame give a smoother result. May lag briefly behind fast lighting changes."));
+		}
+		if (settings.BurleyTemporal) {
+			ImGui::SliderInt(T(TKEY("burley_temporal_samples"), "Samples Per Frame"), (int*)&settings.BurleyTemporalSamples, 1, 32, "%d", ImGuiSliderFlags_AlwaysClamp);
+			ImGui::SliderInt(T(TKEY("burley_max_history"), "Max History Frames"), (int*)&settings.BurleyMaxHistory, 2, 64, "%d", ImGuiSliderFlags_AlwaysClamp);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("burley_max_history_tooltip"), "How many frames are blended together. Higher is smoother but slower to react to lighting changes."));
+			}
+		} else {
+			ImGui::SliderInt(T(TKEY("burley_samples"), "Burley Samples"), (int*)&settings.BurleySamples, 1, 64, "%d", ImGuiSliderFlags_AlwaysClamp);
+		}
 		ImGui::SeparatorText(T(TKEY("base_profile"), "Base Profile"));
 		ImGui::PushID("BaseProfile");
 		ImGui::ColorEdit3(T(TKEY("mean_free_path_color"), "Mean Free Path Color"), (float*)&settings.MeanFreePathBase);
@@ -263,6 +278,21 @@ void SubsurfaceScattering::DrawSSS()
 
 	auto dispatchCount = Util::GetScreenDispatchCount();
 
+	// Temporal Burley falls back to the single-pass path if its shaders or textures are unavailable.
+	ID3D11ComputeShader* temporalSampleShader = nullptr;
+	ID3D11ComputeShader* temporalResolveShader = nullptr;
+	bool temporal = settings.SSMode == 1 && settings.BurleyTemporal;
+	if (temporal) {
+		temporalSampleShader = GetComputeShaderBurleyTemporalSample();
+		temporalResolveShader = GetComputeShaderBurleyTemporalResolve();
+		EnsureBlurHorizontalTemp();
+		EnsureBurleyHistory();
+		temporal = temporalSampleShader && temporalResolveShader && blurHorizontalTemp && burleyHistory[0] && burleyHistory[1] && burleyHistoryGeo[0] && burleyHistoryGeo[1];
+	}
+	// History is only usable if it was written on the immediately preceding frame.
+	const uint frameCount = globals::state->frameCount;
+	const bool historyValid = temporal && frameCount == lastBurleyTemporalFrame + 1u && !globals::state->ShouldResetHistory();
+
 	{
 		auto cameraData = globals::game::shadowState->GetRuntimeData().cameraData.getEye();
 
@@ -276,7 +306,8 @@ void SubsurfaceScattering::DrawSSS()
 		blurCBData.Profiles[kProfileFoliage] = profileData(settings.FoliageProfile, settings.EnableFoliageProfile);
 		blurCBData.Profiles[kProfileTranslucent] = profileData(settings.TranslucentProfile, settings.EnableTranslucentProfile);
 
-		blurCBData.BurleySamples = settings.BurleySamples;
+		blurCBData.BurleySamples = temporal ? settings.BurleyTemporalSamples : settings.BurleySamples;
+		blurCBData.MaxHistoryFrames = historyValid ? settings.BurleyMaxHistory : 0u;
 		// Burley always does full albedo removal/reapply; scatter mode only applies to Separable SSS.
 		blurCBData.ScatterMode = (settings.SSMode == 0) ? (uint)std::clamp(settings.ScatterMode, (int)kPreScatter, (int)kPreAndPostScatter) : (uint)kPostScatter;
 
@@ -368,6 +399,53 @@ void SubsurfaceScattering::DrawSSS()
 				context->Dispatch(dispatchCount.x, dispatchCount.y, 1);
 				globals::profiler->EndPass();
 			}
+		} else if (temporal) {
+			// Sample pass: diffuseNoAlbedoTex -> blurHorizontalTemp (noisy scattered irradiance)
+			{
+				TracyD3D11Zone(globals::state->tracyCtx, "Subsurface Scattering - Burley Sample");
+
+				ID3D11UnorderedAccessView* uav = blurHorizontalTemp->uav.get();
+				context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+
+				context->CSSetShader(temporalSampleShader, nullptr, 0);
+
+				globals::profiler->BeginPass("SubsurfaceScattering::BurleySample");
+				context->Dispatch(dispatchCount.x, dispatchCount.y, 1);
+				globals::profiler->EndPass();
+
+				uav = nullptr;
+				context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+			}
+
+			// Resolve pass: reproject and accumulate, reapply albedo -> main
+			{
+				TracyD3D11Zone(globals::state->tracyCtx, "Subsurface Scattering - Burley Resolve");
+
+				const uint writeIndex = burleyHistoryWriteIndex;
+				const uint readIndex = writeIndex ^ 1u;
+
+				views[0] = blurHorizontalTemp->srv.get();
+				context->CSSetShaderResources(0, 1, views);
+
+				ID3D11ShaderResourceView* historyViews[3] = {
+					renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMOTION_VECTOR].SRV,
+					burleyHistory[readIndex]->srv.get(),
+					burleyHistoryGeo[readIndex]->srv.get()
+				};
+				context->CSSetShaderResources(5, ARRAYSIZE(historyViews), historyViews);
+
+				ID3D11UnorderedAccessView* uavs[3] = { main.UAV, burleyHistory[writeIndex]->uav.get(), burleyHistoryGeo[writeIndex]->uav.get() };
+				context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
+
+				context->CSSetShader(temporalResolveShader, nullptr, 0);
+
+				globals::profiler->BeginPass("SubsurfaceScattering::BurleyResolve");
+				context->Dispatch(dispatchCount.x, dispatchCount.y, 1);
+				globals::profiler->EndPass();
+
+				burleyHistoryWriteIndex = readIndex;
+				lastBurleyTemporalFrame = frameCount;
+			}
 		} else if (settings.SSMode == 1) {
 			// Burley pass: diffuseNoAlbedoTex -> main (SSS pixels only)
 			{
@@ -391,11 +469,11 @@ void SubsurfaceScattering::DrawSSS()
 	ID3D11SamplerState* nullSampler = nullptr;
 	context->CSSetSamplers(0, 1, &nullSampler);
 
-	ID3D11ShaderResourceView* views[5]{ nullptr, nullptr, nullptr, nullptr, nullptr };
+	ID3D11ShaderResourceView* views[8]{};
 	context->CSSetShaderResources(0, ARRAYSIZE(views), views);
 
-	ID3D11UnorderedAccessView* uavs[1]{ nullptr };
-	context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+	ID3D11UnorderedAccessView* uavs[3]{};
+	context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
 
 	ID3D11ComputeShader* shader = nullptr;
 	context->CSSetShader(shader, nullptr, 0);
@@ -447,6 +525,43 @@ void SubsurfaceScattering::EnsureBlurHorizontalTemp()
 	blurHorizontalTemp->CreateUAV(uavDesc);
 }
 
+void SubsurfaceScattering::EnsureBurleyHistory()
+{
+	if (burleyHistory[0] || !diffuseNoAlbedoTex)
+		return;
+
+	D3D11_TEXTURE2D_DESC texDesc = diffuseNoAlbedoTex->desc;
+	D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+	diffuseNoAlbedoTex->srv->GetDesc(&srvDesc);
+	D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+	diffuseNoAlbedoTex->uav->GetDesc(&uavDesc);
+
+	static constexpr const char* historyNames[2] = { "SSS::BurleyHistory0", "SSS::BurleyHistory1" };
+	static constexpr const char* historyGeoNames[2] = { "SSS::BurleyHistoryGeo0", "SSS::BurleyHistoryGeo1" };
+
+	try {
+		for (uint i = 0; i < 2; ++i) {
+			texDesc.Format = srvDesc.Format = uavDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+			burleyHistory[i] = std::make_unique<Texture2D>(texDesc, historyNames[i]);
+			burleyHistory[i]->CreateSRV(srvDesc);
+			burleyHistory[i]->CreateUAV(uavDesc);
+
+			texDesc.Format = srvDesc.Format = uavDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
+			burleyHistoryGeo[i] = std::make_unique<Texture2D>(texDesc, historyGeoNames[i]);
+			burleyHistoryGeo[i]->CreateSRV(srvDesc);
+			burleyHistoryGeo[i]->CreateUAV(uavDesc);
+		}
+	} catch (const std::exception& e) {
+		logger::error("[SSS] Failed to create temporal Burley history, using single-pass Burley: {}", e.what());
+		for (uint i = 0; i < 2; ++i) {
+			burleyHistory[i].reset();
+			burleyHistoryGeo[i].reset();
+		}
+		settings.BurleyTemporal = false;
+	}
+	lastBurleyTemporalFrame = ~0u;
+}
+
 void SubsurfaceScattering::Reset()
 {
 	auto shaderManager = globals::game::smState;
@@ -480,6 +595,8 @@ void SubsurfaceScattering::LoadSettings(json& o_json)
 	settings.SSMode = std::clamp(settings.SSMode, 0, 1);
 	settings.ScatterMode = std::clamp(settings.ScatterMode, (int)kPreScatter, (int)kPreAndPostScatter);
 	settings.BurleySamples = std::clamp(settings.BurleySamples, 1u, 64u);
+	settings.BurleyTemporalSamples = std::clamp(settings.BurleyTemporalSamples, 1u, 32u);
+	settings.BurleyMaxHistory = std::clamp(settings.BurleyMaxHistory, 2u, 64u);
 	const Settings defaults{};
 	settings.MeanFreePathBase.w = Util::ClampFinite(settings.MeanFreePathBase.w, defaults.MeanFreePathBase.w, 0.01f, 10.0f);
 	settings.MeanFreePathHuman.w = Util::ClampFinite(settings.MeanFreePathHuman.w, defaults.MeanFreePathHuman.w, 0.01f, 10.0f);
@@ -515,6 +632,15 @@ void SubsurfaceScattering::ClearShaderCache()
 		burleySS->Release();
 		burleySS = nullptr;
 	}
+	if (burleyTemporalSampleSS) {
+		burleyTemporalSampleSS->Release();
+		burleyTemporalSampleSS = nullptr;
+	}
+	if (burleyTemporalResolveSS) {
+		burleyTemporalResolveSS->Release();
+		burleyTemporalResolveSS = nullptr;
+	}
+	lastBurleyTemporalFrame = ~0u;
 }
 
 ID3D11ComputeShader* SubsurfaceScattering::GetComputeShaderPrepass()
@@ -556,6 +682,24 @@ ID3D11ComputeShader* SubsurfaceScattering::GetComputeShaderBurley()
 		burleySS = (ID3D11ComputeShader*)Util::CompileShader(L"Data\\Shaders\\SubsurfaceScattering\\SeparableSSSCS.hlsl", { { "BURLEY", "" } }, "cs_5_0");
 	}
 	return burleySS;
+}
+
+ID3D11ComputeShader* SubsurfaceScattering::GetComputeShaderBurleyTemporalSample()
+{
+	if (!burleyTemporalSampleSS) {
+		logger::debug("Compiling burleyTemporalSampleSS");
+		burleyTemporalSampleSS = (ID3D11ComputeShader*)Util::CompileShader(L"Data\\Shaders\\SubsurfaceScattering\\SeparableSSSCS.hlsl", { { "BURLEY", "" }, { "TEMPORAL", "" } }, "cs_5_0");
+	}
+	return burleyTemporalSampleSS;
+}
+
+ID3D11ComputeShader* SubsurfaceScattering::GetComputeShaderBurleyTemporalResolve()
+{
+	if (!burleyTemporalResolveSS) {
+		logger::debug("Compiling burleyTemporalResolveSS");
+		burleyTemporalResolveSS = (ID3D11ComputeShader*)Util::CompileShader(L"Data\\Shaders\\SubsurfaceScattering\\BurleyTemporalCS.hlsl", {}, "cs_5_0");
+	}
+	return burleyTemporalResolveSS;
 }
 
 void SubsurfaceScattering::DataLoaded()

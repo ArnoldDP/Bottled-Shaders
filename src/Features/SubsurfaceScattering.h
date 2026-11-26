@@ -41,6 +41,9 @@ public:
 		DiffusionProfile BaseProfile{ 1.0f, 1.0f, { 0.48f, 0.41f, 0.28f }, { 0.56f, 0.56f, 0.56f } };
 		DiffusionProfile HumanProfile{ 1.0f, 1.0f, { 0.48f, 0.41f, 0.28f }, { 1.0f, 0.37f, 0.3f } };
 		uint BurleySamples = 16;
+		uint BurleyTemporal = false;
+		uint BurleyTemporalSamples = 6;
+		uint BurleyMaxHistory = 16;
 		float4 MeanFreePathBase = { 0.56f, 0.56f, 0.56f, 2.67f };
 		float4 MeanFreePathHuman = { 1.0f, 0.37f, 0.3f, 2.67f };
 		uint EnableFoliageProfile = false;
@@ -67,7 +70,7 @@ public:
 		float SSSS_FOVY;
 		uint BurleySamples;
 		uint ScatterMode;
-		uint pad;
+		uint MaxHistoryFrames;  // temporal Burley: accumulation cap, 0 when history is invalid
 	};
 	STATIC_ASSERT_ALIGNAS_16(BlurCB);
 
@@ -83,6 +86,22 @@ public:
 	Texture2D* blurHorizontalTemp = nullptr;
 	void EnsureBlurHorizontalTemp();
 	Texture2D* diffuseNoAlbedoTex = nullptr;
+
+	// Temporal Burley: ping-ponged accumulated irradiance (rgb) + history length (a),
+	// and the depth/profile each history texel was accumulated for.
+	std::unique_ptr<Texture2D> burleyHistory[2];
+	std::unique_ptr<Texture2D> burleyHistoryGeo[2];
+	uint burleyHistoryWriteIndex = 0;
+	uint lastBurleyTemporalFrame = ~0u;
+	/** @brief Creates the temporal Burley history textures on first use. */
+	void EnsureBurleyHistory();
+
+	ID3D11ComputeShader* burleyTemporalSampleSS = nullptr;
+	ID3D11ComputeShader* burleyTemporalResolveSS = nullptr;
+	/** @brief Returns the Burley sample pass that outputs scattered irradiance for accumulation, compiling on first use. */
+	ID3D11ComputeShader* GetComputeShaderBurleyTemporalSample();
+	/** @brief Returns the temporal Burley resolve compute shader, compiling on first use. */
+	ID3D11ComputeShader* GetComputeShaderBurleyTemporalResolve();
 
 	ID3D11ComputeShader* prepassSS = nullptr;
 	ID3D11ComputeShader* prepassBurleySS = nullptr;
