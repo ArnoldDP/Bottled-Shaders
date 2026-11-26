@@ -2002,9 +2002,12 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	// Expression wrinkles: turn the model-space normal the way the current expression turns the surface.
 	// The sculpted normal map stays the base, so scars and veins keep their detail.
 	float3 skinWrinkleDelta = 0;
+	float2 skinCompression = 0;
 	[branch] if (skinEnabled && Skin::skinWrinkleParams.x > 0.0f)
 	{
-		skinWrinkleDelta = Skin::WrinkleNormalDelta(uv, SampNormalSampler);
+		const Skin::Wrinkles skinWrinkles = Skin::SampleWrinkles(uv, SampNormalSampler);
+		skinWrinkleDelta = skinWrinkles.normalDelta;
+		skinCompression = skinWrinkles.compression;
 		normal.xyz = normalize(normal.xyz + skinWrinkleDelta);
 	}
 #	endif
@@ -2083,6 +2086,15 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 				worldNormal.xyz = normalize(mul(tbn, combinedTangentNormal));
 			}
 		}
+#		if defined(MODELSPACENORMALS) && defined(SKINNED)
+		// Fine creases where the current expression squeezes the skin.
+		[branch] if (dot(skinCompression, skinCompression) > 0.0036f && Skin::skinWrinkleParams.y > 0.0f)
+		{
+			const float3 creaseNormal = Skin::CreaseNormal(uv, skinCompression, skinUVFootprint);
+			combinedTangentNormal = normalize(ReorientNormal(combinedTangentNormal, creaseNormal));
+			worldNormal.xyz = normalize(mul(tbn, combinedTangentNormal));
+		}
+#		endif
 #		if defined(WETNESS_EFFECTS)
 		if (skinWetness > 0.0f) {
 			float3 wetNormal = heightWetNormal;
@@ -3951,6 +3963,8 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #			if defined(MODELSPACENORMALS) && defined(SKINNED)
 		if (Skin::skinDebugParams.x > 1.5f)
 			psout.Diffuse.xyz = saturate(abs(skinWrinkleDelta) * 4.0f);
+		if (Skin::skinDebugParams.x > 2.5f)
+			psout.Diffuse.xyz = Skin::CreaseAmount(skinCompression);
 #			endif
 		psout.Specular.xyz = 0;
 	}

@@ -27,28 +27,96 @@ namespace Skin
 		// Head only, one weight per wrinkle layer: [0] brow raise left, right, brow furrow left, right;
 		// [1] squint left, right, blink left, right; [2] smile, snarl, shout, sad; [3..6] the 16 lip-sync shapes
 		float4 skinFaceWeights[7];
-		float4 skinDebugParams;   // x: debug view (1 face weights, 2 wrinkle normal change)
-		float4 skinWrinkleParams; // x: wrinkle strength, 0 when the head has no wrinkle map
+		float4 skinDebugParams;   // x: debug view (1 face weights, 2 wrinkle normal change, 3 crease amount)
+		float4 skinWrinkleParams; // x: wrinkle strength, 0 when the head has no wrinkle map; y: crease strength; z: crease density
 	};
 
-	// One layer per face weight: how that expression turns the head's model-space normal, baked per head type
-	// from its expression morphs. R10G10B10A2 holding -1..1 around 512.
+	// Baked per head type from its expression morphs, R10G10B10A2 holding -1..1 around 512.
+	// Slices 0-27, one per face weight: how that expression turns the head's model-space normal.
+	// Slices 28-39, for the first 12 weights: how it compresses the skin, as half the compression times the
+	// doubled angle of the compression axis in UV space.
 	Texture2DArray<float4> TexSkinWrinkles : register(t75);
 
-	float3 WrinkleNormalDelta(float2 uv, SamplerState samplerState)
+	struct Wrinkles
+	{
+		float3 normalDelta;  // model space
+		float2 compression;  // compression (1 = 50%) times the doubled angle of its UV axis
+	};
+
+	Wrinkles SampleWrinkles(float2 uv, SamplerState samplerState)
 	{
 		const float2 uvDX = ddx(uv);
 		const float2 uvDY = ddy(uv);
-		float3 delta = 0;
+		Wrinkles result;
+		result.normalDelta = 0;
+		result.compression = 0;
 		for (uint layer = 0; layer < 28; ++layer) {
 			const float weight = skinFaceWeights[layer >> 2][layer & 3];
 			[branch] if (weight > 0.004f)
 			{
 				const float3 encoded = TexSkinWrinkles.SampleGrad(samplerState, float3(uv, layer), uvDX, uvDY).xyz;
-				delta += weight * (encoded * (1023.0f / 511.0f) - 512.0f / 511.0f);
+				result.normalDelta += weight * (encoded * (1023.0f / 511.0f) - 512.0f / 511.0f);
+				[branch] if (layer < 12 && skinWrinkleParams.y > 0.0f)
+				{
+					const float2 squeezed = TexSkinWrinkles.SampleGrad(samplerState, float3(uv, layer + 28), uvDX, uvDY).xy;
+					result.compression += weight * (squeezed * (1023.0f / 511.0f) - 512.0f / 511.0f);
+				}
 			}
 		}
-		return delta * skinWrinkleParams.x;
+		result.normalDelta *= skinWrinkleParams.x;
+		return result;
+	}
+
+	// How strongly the skin creases, 0-1, from the summed compression: nothing below 3%, full at 20%.
+	float CreaseAmount(float2 compression)
+	{
+		return smoothstep(0.06f, 0.4f, length(compression));
+	}
+
+	float CreaseNoise(float2 p)
+	{
+		const float2 cell = floor(p);
+		const float2 t = p - cell;
+		const float2 s = t * t * (3.0f - 2.0f * t);
+		const float4 corners = frac(sin(float4(
+									   dot(cell, float2(127.1f, 311.7f)), dot(cell + float2(1, 0), float2(127.1f, 311.7f)),
+									   dot(cell + float2(0, 1), float2(127.1f, 311.7f)), dot(cell + float2(1, 1), float2(127.1f, 311.7f)))) *
+								   43758.5453f);
+		return lerp(lerp(corners.x, corners.y, s.x), lerp(corners.z, corners.w, s.x), s.y);
+	}
+
+	// Tangent-space normal of fine creases running across the compression axis. Grooves are drawn at three
+	// fixed UV angles and blended towards the axis, so the lines stay anchored to the skin while the
+	// expression changes. `uvFootprint` is the UV length one pixel covers; lines finer than that fade out.
+	float3 CreaseNormal(float2 uv, float2 compression, float uvFootprint)
+	{
+		const float density = skinWrinkleParams.z;
+		const float resolved = saturate(1.5f - uvFootprint * density * 3.0f);
+		const float amount = CreaseAmount(compression) * skinWrinkleParams.y * resolved;
+		if (amount <= 0.001f)
+			return float3(0, 0, 1);
+
+		const float2 axis = compression / max(length(compression), 1e-6f);
+		// Break the lines up: bend them by about one spacing and let them come and go along their length.
+		const float bend = CreaseNoise(uv * density * 0.17f);
+		const float presence = lerp(0.35f, 1.0f, CreaseNoise(uv * density * 0.06f + 19.0f));
+
+		float2 slope = 0;
+		float total = 0;
+		for (uint i = 0; i < 3; ++i) {
+			const float angle = i * (Math::PI / 3.0f);
+			const float2 across = float2(cos(angle), sin(angle));
+			// Alignment of this fixed direction with the compression axis, in doubled-angle space.
+			float weight = saturate(dot(axis, float2(cos(2.0f * angle), sin(2.0f * angle))));
+			weight *= weight;
+			const float phase = (dot(uv, across) * density + bend + i * 0.37f) * Math::TAU;
+			// Height is a row of narrow grooves, -(0.5 + 0.5 cos)^4; this is its slope along `across`.
+			const float ridge = 0.5f + 0.5f * cos(phase);
+			slope += across * (2.0f * ridge * ridge * ridge * sin(phase)) * weight;
+			total += weight;
+		}
+		slope *= amount * presence / max(total, 1e-4f);
+		return normalize(float3(-slope, 1.0f));
 	}
 
 	// Debug tint: red = brows, green = mouth, blue = eyes, over a dim grey so an idle face stays visible.

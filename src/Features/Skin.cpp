@@ -44,6 +44,9 @@ void Skin::LoadSettings(json& a_json)
 		number("FullSweat", next.FullSweat, 0, 1);
 		next.EnableWrinkles = a_json.value("EnableWrinkles", next.EnableWrinkles);
 		number("WrinkleStrength", next.WrinkleStrength, 0, 3);
+		number("CreaseStrength", next.CreaseStrength, 0, 3);
+		number("CreaseDensity", next.CreaseDensity, 20, 400);
+		number("WrinkleDistance", next.WrinkleDistance, 100, 10000);
 		if (a_json.contains("WetParams")) {
 			next.WetParams = a_json.at("WetParams").get<float4>();
 			const auto& w = next.WetParams;
@@ -69,7 +72,8 @@ void Skin::SaveSettings(json& a_json)
 		{ "DetailTexture", settings.DetailTexture }, { "MaterialOutputFolder", settings.MaterialOutputFolder },
 		{ "ExtraSkinWetness", settings.ExtraSkinWetness }, { "WetFadeTime", settings.WetFadeTime },
 		{ "StartSweat", settings.StartSweat }, { "FullSweat", settings.FullSweat }, { "WetParams", settings.WetParams },
-		{ "EnableWrinkles", settings.EnableWrinkles }, { "WrinkleStrength", settings.WrinkleStrength } };
+		{ "EnableWrinkles", settings.EnableWrinkles }, { "WrinkleStrength", settings.WrinkleStrength },
+		{ "CreaseStrength", settings.CreaseStrength }, { "CreaseDensity", settings.CreaseDensity }, { "WrinkleDistance", settings.WrinkleDistance } };
 }
 
 void Skin::RestoreDefaultSettings()
@@ -115,6 +119,18 @@ void Skin::DrawSettings()
 	{
 		auto disabled = Util::DisableGuard(!settings.EnableWrinkles);
 		ImGui::SliderFloat(T("feature.skin.wrinkle_strength", "Wrinkle strength"), &settings.WrinkleStrength, 0, 3, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderFloat(T("feature.skin.crease_strength", "Crease strength"), &settings.CreaseStrength, 0, 3, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T("feature.skin.crease_strength_tooltip", "Fine lines that appear where an expression squeezes the skin, running across the squeeze. 0 turns them off."));
+		}
+		ImGui::SliderFloat(T("feature.skin.crease_density", "Crease density"), &settings.CreaseDensity, 20, 400, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T("feature.skin.crease_density_tooltip", "How closely the crease lines are spaced. Higher is finer."));
+		}
+		ImGui::SliderFloat(T("feature.skin.wrinkle_distance", "Wrinkle distance"), &settings.WrinkleDistance, 100, 10000, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T("feature.skin.wrinkle_distance_tooltip", "Distance from the camera, in game units, beyond which heads skip wrinkles entirely. Creases stop at 40 percent of it. About 70 units make a metre."));
+		}
 	}
 	if (changed)
 		Invalidate();
@@ -144,6 +160,10 @@ void Skin::DrawDebugSection()
 	ImGui::Checkbox(T("feature.skin.debug_wrinkle_normals", "Show wrinkle normal change"), &debugWrinkleNormals);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T("feature.skin.debug_wrinkle_normals_tooltip", "Shows how far the current expression turns each head normal. Black means no change. Not saved."));
+	}
+	ImGui::Checkbox(T("feature.skin.debug_creases", "Show crease amount"), &debugCreases);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T("feature.skin.debug_creases_tooltip", "Shows how strongly the current expression squeezes each head pixel, before the crease lines are drawn. Not saved."));
 	}
 	if (ImGui::TreeNode(T("feature.skin.debug_wrinkle_maps", "Wrinkle maps"))) {
 		for (const auto& map : SkinWrinkles::Entries()) {

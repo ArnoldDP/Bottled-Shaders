@@ -75,6 +75,9 @@ struct Skin : Feature
 		std::string MaterialOutputFolder;
 		bool EnableWrinkles = true;
 		float WrinkleStrength = 1.0f;
+		float CreaseStrength = 0.6f;
+		float CreaseDensity = 100.0f;     ///< Crease lines per unit of UV.
+		float WrinkleDistance = 1500.0f;  ///< Game units from the camera at which wrinkles have faded out.
 	} settings;
 
 	struct alignas(16) SkinData
@@ -94,8 +97,8 @@ struct Skin : Feature
 		float4 materialFlags;
 		SkinData profile;
 		float4 faceWeights[7];  ///< Head only: `FaceWeights`, one value per wrinkle layer.
-		float4 debugParams;   ///< x: debug view (1 face weights, 2 wrinkle normal change).
-		float4 wrinkleParams;  ///< x: wrinkle strength, 0 when the head has no wrinkle map.
+		float4 debugParams;    ///< x: debug view (1 face weights, 2 wrinkle normal change, 3 crease amount).
+		float4 wrinkleParams;  ///< x: wrinkle strength, 0 when the head has no wrinkle map; y: crease strength; z: crease density.
 	};
 	static_assert(sizeof(SkinData) == 128);
 	static_assert(sizeof(PerGeometryData) == 304);
@@ -312,6 +315,7 @@ private:
 	FaceWeights playerFaceWeights;        ///< Last values read for the player, for the debug readout.
 	bool debugExpressionWeights = false;  ///< Not saved: tints heads by their face weights.
 	bool debugWrinkleNormals = false;     ///< Not saved: shows how far wrinkles turn each head normal.
+	bool debugCreases = false;            ///< Not saved: shows how strongly each head pixel is creasing.
 	struct Hooks
 	{
 		struct SetupGeometry

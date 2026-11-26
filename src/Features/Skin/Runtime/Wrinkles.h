@@ -9,6 +9,9 @@ namespace SkinWrinkles
 {
 	/// One layer per face weight, in the order of `Skin::FaceWeights`.
 	inline constexpr uint32_t LayerCount = 28;
+	/// The first layers, the expressions, also record where they compress the skin, for fine creases.
+	/// Lip sync does not: speech squeezes too little to crease.
+	inline constexpr uint32_t CreaseLayerCount = 12;
 
 	struct Entry
 	{

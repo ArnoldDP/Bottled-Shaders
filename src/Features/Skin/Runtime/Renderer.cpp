@@ -3,6 +3,7 @@
 #include "CSEditor/EditorWindow.h"
 #include "Globals.h"
 #include "State.h"
+#include "Utils/Game.h"
 
 #include <cmath>
 
@@ -450,15 +451,24 @@ void Skin::BSLightingShader_SetupGeometry(RE::BSRenderPass* a_pass)
 			auto& entry = Observe(a_pass->geometry, a_pass->shaderProperty);
 			data.profile = MakeData(Resolve({}, settings.DefaultProfile), entry.head);
 			data.profile.skinDetailParams.w = 0;
-			if (entry.head) {
+			// Wrinkles fade out over the last quarter of their distance, creases over the last quarter of 40% of it.
+			float wrinkleFade = 0, creaseFade = 0;
+			if (entry.head && entry.wrinkles) {
+				const float distance = a_pass->geometry->worldBound.center.GetDistance(Util::GetEyePosition());
+				const auto fade = [distance](float a_end) { return a_end > 0 ? std::clamp((a_end - distance) / (a_end * 0.25f), 0.0f, 1.0f) : 0.0f; };
+				wrinkleFade = fade(settings.WrinkleDistance);
+				creaseFade = fade(settings.WrinkleDistance * 0.4f);
+			}
+			const bool faceDebug = debugExpressionWeights || debugWrinkleNormals || debugCreases;
+			if (entry.head && (wrinkleFade > 0 || faceDebug)) {
 				const auto face = GetFaceWeights(a_pass->geometry);
 				std::memcpy(data.faceWeights, &face, sizeof(face));
-				data.debugParams.x = debugWrinkleNormals ? 2.0f : debugExpressionWeights ? 1.0f : 0.0f;
+				data.debugParams.x = debugCreases ? 3.0f : debugWrinkleNormals ? 2.0f : debugExpressionWeights ? 1.0f : 0.0f;
 				// The vertex count ties the map to this shape: other head parts under the same node have their own.
 				if (const auto& wrinkles = entry.wrinkles; settings.EnableWrinkles && wrinkles && wrinkles->done && wrinkles->valid &&
 														   wrinkles->vertexCount == entry.vertexCount) {
 					pendingWrinkles = wrinkles->view.get();
-					data.wrinkleParams.x = settings.WrinkleStrength;
+					data.wrinkleParams = { settings.WrinkleStrength * wrinkleFade, settings.CreaseStrength * creaseFade, settings.CreaseDensity, 0 };
 				}
 			}
 			if (entry.ready && entry.revision == revision && entry.characterRevision == characterRevision) {

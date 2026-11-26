@@ -15,7 +15,10 @@ namespace SkinWrinkles
 		constexpr uint32_t MipLevels = 5;
 		constexpr uint32_t MaxElements = 1u << 20;
 		constexpr size_t MaxFileBytes = 256ull << 20;
-		constexpr uint32_t Channels = LayerCount * 3;
+		// Normal-change slices first, then one compression slice per crease layer.
+		constexpr uint32_t SliceCount = LayerCount + CreaseLayerCount;
+		constexpr uint32_t Channels = SliceCount * 3;
+		constexpr uint32_t CreaseChannel = LayerCount * 3;
 
 		struct V3
 		{
@@ -179,9 +182,76 @@ namespace SkinWrinkles
 			return nullptr;
 		}
 
-		/// Per-vertex normal change of each layer, `LayerCount` values per vertex.
-		std::vector<V3> NormalDeltas(const TriFile& a_file, uint32_t& a_missingLayers)
+		/// Where and along which UV axis a morph compresses the skin, averaged onto the UV vertices of one layer.
+		/// Stored as the compression (doubled, so 50% fills the range) times the doubled angle of its axis,
+		/// which lets opposite directions along one axis add up instead of cancelling.
+		void Compression(const TriFile& a_file, const std::vector<V3>& a_moved, uint32_t a_layer, std::vector<V3>& a_creases)
 		{
+			const auto dot = [](const V3& a, const V3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
+			std::vector<float> weights(a_file.uvs.size());
+			for (size_t f = 0; f < a_file.faces.size(); ++f) {
+				const auto& face = a_file.faces[f];
+				const auto& uvFace = a_file.uvFaces[f];
+				const float u1 = a_file.uvs[uvFace[1]][0] - a_file.uvs[uvFace[0]][0], v1 = a_file.uvs[uvFace[1]][1] - a_file.uvs[uvFace[0]][1];
+				const float u2 = a_file.uvs[uvFace[2]][0] - a_file.uvs[uvFace[0]][0], v2 = a_file.uvs[uvFace[2]][1] - a_file.uvs[uvFace[0]][1];
+				const float determinant = u1 * v2 - v1 * u2;
+				if (!(std::abs(determinant) > 1e-12f))
+					continue;
+				// Metric of the surface in UV coordinates, before and after the morph.
+				const auto metric = [&](const std::vector<V3>& a_positions, float& a_uu, float& a_uv, float& a_vv, float& a_area) {
+					const V3 e1 = a_positions[face[1]] - a_positions[face[0]], e2 = a_positions[face[2]] - a_positions[face[0]];
+					const V3 alongU = (e1 * v2 - e2 * v1) * (1.0f / determinant);
+					const V3 alongV = (e2 * u1 - e1 * u2) * (1.0f / determinant);
+					a_uu = dot(alongU, alongU);
+					a_uv = dot(alongU, alongV);
+					a_vv = dot(alongV, alongV);
+					const V3 normal = Cross(e1, e2);
+					a_area = std::sqrt(dot(normal, normal));
+				};
+				float a, b, c, area, ma, mb, mc, movedArea;
+				metric(a_file.positions, a, b, c, area);
+				metric(a_moved, ma, mb, mc, movedArea);
+				const float baseDeterminant = a * c - b * b;
+				if (!(baseDeterminant > 1e-20f) || !(area > 0))
+					continue;
+				// Squared stretch along each UV direction: eigenvalues of inverse(base metric) * moved metric.
+				const float m00 = (c * ma - b * mb) / baseDeterminant, m01 = (c * mb - b * mc) / baseDeterminant;
+				const float m10 = (a * mb - b * ma) / baseDeterminant, m11 = (a * mc - b * mb) / baseDeterminant;
+				const float mean = 0.5f * (m00 + m11);
+				const float smallest = mean - std::sqrt(std::max(0.0f, mean * mean - (m00 * m11 - m01 * m10)));
+				if (!std::isfinite(smallest))
+					continue;
+				const float compression = std::clamp(1.0f - std::sqrt(std::max(smallest, 0.0f)), 0.0f, 0.5f) * 2.0f;
+				float dx = m01, dy = smallest - m00;
+				if (dx * dx + dy * dy < 1e-12f) {
+					dx = smallest - m11;
+					dy = m10;
+				}
+				const float length = std::sqrt(dx * dx + dy * dy);
+				V3 value{};
+				if (length > 1e-6f) {
+					dx /= length;
+					dy /= length;
+					value = V3{ dx * dx - dy * dy, 2.0f * dx * dy, 0.0f } * compression;
+				}
+				for (const auto corner : uvFace) {
+					auto& sum = a_creases[size_t(corner) * CreaseLayerCount + a_layer];
+					sum = sum + value * area;
+					weights[corner] += area;
+				}
+			}
+			for (size_t i = 0; i < weights.size(); ++i)
+				if (weights[i] > 0) {
+					auto& sum = a_creases[i * CreaseLayerCount + a_layer];
+					sum = sum * (1.0f / weights[i]);
+				}
+		}
+
+		/// Per-vertex normal change of each layer, `LayerCount` values per vertex, and per-UV-vertex compression
+		/// of the crease layers, `CreaseLayerCount` values per UV vertex.
+		std::vector<V3> NormalDeltas(const TriFile& a_file, uint32_t& a_missingLayers, std::vector<V3>& a_creases)
+		{
+			a_creases.assign(a_file.uvs.size() * CreaseLayerCount, {});
 			const size_t vertexCount = a_file.positions.size();
 
 			// Vertices split along UV seams share a position; they must share a normal or the seam shows.
@@ -248,6 +318,8 @@ namespace SkinWrinkles
 						moved[i] = moved[i] + V3{ float(offset[0]), float(offset[1]), float(offset[2]) } * scale;
 					}
 				}
+				if (layer < CreaseLayerCount)
+					Compression(a_file, moved, layer, a_creases);
 				const auto changed = normals(moved);
 				for (size_t i = 0; i < vertexCount; ++i)
 					deltas[i * LayerCount + layer] = changed[shared[i]] - base[shared[i]];
@@ -255,8 +327,8 @@ namespace SkinWrinkles
 			return deltas;
 		}
 
-		/// Draws the per-vertex deltas into the UV layout, then pads the island borders outwards.
-		std::vector<float> Rasterize(const TriFile& a_file, const std::vector<V3>& a_deltas)
+		/// Draws the per-vertex values into the UV layout, then pads the island borders outwards.
+		std::vector<float> Rasterize(const TriFile& a_file, const std::vector<V3>& a_deltas, const std::vector<V3>& a_creases)
 		{
 			constexpr int size = int(MapSize);
 			std::vector<float> texels(size_t(size) * size * Channels);
@@ -297,6 +369,12 @@ namespace SkinWrinkles
 							out[layer * 3 + 1] = value.y;
 							out[layer * 3 + 2] = value.z;
 						}
+						for (uint32_t layer = 0; layer < CreaseLayerCount; ++layer) {
+							const V3 value = a_creases[uvFace[0] * CreaseLayerCount + layer] * w0 + a_creases[uvFace[1] * CreaseLayerCount + layer] * w1 +
+							                 a_creases[uvFace[2] * CreaseLayerCount + layer] * w2;
+							out[CreaseChannel + layer * 3] = value.x;
+							out[CreaseChannel + layer * 3 + 1] = value.y;
+						}
 					}
 				}
 			}
@@ -335,15 +413,15 @@ namespace SkinWrinkles
 
 		winrt::com_ptr<ID3D11ShaderResourceView> Upload(std::vector<float> a_texels, const std::string& a_path)
 		{
-			// R10G10B10A2: a change of -1..1 per axis around 512, so no change decodes to exactly zero.
+			// R10G10B10A2: -1..1 per channel around 512, so no change decodes to exactly zero.
 			const auto encode = [](float a_value) {
 				return uint32_t(std::clamp(std::lround(a_value * 511.0f) + 512l, 0l, 1023l));
 			};
-			std::vector<std::vector<uint32_t>> images(size_t(LayerCount) * MipLevels);
+			std::vector<std::vector<uint32_t>> images(size_t(SliceCount) * MipLevels);
 			std::vector<D3D11_SUBRESOURCE_DATA> initial(images.size());
 			uint32_t size = MapSize;
 			for (uint32_t mip = 0; mip < MipLevels; ++mip) {
-				for (uint32_t layer = 0; layer < LayerCount; ++layer) {
+				for (uint32_t layer = 0; layer < SliceCount; ++layer) {
 					auto& image = images[size_t(layer) * MipLevels + mip];
 					image.resize(size_t(size) * size);
 					for (size_t pixel = 0; pixel < image.size(); ++pixel) {
@@ -370,7 +448,7 @@ namespace SkinWrinkles
 			D3D11_TEXTURE2D_DESC desc{};
 			desc.Width = desc.Height = MapSize;
 			desc.MipLevels = MipLevels;
-			desc.ArraySize = LayerCount;
+			desc.ArraySize = SliceCount;
 			desc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
 			desc.SampleDesc.Count = 1;
 			desc.Usage = D3D11_USAGE_IMMUTABLE;
@@ -398,10 +476,11 @@ namespace SkinWrinkles
 				if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<uint32_t>(bytes.size())))
 					throw std::runtime_error("file could not be read");
 				const auto file = Parse(bytes);
-				const auto deltas = NormalDeltas(file, a_entry.missingLayers);
+				std::vector<V3> creases;
+				const auto deltas = NormalDeltas(file, a_entry.missingLayers, creases);
 				if (a_entry.missingLayers == LayerCount)
 					throw std::runtime_error("file has no expression morphs");
-				a_entry.view = Upload(Rasterize(file, deltas), a_entry.path);
+				a_entry.view = Upload(Rasterize(file, deltas, creases), a_entry.path);
 				a_entry.vertexCount = static_cast<uint32_t>(file.positions.size());
 				a_entry.valid = true;
 				const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
