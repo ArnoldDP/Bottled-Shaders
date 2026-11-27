@@ -8,6 +8,7 @@
 #include "Skin/Persistence/Characters.h"
 #include "Skin/Runtime/Surfaces.h"
 #include "Skin/Runtime/Textures.h"
+#include "Skin/Runtime/Frames.h"
 #include "Skin/Runtime/Wrinkles.h"
 
 #include <mutex>
@@ -73,9 +74,9 @@ struct Skin : Feature
 		float4 WetParams{ 512.0f, 0.7f, 10.0f, 4.0f };
 		/// Mod folder that receives material files saved by the editor; empty means the game's Data folder.
 		std::string MaterialOutputFolder;
+		bool ShapeCorrection = true;  ///< Body normal maps are turned to fit the shape of the mesh they are drawn on.
+		bool ProjectedDetail = true;  ///< Detail normals on bodies with model-space normal maps are projected from the mesh, not from UVs.
 		bool EnableWrinkles = true;
-		float WrinkleStrength = 1.0f;
-		float CreaseStrength = 0.6f;
 		float CreaseDensity = 100.0f;     ///< Crease lines per unit of UV.
 		float WrinkleDistance = 1500.0f;  ///< Game units from the camera at which wrinkles have faded out.
 	} settings;
@@ -97,8 +98,8 @@ struct Skin : Feature
 		float4 materialFlags;
 		SkinData profile;
 		float4 faceWeights[7];  ///< Head only: `FaceWeights`, one value per wrinkle layer.
-		float4 debugParams;    ///< x: debug view (1 face weights, 2 wrinkle normal change, 3 crease amount).
-		float4 wrinkleParams;  ///< x: wrinkle strength, 0 when the head has no wrinkle map; y: crease strength; z: crease density.
+		float4 debugParams;    ///< x: debug view (1 face weights, 2 wrinkle normal change, 3 crease amount, 4 mesh position, 5 shape correction).
+		float4 wrinkleParams;  ///< Heads: x wrinkle strength, 0 without a wrinkle map; y crease strength; z crease density. Bodies with a body map: x shape correction strength; w detail tiles per mesh unit and UV tile.
 	};
 	static_assert(sizeof(SkinData) == 128);
 	static_assert(sizeof(PerGeometryData) == 304);
@@ -153,6 +154,9 @@ private:
 		std::array<std::shared_ptr<TextureEntry>, SkinMaterials::TextureCount> textures;
 		std::string diagnostic;
 		std::shared_ptr<SkinWrinkles::Entry> wrinkles;  ///< Head with model-space normals only.
+		std::shared_ptr<SkinFrames::Entry> frames;      ///< Body shape with model-space normals only.
+		std::shared_ptr<SkinFrames::Entry> nextFrames;  ///< Being baked after the shape changed; replaces frames when done.
+		uint64_t shapeFingerprint = 0;                  ///< SkinFrames::Fingerprint when the map was last requested.
 		uint32_t vertexCount = 0;
 		uint32_t frame = 0;
 		uint64_t revision = 0;
@@ -316,6 +320,8 @@ private:
 	bool debugExpressionWeights = false;  ///< Not saved: tints heads by their face weights.
 	bool debugWrinkleNormals = false;     ///< Not saved: shows how far wrinkles turn each head normal.
 	bool debugCreases = false;            ///< Not saved: shows how strongly each head pixel is creasing.
+	bool debugShapeCorrection = false;    ///< Not saved: shows how far each body pixel's normal is turned to fit the mesh.
+	bool debugMeshPositions = false;      ///< Not saved: shows the baked mesh position on bodies that have a map.
 	struct Hooks
 	{
 		struct SetupGeometry

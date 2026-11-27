@@ -27,8 +27,8 @@ namespace Skin
 		// Head only, one weight per wrinkle layer: [0] brow raise left, right, brow furrow left, right;
 		// [1] squint left, right, blink left, right; [2] smile, snarl, shout, sad; [3..6] the 16 lip-sync shapes
 		float4 skinFaceWeights[7];
-		float4 skinDebugParams;   // x: debug view (1 face weights, 2 wrinkle normal change, 3 crease amount)
-		float4 skinWrinkleParams; // x: wrinkle strength, 0 when the head has no wrinkle map; y: crease strength; z: crease density
+		float4 skinDebugParams;   // x: debug view (1 face weights, 2 wrinkle normal change, 3 crease amount, 4 mesh position, 5 shape correction)
+		float4 skinWrinkleParams; // x: wrinkle strength, 0 when the head has no wrinkle map; y: crease strength; z: crease density; w: detail tiles per mesh unit and UV tile when the slot holds a body's mesh position map, else 0
 	};
 
 	// Baked per head type from its expression morphs, R10G10B10A2 holding -1..1 around 512.
@@ -144,6 +144,56 @@ namespace Skin
 #if defined(CS_SKIN_SHADING)
 	Texture2D<float4> TexSkinDetailNormal : register(t72);
 	SamplerState DetailSampler : register(s15);
+
+	// xyz: where a pixel of a body shape sits on its unposed mesh, from its baked map; see SkinFrames in the plugin.
+	// w: 0 where the texture layout is too squeezed for the map to hold a usable position, 1 elsewhere.
+	float4 SampleMeshPosition(float2 uv, SamplerState samplerState)
+	{
+		const float4 texel = TexSkinWrinkles.SampleLevel(samplerState, float3(uv, 0), 0);
+		return float4(texel.xyz * 256.0f - 128.0f, texel.w);
+	}
+
+	// The change to a body's model-space normal that fits its normal map to the shape of its mesh.
+	float3 SampleShapeCorrection(float2 uv, SamplerState samplerState)
+	{
+		return TexSkinWrinkles.SampleLevel(samplerState, float3(uv, 1), 0).xyz * 4.0f - 2.0f;
+	}
+
+	float3 UnpackDetailNormal(float2 coords, float weight, bool normalOnly, float footprint)
+	{
+		float3 detail = TexSkinDetailNormal.SampleGrad(DetailSampler, coords, float2(footprint, 0), float2(0, footprint)).rgb * 2.0f - 1.0f;
+		if (normalOnly)
+			detail.z = sqrt(saturate(1.0f - dot(detail.xy, detail.xy)));
+		return normalize(float3(detail.xy * weight, max(detail.z, 1e-4f)));
+	}
+
+	// The detail normal projected along the three mesh axes and blended by facing, so it needs no tangents and
+	// does not follow the texture layout. Returns the detailed normal in mesh space.
+	// [Ben Golus 2017, "Normal Mapping for a Triplanar Shader"]
+	float3 ProjectedDetailNormal(float3 coords, float3 normal, float weight, bool normalOnly, float footprint)
+	{
+		float3 blend = abs(normal);
+		blend *= blend;
+		blend *= blend;
+		blend /= blend.x + blend.y + blend.z;
+		float3 result = 0;
+		[branch] if (blend.x > 0.01f)
+		{
+			const float3 detail = UnpackDetailNormal(coords.zy, weight, normalOnly, footprint);
+			result += float3(detail.z * normal.x, detail.y + normal.y, detail.x + normal.z) * blend.x;
+		}
+		[branch] if (blend.y > 0.01f)
+		{
+			const float3 detail = UnpackDetailNormal(coords.xz, weight, normalOnly, footprint);
+			result += float3(detail.x + normal.x, detail.z * normal.y, detail.y + normal.z) * blend.y;
+		}
+		[branch] if (blend.z > 0.01f)
+		{
+			const float3 detail = UnpackDetailNormal(coords.xy, weight, normalOnly, footprint);
+			result += float3(detail.x + normal.x, detail.y + normal.y, detail.z * normal.z) * blend.z;
+		}
+		return normalize(result);
+	}
 
 	float3x3 SurfaceBasis(float3 position, float3 normal, float2 uv)
 	{

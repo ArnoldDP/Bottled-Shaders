@@ -1998,18 +1998,42 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	uint numLights = min(7, uint(NumLightNumShadowLight.x));
 	uint numShadowLights = min(4, uint(NumLightNumShadowLight.y));
 
+#	if defined(CS_SKIN_SHADING) && defined(MODELSPACENORMALS)
+	// Where this pixel sits on the unposed mesh, from the shape's baked map; the scale is zero where there is none.
+	float4 skinMeshPosition = 0;
+	float skinMeshScale = 0;
+#	endif
 #	if defined(CS_SKIN_SHADING) && defined(MODELSPACENORMALS) && defined(SKINNED)
+	const float3x3 skinMeshToWorld = tbn;
+	// A body with a body map: w is not 0, and negative when detail is not projected from it.
+	const bool skinBodyMap = skinEnabled && Skin::skinWrinkleParams.w != 0.0f;
+	float3 skinShapeDelta = 0;
+	[branch] if (skinBodyMap)
+	{
+		[branch] if (Skin::skinWrinkleParams.w > 0.0f)
+		{
+			skinMeshPosition = Skin::SampleMeshPosition(uv, SampNormalSampler);
+			skinMeshScale = Skin::skinWrinkleParams.w;
+		}
+		// The normal map was sculpted on one body shape; turn it to the shape this mesh has.
+		[branch] if (Skin::skinWrinkleParams.x > 0.0f)
+		{
+			skinShapeDelta = Skin::SampleShapeCorrection(uv, SampNormalSampler) * Skin::skinWrinkleParams.x;
+			normal.xyz = normalize(normalize(normal.xyz) + skinShapeDelta);
+		}
+	}
 	// Expression wrinkles: turn the model-space normal the way the current expression turns the surface.
 	// The sculpted normal map stays the base, so scars and veins keep their detail.
 	float3 skinWrinkleDelta = 0;
 	float2 skinCompression = 0;
-	[branch] if (skinEnabled && Skin::skinWrinkleParams.x > 0.0f)
+	[branch] if (skinEnabled && !skinBodyMap && Skin::skinWrinkleParams.x > 0.0f)
 	{
 		const Skin::Wrinkles skinWrinkles = Skin::SampleWrinkles(uv, SampNormalSampler);
 		skinWrinkleDelta = skinWrinkles.normalDelta;
 		skinCompression = skinWrinkles.compression;
 		normal.xyz = normalize(normal.xyz + skinWrinkleDelta);
 	}
+	const float3 skinMeshNormal = normalize(normal.xyz);
 #	endif
 
 #	if defined(MODELSPACENORMALS) && !defined(SKINNED)
@@ -2074,13 +2098,27 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		endif  // MODELSPACENORMALS
 		float3 combinedTangentNormal = tangentNormal;
 		if (skinData.skinDetailParams.w > 0.0f) {
-			float3 detailNormal = Skin::TexSkinDetailNormal.SampleBias(Skin::DetailSampler, detailUV, SharedData::MipBias).rgb * 2.0f - 1.0f;
 			bool normalOnly = Skin::skinMaterialFlags.z > 0.5f;
-			if (normalOnly)
-				detailNormal.z = sqrt(saturate(1.0f - dot(detailNormal.xy, detailNormal.xy)));
 			float detailMask = normalOnly ? 1.0f : saturate(Skin::TexSkinDetailNormal.SampleBias(SampNormalSampler, uv, SharedData::MipBias).a);
 			float detailWeight = skinData.skinDetailParams.z * detailMask;
-			if (detailWeight != 0.0f) {
+			bool detailProjected = false;
+#		if defined(MODELSPACENORMALS) && defined(SKINNED)
+			// Projected from the unposed mesh, the pattern runs unbroken across cuts in the texture layout.
+			[branch] if (detailWeight != 0.0f && skinMeshScale > 0.0f)
+			{
+				const float detailScale = skinData.skinDetailParams.x * skinMeshScale;
+				const float detailFootprint = skinWorldPerUV * skinUVFootprint * detailScale * exp2(SharedData::MipBias);
+				// Where the layout is squeezed the position is unusable, and UV detail would smear there too: no detail.
+				const float3 meshNormal = Skin::ProjectedDetailNormal(skinMeshPosition.xyz * detailScale, skinMeshNormal, detailWeight * skinMeshPosition.w, normalOnly, detailFootprint);
+				worldNormal.xyz = normalize(mul(skinMeshToWorld, meshNormal));
+				combinedTangentNormal = normalize(mul(tbnTr, worldNormal.xyz));
+				detailProjected = true;
+			}
+#		endif
+			if (detailWeight != 0.0f && !detailProjected) {
+				float3 detailNormal = Skin::TexSkinDetailNormal.SampleBias(Skin::DetailSampler, detailUV, SharedData::MipBias).rgb * 2.0f - 1.0f;
+				if (normalOnly)
+					detailNormal.z = sqrt(saturate(1.0f - dot(detailNormal.xy, detailNormal.xy)));
 				detailNormal = normalize(float3(detailNormal.xy * detailWeight, max(detailNormal.z, 1e-4f)));
 				combinedTangentNormal = normalize(ReorientNormal(tangentNormal, detailNormal));
 				worldNormal.xyz = normalize(mul(tbn, combinedTangentNormal));
@@ -3965,6 +4003,10 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 			psout.Diffuse.xyz = saturate(abs(skinWrinkleDelta) * 4.0f);
 		if (Skin::skinDebugParams.x > 2.5f)
 			psout.Diffuse.xyz = Skin::CreaseAmount(skinCompression);
+		if (Skin::skinDebugParams.x > 3.5f)
+			psout.Diffuse.xyz = frac(skinMeshPosition.xyz * 0.125f) * skinMeshPosition.w;
+		if (Skin::skinDebugParams.x > 4.5f)
+			psout.Diffuse.xyz = saturate(abs(skinShapeDelta) * 2.0f);
 #			endif
 		psout.Specular.xyz = 0;
 	}

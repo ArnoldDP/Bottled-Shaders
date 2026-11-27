@@ -213,6 +213,9 @@ Skin::GeometryEntry& Skin::Observe(RE::BSGeometry* a_geometry, RE::BSShaderPrope
 		entry.head = SkinSurfaces::IsHead(a_geometry);
 		entry.thickness = SkinSurfaces::HasThickness(a_property);
 		entry.wrinkles = nullptr;
+		entry.frames = nullptr;
+		entry.nextFrames = nullptr;
+		entry.shapeFingerprint = 0;
 		entry.vertexCount = 0;
 		if (entry.head && a_property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kModelSpaceNormals)) {
 			if (auto* shape = a_geometry->AsTriShape())
@@ -220,6 +223,24 @@ Skin::GeometryEntry& Skin::Observe(RE::BSGeometry* a_geometry, RE::BSShaderPrope
 			entry.wrinkles = SkinWrinkles::Request(actor);
 		}
 		entry.ready = false;
+	}
+	if (!entry.head && a_property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kModelSpaceNormals)) {
+		if (entry.nextFrames && entry.nextFrames->done) {
+			entry.frames = std::move(entry.nextFrames);
+			entry.nextFrames = nullptr;
+		}
+		// Morphs and late-loading textures change what the map must hold. One bake at a time per shape: while a
+		// slider is dragged the fingerprint keeps changing, and the last shape is picked up when the bake ends.
+		if (!entry.nextFrames) {
+			if (const auto fingerprint = SkinFrames::Fingerprint(a_geometry, material->normalTexture.get()); fingerprint != entry.shapeFingerprint) {
+				entry.shapeFingerprint = fingerprint;
+				auto requested = SkinFrames::Request(a_geometry, material->normalTexture.get());
+				if (!entry.frames || !requested)
+					entry.frames = std::move(requested);
+				else if (requested != entry.frames)
+					entry.nextFrames = std::move(requested);
+			}
+		}
 	}
 	return entry;
 }
@@ -468,7 +489,23 @@ void Skin::BSLightingShader_SetupGeometry(RE::BSRenderPass* a_pass)
 				if (const auto& wrinkles = entry.wrinkles; settings.EnableWrinkles && wrinkles && wrinkles->done && wrinkles->valid &&
 														   wrinkles->vertexCount == entry.vertexCount) {
 					pendingWrinkles = wrinkles->view.get();
-					data.wrinkleParams = { settings.WrinkleStrength * wrinkleFade, settings.CreaseStrength * creaseFade, settings.CreaseDensity, 0 };
+					// Strengths come from the character's resolved material once it is prepared, the common settings until then.
+					const bool prepared = entry.ready && entry.revision == revision && entry.characterRevision == characterRevision;
+					const auto& strengths = prepared ? entry.effective.parameters : settings.DefaultProfile;
+					data.wrinkleParams = { strengths[Parameter::WrinkleStrength] * wrinkleFade, strengths[Parameter::CreaseStrength] * creaseFade, settings.CreaseDensity, 0 };
+				}
+			}
+			// Bodies use the wrinkle slot for their body map: a shape is a head or a body, never both.
+			if (const auto& frames = entry.frames; !entry.head && frames && frames->done && frames->valid) {
+				const bool correct = settings.ShapeCorrection && frames->corrected;
+				if (correct || settings.ProjectedDetail) {
+					pendingWrinkles = frames->view.get();
+					// A negative scale binds the map without projecting detail from it.
+					data.wrinkleParams = { correct ? 1.0f : 0.0f, 0, 0, (settings.ProjectedDetail ? 1.0f : -1.0f) / SkinFrames::UnitsPerUV };
+					if (debugMeshPositions && settings.ProjectedDetail)
+						data.debugParams.x = 4;
+					if (debugShapeCorrection && correct)
+						data.debugParams.x = 5;
 				}
 			}
 			if (entry.ready && entry.revision == revision && entry.characterRevision == characterRevision) {

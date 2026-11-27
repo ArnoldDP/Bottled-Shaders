@@ -41,6 +41,9 @@ namespace
 		case Parameter::NormalShadowHardness:
 		case Parameter::ContactShadowStrength:
 			return 6;
+		case Parameter::WrinkleStrength:
+		case Parameter::CreaseStrength:
+			return 7;
 		default:
 			return 1;
 		}
@@ -60,8 +63,8 @@ void Skin::DrawMaterialControls()
 	const auto* current = LayerChanges(layer);
 	auto changes = current ? *current : Changes{};
 
-	const char* sections[] = { T("feature.skin.section_textures", "Textures"), T("feature.skin.section_specular", "Dual specular lobes"), T("feature.skin.section_fuzz", "Fuzz and edges"), T("feature.skin.section_transmission", "Transmission and SSS"), T("feature.skin.section_detail", "Detail normals"), T("feature.skin.section_wetness", "Wet response"), T("feature.skin.section_shadows", "Shadows") };
-	Util::SegmentedControl("##skin_sections", sections, 7, editor.section);
+	const char* sections[] = { T("feature.skin.section_textures", "Textures"), T("feature.skin.section_specular", "Dual specular lobes"), T("feature.skin.section_fuzz", "Fuzz and edges"), T("feature.skin.section_transmission", "Transmission and SSS"), T("feature.skin.section_detail", "Detail normals"), T("feature.skin.section_wetness", "Wet response"), T("feature.skin.section_shadows", "Shadows"), T("feature.skin.section_wrinkles", "Wrinkles") };
+	Util::SegmentedControl("##skin_sections", sections, 8, editor.section);
 	ImGui::Spacing();
 	const auto effective = Apply(inherited, changes);
 	switch (editor.section) {
@@ -79,6 +82,9 @@ void Skin::DrawMaterialControls()
 		break;
 	case 6:
 		Util::Text::WrappedSecondary("%s", T("feature.skin.shadow_section_help", "Normal map shadows trace the sun across the skin's own normal map, so wrinkles and muscle grooves shade themselves. Length is in game units. Screen-space shadow strength scales contact shadows from other geometry, such as hair, on this skin."));
+		break;
+	case 7:
+		Util::Text::WrappedSecondary("%s", T("feature.skin.wrinkle_section_help", "How strongly this skin follows facial expressions. Wrinkle strength turns the surface with the expression; crease strength draws fine lines where it squeezes the skin, and 0 turns them off. Set them on a character to age or smooth one face."));
 		break;
 	default:
 		break;

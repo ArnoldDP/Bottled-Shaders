@@ -42,9 +42,14 @@ void Skin::LoadSettings(json& a_json)
 		number("WetFadeTime", next.WetFadeTime, 0, 50);
 		number("StartSweat", next.StartSweat, 0, 1);
 		number("FullSweat", next.FullSweat, 0, 1);
+		next.ProjectedDetail = a_json.value("ProjectedDetail", next.ProjectedDetail);
+		next.ShapeCorrection = a_json.value("ShapeCorrection", next.ShapeCorrection);
 		next.EnableWrinkles = a_json.value("EnableWrinkles", next.EnableWrinkles);
-		number("WrinkleStrength", next.WrinkleStrength, 0, 3);
-		number("CreaseStrength", next.CreaseStrength, 0, 3);
+		// Both strengths were global settings before they became per-material parameters.
+		if (!profile.contains("WrinkleStrength"))
+			number("WrinkleStrength", next.DefaultProfile[Parameter::WrinkleStrength], 0, 3);
+		if (!profile.contains("CreaseStrength"))
+			number("CreaseStrength", next.DefaultProfile[Parameter::CreaseStrength], 0, 3);
 		number("CreaseDensity", next.CreaseDensity, 20, 400);
 		number("WrinkleDistance", next.WrinkleDistance, 100, 10000);
 		if (a_json.contains("WetParams")) {
@@ -72,8 +77,8 @@ void Skin::SaveSettings(json& a_json)
 		{ "DetailTexture", settings.DetailTexture }, { "MaterialOutputFolder", settings.MaterialOutputFolder },
 		{ "ExtraSkinWetness", settings.ExtraSkinWetness }, { "WetFadeTime", settings.WetFadeTime },
 		{ "StartSweat", settings.StartSweat }, { "FullSweat", settings.FullSweat }, { "WetParams", settings.WetParams },
-		{ "EnableWrinkles", settings.EnableWrinkles }, { "WrinkleStrength", settings.WrinkleStrength },
-		{ "CreaseStrength", settings.CreaseStrength }, { "CreaseDensity", settings.CreaseDensity }, { "WrinkleDistance", settings.WrinkleDistance } };
+		{ "ProjectedDetail", settings.ProjectedDetail }, { "ShapeCorrection", settings.ShapeCorrection }, { "EnableWrinkles", settings.EnableWrinkles },
+		{ "CreaseDensity", settings.CreaseDensity }, { "WrinkleDistance", settings.WrinkleDistance } };
 }
 
 void Skin::RestoreDefaultSettings()
@@ -112,17 +117,20 @@ void Skin::DrawSettings()
 	if (Util::Button(T("feature.skin.reload_skin_resources", "Reload skin resources")))
 		ReloadResources();
 	DrawGlobalSettings();
+	ImGui::Checkbox(T("feature.skin.shape_correction", "Fit body normal maps to the body shape"), &settings.ShapeCorrection);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T("feature.skin.shape_correction_tooltip", "A body normal map is sculpted on one body shape. On a body built with another preset, or changed by morphs, it lights the shape it was made for instead of the one you see. When on, each body compares its real shape with the one in its normal map and turns the lighting to fit, keeping sculpted detail such as muscles and collarbones. Prepared once per body in the background, and again when the body changes."));
+	}
+	ImGui::Checkbox(T("feature.skin.projected_detail", "Seamless detail normals on bodies"), &settings.ProjectedDetail);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T("feature.skin.projected_detail_tooltip", "When on, the detail normal pattern on bodies is laid out from the shape of the mesh instead of its texture layout, so it does not break where the texture is cut and has the same size on body, hands and feet. Each body shape gets a small map, prepared once in the background. When off, the pattern follows the texture layout."));
+	}
 	ImGui::Checkbox(T("feature.skin.enable_wrinkles", "Expression wrinkles"), &settings.EnableWrinkles);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
-		ImGui::Text("%s", T("feature.skin.enable_wrinkles_tooltip", "Turns the surface normals of heads with model-space normal maps to follow facial expressions. Each head type is prepared once, in the background, from its expression morphs."));
+		ImGui::Text("%s", T("feature.skin.enable_wrinkles_tooltip", "Turns the surface normals of heads with model-space normal maps to follow facial expressions. Each head type is prepared once, in the background, from its expression morphs. Wrinkle and crease strength are common skin parameters, so a skin texture or a character can set its own."));
 	}
 	{
 		auto disabled = Util::DisableGuard(!settings.EnableWrinkles);
-		ImGui::SliderFloat(T("feature.skin.wrinkle_strength", "Wrinkle strength"), &settings.WrinkleStrength, 0, 3, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-		ImGui::SliderFloat(T("feature.skin.crease_strength", "Crease strength"), &settings.CreaseStrength, 0, 3, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-		if (auto _tt = Util::HoverTooltipWrapper()) {
-			ImGui::Text("%s", T("feature.skin.crease_strength_tooltip", "Fine lines that appear where an expression squeezes the skin, running across the squeeze. 0 turns them off."));
-		}
 		ImGui::SliderFloat(T("feature.skin.crease_density", "Crease density"), &settings.CreaseDensity, 20, 400, "%.0f", ImGuiSliderFlags_AlwaysClamp);
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T("feature.skin.crease_density_tooltip", "How closely the crease lines are spaced. Higher is finer."));
@@ -164,6 +172,27 @@ void Skin::DrawDebugSection()
 	ImGui::Checkbox(T("feature.skin.debug_creases", "Show crease amount"), &debugCreases);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T("feature.skin.debug_creases_tooltip", "Shows how strongly the current expression squeezes each head pixel, before the crease lines are drawn. Not saved."));
+	}
+	ImGui::Checkbox(T("feature.skin.debug_shape_correction", "Show body shape correction"), &debugShapeCorrection);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T("feature.skin.debug_shape_correction_tooltip", "Colours bodies by how far their normal map is turned to fit the mesh. Black means no change, which is what a body with the shape its normal map was made for should show. Bright areas are where the shape differs. Not saved."));
+	}
+	ImGui::Checkbox(T("feature.skin.debug_mesh_positions", "Show mesh positions"), &debugMeshPositions);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T("feature.skin.debug_mesh_positions_tooltip", "Colours bodies that have a mesh position map with repeating bands. The bands should run unbroken across the whole body, including where the texture layout is cut. Black marks places where the layout is too squeezed for detail. Bodies without a map keep their normal shading. Not saved."));
+	}
+	if (ImGui::TreeNode(T("feature.skin.debug_mesh_position_maps", "Body maps"))) {
+		for (const auto& map : SkinFrames::Entries()) {
+			if (!map->done)
+				ImGui::Text(T("feature.skin.debug_mesh_position_map_baking", "%u vertices: baking"), map->vertexCount);
+			else if (!map->valid)
+				ImGui::Text(T("feature.skin.debug_mesh_position_map_failed", "%u vertices: not used, texture layout overlaps"), map->vertexCount);
+			else if (!map->corrected)
+				ImGui::Text(T("feature.skin.debug_mesh_position_map_ready", "%u vertices, %u triangles: ready"), map->vertexCount, map->triangleCount);
+			else
+				ImGui::Text(T("feature.skin.debug_body_map_corrected", "%u vertices, %u triangles: ready, shape change %.3f"), map->vertexCount, map->triangleCount, map->meanChange);
+		}
+		ImGui::TreePop();
 	}
 	if (ImGui::TreeNode(T("feature.skin.debug_wrinkle_maps", "Wrinkle maps"))) {
 		for (const auto& map : SkinWrinkles::Entries()) {

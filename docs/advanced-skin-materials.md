@@ -103,6 +103,8 @@ A file is applied as a whole or not at all. A syntax error, an unknown parameter
 | NormalShadowLength                |           1.5 | 0.1–4.0   |
 | NormalShadowHardness              |           6.0 | 1.0–32.0  |
 | ContactShadowStrength             |           0.5 | 0.0–1.0   |
+| WrinkleStrength                   |           1.0 | 0.0–3.0   |
+| CreaseStrength                    |           0.6 | 0.0–3.0   |
 
 Factory values are the defaults of the common settings, not values baked into a material.
 
@@ -127,6 +129,8 @@ Extension textures use an independent 2D DDS loader. RGBA8 and BC1/2/3/7 are sup
 Detail RGB samples the transformed main UV multiplied by detail tiling, with a wrap sampler. Alpha samples the transformed main UV separately, so mask regions do not move when tiling changes. Tangent-space detail is composed using RNM; model-space base normals use a surface basis derived from world position and main UV. An empty detail input uses the global detail texture. Body tiling applies outside the head.
 
 Normal map shadows trace the sun for `NormalShadowLength` game units across the base normal map (model-space or tangent-space; the detail texture is excluded) and fade out between 512 and 1024 units from the camera. `ContactShadowStrength` scales screen-space contact shadows on skin; their light-angle fade uses the normal before detail is applied.
+
+`WrinkleStrength` scales how far facial expressions turn a head's normals, and `CreaseStrength` the fine lines drawn where an expression squeezes the skin (0 turns them off). Both only affect heads with model-space normal maps. Set them under `all` in a character file to age or smooth one face, for example `"parameters": { "WrinkleStrength": 1.4, "CreaseStrength": 1.2 }`.
 
 Post-process SSS continues to receive the scalar `baseColor.a * SSSAmount` through the existing render target and keeps the existing SSS feature and profile. Transmission is a separate direct-light term.
 
