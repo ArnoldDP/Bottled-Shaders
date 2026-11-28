@@ -71,6 +71,8 @@ namespace SkinMaterials
 			return T("feature.skin.wrinkle_strength", "Wrinkle strength");
 		case Parameter::CreaseStrength:
 			return T("feature.skin.crease_strength", "Crease strength");
+		case Parameter::BloodFlow:
+			return T("feature.skin.blood_flow", "Expression blood flow");
 		default:
 			return "";
 		}
@@ -78,7 +80,7 @@ namespace SkinMaterials
 	const char* SettingName(size_t a_index)
 	{
 		static constexpr std::array<const char*, ParameterCount> names{
-			"SkinMainRoughness", "F0", "FuzzStrength", "EnableSkinDetail", "SkinDetailStrength", "SkinDetailTiling", "SSSAmount", "Translucency", "sssWidth", "WetResponse", "SkinSecondRoughness", "SkinSpecularTexMultiplier", "SecondarySpecularStrength", "BaseColorMultiplier", "PhysicalMainRoughnessMultiplier", "PhysicalSecondRoughnessMultiplier", "PhysicalSpecularStrength", "ExtraEdgeRoughness", "FuzzRoughness", "FuzzF0", "UseSSS", "BodyTilingMultiplier", "NormalShadowStrength", "NormalShadowLength", "NormalShadowHardness", "ContactShadowStrength", "WrinkleStrength", "CreaseStrength"
+			"SkinMainRoughness", "F0", "FuzzStrength", "EnableSkinDetail", "SkinDetailStrength", "SkinDetailTiling", "SSSAmount", "Translucency", "sssWidth", "WetResponse", "SkinSecondRoughness", "SkinSpecularTexMultiplier", "SecondarySpecularStrength", "BaseColorMultiplier", "PhysicalMainRoughnessMultiplier", "PhysicalSecondRoughnessMultiplier", "PhysicalSpecularStrength", "ExtraEdgeRoughness", "FuzzRoughness", "FuzzF0", "UseSSS", "BodyTilingMultiplier", "NormalShadowStrength", "NormalShadowLength", "NormalShadowHardness", "ContactShadowStrength", "WrinkleStrength", "CreaseStrength", "BloodFlow"
 		};
 		return names.at(a_index);
 	}

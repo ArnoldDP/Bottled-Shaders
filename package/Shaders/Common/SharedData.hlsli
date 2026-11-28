@@ -563,6 +563,7 @@ namespace SharedData
 		float4 physicalParams;
 		float4 wetParams;
 		float4 shadowParams;
+		float4 eyeParams;  // Eyes only, from the common settings. x: eyelid shadow strength; y: how far shading uses the smooth eyeball normal
 	};
 
 	struct VanillaFresnelSettings

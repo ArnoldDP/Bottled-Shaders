@@ -43,6 +43,7 @@ namespace
 			return 6;
 		case Parameter::WrinkleStrength:
 		case Parameter::CreaseStrength:
+		case Parameter::BloodFlow:
 			return 7;
 		default:
 			return 1;
@@ -84,7 +85,7 @@ void Skin::DrawMaterialControls()
 		Util::Text::WrappedSecondary("%s", T("feature.skin.shadow_section_help", "Normal map shadows trace the sun across the skin's own normal map, so wrinkles and muscle grooves shade themselves. Length is in game units. Screen-space shadow strength scales contact shadows from other geometry, such as hair, on this skin."));
 		break;
 	case 7:
-		Util::Text::WrappedSecondary("%s", T("feature.skin.wrinkle_section_help", "How strongly this skin follows facial expressions. Wrinkle strength turns the surface with the expression; crease strength draws fine lines where it squeezes the skin, and 0 turns them off. Set them on a character to age or smooth one face."));
+		Util::Text::WrappedSecondary("%s", T("feature.skin.wrinkle_section_help", "How strongly this skin follows facial expressions. Wrinkle strength turns the surface with the expression; crease strength draws fine lines where it squeezes the skin, and 0 turns them off. Expression blood flow reddens skin that bunches up and pales skin that is pulled thin. Set them on a character to age or smooth one face."));
 		break;
 	default:
 		break;

@@ -42,6 +42,8 @@ void Skin::LoadSettings(json& a_json)
 		number("WetFadeTime", next.WetFadeTime, 0, 50);
 		number("StartSweat", next.StartSweat, 0, 1);
 		number("FullSweat", next.FullSweat, 0, 1);
+		number("EyelidShadow", next.EyelidShadow, 0, 1);
+		number("EyeSmoothNormal", next.EyeSmoothNormal, 0, 1);
 		next.ProjectedDetail = a_json.value("ProjectedDetail", next.ProjectedDetail);
 		next.ShapeCorrection = a_json.value("ShapeCorrection", next.ShapeCorrection);
 		next.EnableWrinkles = a_json.value("EnableWrinkles", next.EnableWrinkles);
@@ -77,6 +79,7 @@ void Skin::SaveSettings(json& a_json)
 		{ "DetailTexture", settings.DetailTexture }, { "MaterialOutputFolder", settings.MaterialOutputFolder },
 		{ "ExtraSkinWetness", settings.ExtraSkinWetness }, { "WetFadeTime", settings.WetFadeTime },
 		{ "StartSweat", settings.StartSweat }, { "FullSweat", settings.FullSweat }, { "WetParams", settings.WetParams },
+		{ "EyelidShadow", settings.EyelidShadow }, { "EyeSmoothNormal", settings.EyeSmoothNormal },
 		{ "ProjectedDetail", settings.ProjectedDetail }, { "ShapeCorrection", settings.ShapeCorrection }, { "EnableWrinkles", settings.EnableWrinkles },
 		{ "CreaseDensity", settings.CreaseDensity }, { "WrinkleDistance", settings.WrinkleDistance } };
 }
@@ -117,6 +120,14 @@ void Skin::DrawSettings()
 	if (Util::Button(T("feature.skin.reload_skin_resources", "Reload skin resources")))
 		ReloadResources();
 	DrawGlobalSettings();
+	ImGui::SliderFloat(T("feature.skin.eyelid_shadow", "Eyelid shadow"), &settings.EyelidShadow, 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T("feature.skin.eyelid_shadow_tooltip", "Darkens the eyeball towards the upper lid, and a little towards the lower one, as the lids and lashes shade it. 0 turns it off. Assumes the head is roughly upright."));
+	}
+	ImGui::SliderFloat(T("feature.skin.eye_smooth_normal", "Smooth eyeball shading"), &settings.EyeSmoothNormal, 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T("feature.skin.eye_smooth_normal_tooltip", "At 1, eyes are lit as a perfect sphere around the centre of each eye, which gives a clean, round, wet highlight. At 0 they use their own mesh and normal map, as before."));
+	}
 	ImGui::Checkbox(T("feature.skin.shape_correction", "Fit body normal maps to the body shape"), &settings.ShapeCorrection);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T("feature.skin.shape_correction_tooltip", "A body normal map is sculpted on one body shape. On a body built with another preset, or changed by morphs, it lights the shape it was made for instead of the one you see. When on, each body compares its real shape with the one in its normal map and turns the lighting to fit, keeping sculpted detail such as muscles and collarbones. Prepared once per body in the background, and again when the body changes."));

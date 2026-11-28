@@ -348,6 +348,8 @@ Skin::SkinData Skin::MakeData(const SkinMaterials::Material& a_material, bool a_
 	data.physicalParams = { p[Parameter::PhysicalMainRoughnessMultiplier], p[Parameter::PhysicalSecondRoughnessMultiplier], p[Parameter::PhysicalSpecularStrength], p[Parameter::WetResponse] };
 	data.wetParams = settings.WetParams;
 	data.shadowParams = { p[Parameter::NormalShadowStrength], p[Parameter::NormalShadowLength], p[Parameter::NormalShadowHardness], p[Parameter::ContactShadowStrength] };
+	if (settings.EnableSkin)
+		data.eyeParams = { settings.EyelidShadow, settings.EyeSmoothNormal, 0, 0 };
 	return data;
 }
 
@@ -493,6 +495,7 @@ void Skin::BSLightingShader_SetupGeometry(RE::BSRenderPass* a_pass)
 					const bool prepared = entry.ready && entry.revision == revision && entry.characterRevision == characterRevision;
 					const auto& strengths = prepared ? entry.effective.parameters : settings.DefaultProfile;
 					data.wrinkleParams = { strengths[Parameter::WrinkleStrength] * wrinkleFade, strengths[Parameter::CreaseStrength] * creaseFade, settings.CreaseDensity, 0 };
+					data.debugParams.y = strengths[Parameter::BloodFlow] * wrinkleFade;
 				}
 			}
 			// Bodies use the wrinkle slot for their body map: a shape is a head or a body, never both.

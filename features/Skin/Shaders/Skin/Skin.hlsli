@@ -27,20 +27,21 @@ namespace Skin
 		// Head only, one weight per wrinkle layer: [0] brow raise left, right, brow furrow left, right;
 		// [1] squint left, right, blink left, right; [2] smile, snarl, shout, sad; [3..6] the 16 lip-sync shapes
 		float4 skinFaceWeights[7];
-		float4 skinDebugParams;   // x: debug view (1 face weights, 2 wrinkle normal change, 3 crease amount, 4 mesh position, 5 shape correction)
+		float4 skinDebugParams;   // x: debug view (1 face weights, 2 wrinkle normal change, 3 crease amount, 4 mesh position, 5 shape correction); y: expression blood flow strength
 		float4 skinWrinkleParams; // x: wrinkle strength, 0 when the head has no wrinkle map; y: crease strength; z: crease density; w: detail tiles per mesh unit and UV tile when the slot holds a body's mesh position map, else 0
 	};
 
 	// Baked per head type from its expression morphs, R10G10B10A2 holding -1..1 around 512.
 	// Slices 0-27, one per face weight: how that expression turns the head's model-space normal.
 	// Slices 28-39, for the first 12 weights: how it compresses the skin, as half the compression times the
-	// doubled angle of the compression axis in UV space.
+	// doubled angle of the compression axis in UV space, and in z half the change in surface area.
 	Texture2DArray<float4> TexSkinWrinkles : register(t75);
 
 	struct Wrinkles
 	{
 		float3 normalDelta;  // model space
 		float2 compression;  // compression (1 = 50%) times the doubled angle of its UV axis
+		float areaChange;    // change in surface area (1 = 50%): negative where skin bunches up, positive where it is pulled thin
 	};
 
 	Wrinkles SampleWrinkles(float2 uv, SamplerState samplerState)
@@ -50,21 +51,35 @@ namespace Skin
 		Wrinkles result;
 		result.normalDelta = 0;
 		result.compression = 0;
+		result.areaChange = 0;
 		for (uint layer = 0; layer < 28; ++layer) {
 			const float weight = skinFaceWeights[layer >> 2][layer & 3];
 			[branch] if (weight > 0.004f)
 			{
 				const float3 encoded = TexSkinWrinkles.SampleGrad(samplerState, float3(uv, layer), uvDX, uvDY).xyz;
 				result.normalDelta += weight * (encoded * (1023.0f / 511.0f) - 512.0f / 511.0f);
-				[branch] if (layer < 12 && skinWrinkleParams.y > 0.0f)
+				[branch] if (layer < 12 && (skinWrinkleParams.y > 0.0f || skinDebugParams.y > 0.0f))
 				{
-					const float2 squeezed = TexSkinWrinkles.SampleGrad(samplerState, float3(uv, layer + 28), uvDX, uvDY).xy;
-					result.compression += weight * (squeezed * (1023.0f / 511.0f) - 512.0f / 511.0f);
+					const float3 squeezed = weight * (TexSkinWrinkles.SampleGrad(samplerState, float3(uv, layer + 28), uvDX, uvDY).xyz * (1023.0f / 511.0f) - 512.0f / 511.0f);
+					result.compression += squeezed.xy;
+					result.areaChange += squeezed.z;
 				}
 			}
 		}
 		result.normalDelta *= skinWrinkleParams.x;
 		return result;
+	}
+
+	// Blood is pushed into skin that bunches up and out of skin that is pulled thin. Expression morphs change
+	// area by a few percent only, so at strength 1 the tint is full at 6% area change. Skin squeezed along one
+	// axis flushes too, even where it spreads sideways and keeps its area.
+	float3 ApplyBloodFlow(float3 color, float areaChange, float2 compression)
+	{
+		const float strength = skinDebugParams.y;
+		const float flushed = saturate((max(-areaChange, 0.0f) * 8.0f + length(compression) * 1.5f) * strength);
+		const float drained = saturate(max(areaChange, 0.0f) * 8.0f * strength) * (1.0f - flushed);
+		color *= lerp(1.0f, float3(1.02f, 0.70f, 0.67f), flushed);
+		return lerp(color, color * float3(0.94f, 1.06f, 1.09f) + 0.03f, drained * 0.8f);
 	}
 
 	// How strongly the skin creases, 0-1, from the summed compression: nothing below 3%, full at 20%.
@@ -85,8 +100,8 @@ namespace Skin
 		return lerp(lerp(corners.x, corners.y, s.x), lerp(corners.z, corners.w, s.x), s.y);
 	}
 
-	// Tangent-space normal of fine creases running across the compression axis. Grooves are drawn at three
-	// fixed UV angles and blended towards the axis, so the lines stay anchored to the skin while the
+	// Tangent-space normal of fine creases running across the compression axis. Grooves are laid out along
+	// fixed UV angles and bent towards the axis, so the lines stay anchored to the skin while the
 	// expression changes. `uvFootprint` is the UV length one pixel covers; lines finer than that fade out.
 	float3 CreaseNormal(float2 uv, float2 compression, float uvFootprint)
 	{
@@ -101,21 +116,29 @@ namespace Skin
 		const float bend = CreaseNoise(uv * density * 0.17f);
 		const float presence = lerp(0.35f, 1.0f, CreaseNoise(uv * density * 0.06f + 19.0f));
 
-		float2 slope = 0;
-		float total = 0;
-		for (uint i = 0; i < 3; ++i) {
-			const float angle = i * (Math::PI / 3.0f);
-			const float2 across = float2(cos(angle), sin(angle));
-			// Alignment of this fixed direction with the compression axis, in doubled-angle space.
-			float weight = saturate(dot(axis, float2(cos(2.0f * angle), sin(2.0f * angle))));
-			weight *= weight;
-			const float phase = (dot(uv, across) * density + bend + i * 0.37f) * Math::TAU;
-			// Height is a row of narrow grooves, -(0.5 + 0.5 cos)^4; this is its slope along `across`.
-			const float ridge = 0.5f + 0.5f * cos(phase);
-			slope += across * (2.0f * ridge * ridge * ridge * sin(phase)) * weight;
-			total += weight;
-		}
-		slope *= amount * presence / max(total, 1e-4f);
+		// The two fixed directions nearest the axis, 30 degrees apart, and how far the axis is from the first
+		// towards the second. A slow noise wobbles that, so lines do not all turn at the same place.
+		const float spacing = Math::PI / 6.0f;
+		const float turn = 0.5f * atan2(axis.y, axis.x) / spacing + (CreaseNoise(uv * density * 0.05f + 31.0f) - 0.5f) * 0.5f;
+		const float first = floor(turn);
+		const float blend = smoothstep(0.0f, 1.0f, turn - first);
+		float2 across0, across1;
+		sincos(first * spacing, across0.y, across0.x);
+		sincos((first + 1.0f) * spacing, across1.y, across1.x);
+
+		// Blending the two line sets themselves makes them cross or meet at a point. Blending their phase makes one
+		// set of lines that bends from one direction into the other. The second phase is taken at its nearest
+		// cycle; where that choice flips, a line forks, and it is faded out there so the fork has no hard edge.
+		const float phase0 = dot(uv, across0) * density + bend;
+		const float phase1 = dot(uv, across1) * density + bend;
+		const float apart = frac(phase1 - phase0 + 0.5f) - 0.5f;
+		const float phase = (phase0 + blend * apart) * Math::TAU;
+		const float fork = lerp(1.0f, smoothstep(0.5f, 0.32f, abs(apart)), 4.0f * blend * (1.0f - blend));
+
+		// Height is a row of rounded grooves, -(0.5 + 0.5 cos)^3; this is its slope across the lines.
+		const float ridge = 0.5f + 0.5f * cos(phase);
+		const float2 across = normalize(lerp(across0, across1, blend));
+		const float2 slope = across * (1.5f * ridge * ridge * sin(phase)) * amount * presence * fork;
 		return normalize(float3(-slope, 1.0f));
 	}
 

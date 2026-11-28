@@ -1848,6 +1848,15 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	}
 #	endif  // CS_SKIN
 
+#	if defined(EYE)
+	// Lids and lashes shade the eyeball: most under the upper lid, a little above the lower one.
+	// EyeNormal points out from the centre of the eye, so its height tells how close a pixel is to either lid.
+	const float3 eyeBallNormal = normalize(input.EyeNormal);
+	const float eyeLidShade = smoothstep(-0.05f, 0.5f, eyeBallNormal.z) + 0.35f * smoothstep(0.15f, 0.5f, -eyeBallNormal.z);
+	const float eyeOcclusion = 1.0f - SharedData::skinData.eyeParams.x * saturate(eyeLidShade);
+	baseColor.xyz *= eyeOcclusion;
+#	endif
+
 #	if defined(CS_HAIR_SHADING)
 	float3 hairTint = 0;
 
@@ -2032,6 +2041,8 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		const Skin::Wrinkles skinWrinkles = Skin::SampleWrinkles(uv, SampNormalSampler);
 		skinWrinkleDelta = skinWrinkles.normalDelta;
 		skinCompression = skinWrinkles.compression;
+		[branch] if (Skin::skinDebugParams.y > 0.0f)
+			baseColor.xyz = Skin::ApplyBloodFlow(baseColor.xyz, skinWrinkles.areaChange, skinWrinkles.compression);
 		normal.xyz = normalize(normal.xyz + skinWrinkleDelta);
 	}
 	const float3 skinMeshNormal = normalize(normal.xyz);
@@ -2056,6 +2067,11 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	float3 projectedNormal = normalize(mul(tbn, float3(ProjectedUVParams2.xx * normal.xy, normal.z)));
 #		endif  // SPARKLE
 #	endif      // defined (MODELSPACENORMALS) && !defined (SKINNED)
+
+#	if defined(EYE)
+	// A low-poly eye mesh and its normal map break up the highlight; the eye is a wet sphere.
+	worldNormal.xyz = normalize(lerp(worldNormal.xyz, eyeBallNormal, SharedData::skinData.eyeParams.y));
+#	endif
 
 #	if defined(CS_SKIN_SHADING)
 #		if defined(WETNESS_EFFECTS)
@@ -3731,6 +3747,11 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	// Strands shade each other's sheen as well as their color: occlude specular toward the roots too.
 	specularColor *= furOcclusion;
 	indirectLobeWeights.specular *= furOcclusion;
+#	endif
+
+#	if defined(EYE)
+	specularColor *= eyeOcclusion;
+	indirectLobeWeights.specular *= eyeOcclusion;
 #	endif
 
 #	if defined(NIGHT_EYE)

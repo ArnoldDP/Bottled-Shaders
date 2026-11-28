@@ -184,7 +184,8 @@ namespace SkinWrinkles
 
 		/// Where and along which UV axis a morph compresses the skin, averaged onto the UV vertices of one layer.
 		/// Stored as the compression (doubled, so 50% fills the range) times the doubled angle of its axis,
-		/// which lets opposite directions along one axis add up instead of cancelling.
+		/// which lets opposite directions along one axis add up instead of cancelling. z holds the change in
+		/// surface area, doubled likewise: negative where skin bunches up, positive where it is pulled thin.
 		void Compression(const TriFile& a_file, const std::vector<V3>& a_moved, uint32_t a_layer, std::vector<V3>& a_creases)
 		{
 			const auto dot = [](const V3& a, const V3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
@@ -234,6 +235,8 @@ namespace SkinWrinkles
 					dy /= length;
 					value = V3{ dx * dx - dy * dy, 2.0f * dx * dy, 0.0f } * compression;
 				}
+				if (const float areaChange = std::sqrt(std::max(m00 * m11 - m01 * m10, 0.0f)) - 1.0f; std::isfinite(areaChange))
+					value.z = std::clamp(areaChange, -0.5f, 0.5f) * 2.0f;
 				for (const auto corner : uvFace) {
 					auto& sum = a_creases[size_t(corner) * CreaseLayerCount + a_layer];
 					sum = sum + value * area;

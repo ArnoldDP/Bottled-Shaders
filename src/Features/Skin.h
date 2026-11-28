@@ -74,6 +74,8 @@ struct Skin : Feature
 		float4 WetParams{ 512.0f, 0.7f, 10.0f, 4.0f };
 		/// Mod folder that receives material files saved by the editor; empty means the game's Data folder.
 		std::string MaterialOutputFolder;
+		float EyelidShadow = 0.6f;    ///< How much the lids darken the eyeball towards its upper and lower edge.
+		float EyeSmoothNormal = 1.0f; ///< 0 lights eyes with their mesh and normal map, 1 with a perfect sphere around the eye centre.
 		bool ShapeCorrection = true;  ///< Body normal maps are turned to fit the shape of the mesh they are drawn on.
 		bool ProjectedDetail = true;  ///< Detail normals on bodies with model-space normal maps are projected from the mesh, not from UVs.
 		bool EnableWrinkles = true;
@@ -91,6 +93,7 @@ struct Skin : Feature
 		float4 physicalParams;
 		float4 wetParams;
 		float4 shadowParams;
+		float4 eyeParams;  ///< Eyes only, from the common settings. x: eyelid shadow strength; y: how far shading uses the smooth eyeball normal.
 	};
 	struct alignas(16) PerGeometryData
 	{
@@ -98,11 +101,11 @@ struct Skin : Feature
 		float4 materialFlags;
 		SkinData profile;
 		float4 faceWeights[7];  ///< Head only: `FaceWeights`, one value per wrinkle layer.
-		float4 debugParams;    ///< x: debug view (1 face weights, 2 wrinkle normal change, 3 crease amount, 4 mesh position, 5 shape correction).
+		float4 debugParams;    ///< x: debug view (1 face weights, 2 wrinkle normal change, 3 crease amount, 4 mesh position, 5 shape correction); y: expression blood flow strength, heads only.
 		float4 wrinkleParams;  ///< Heads: x wrinkle strength, 0 without a wrinkle map; y crease strength; z crease density. Bodies with a body map: x shape correction strength; w detail tiles per mesh unit and UV tile.
 	};
-	static_assert(sizeof(SkinData) == 128);
-	static_assert(sizeof(PerGeometryData) == 304);
+	static_assert(sizeof(SkinData) == 144);
+	static_assert(sizeof(PerGeometryData) == 320);
 
 	/// Facial animation reduced to one weight per wrinkle layer, each 0-1, in `SkinWrinkles` layer order.
 	struct FaceWeights

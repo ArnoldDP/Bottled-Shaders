@@ -26,3 +26,4 @@ SKIN_PARAMETER(NormalShadowHardness, "NormalShadowHardness", "Normal Map Shadow 
 SKIN_PARAMETER(ContactShadowStrength, "ContactShadowStrength", "Screen-Space Shadow Strength", 0.5f, 0.0f, 1.0f, false)
 SKIN_PARAMETER(WrinkleStrength, "WrinkleStrength", "Wrinkle strength", 1.0f, 0.0f, 3.0f, false)
 SKIN_PARAMETER(CreaseStrength, "CreaseStrength", "Crease strength", 0.6f, 0.0f, 3.0f, false)
+SKIN_PARAMETER(BloodFlow, "BloodFlow", "Expression blood flow", 0.5f, 0.0f, 2.0f, false)

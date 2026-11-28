@@ -105,6 +105,7 @@ A file is applied as a whole or not at all. A syntax error, an unknown parameter
 | ContactShadowStrength             |           0.5 | 0.0–1.0   |
 | WrinkleStrength                   |           1.0 | 0.0–3.0   |
 | CreaseStrength                    |           0.6 | 0.0–3.0   |
+| BloodFlow                         |           0.5 | 0.0–2.0   |
 
 Factory values are the defaults of the common settings, not values baked into a material.
 
@@ -130,7 +131,7 @@ Detail RGB samples the transformed main UV multiplied by detail tiling, with a w
 
 Normal map shadows trace the sun for `NormalShadowLength` game units across the base normal map (model-space or tangent-space; the detail texture is excluded) and fade out between 512 and 1024 units from the camera. `ContactShadowStrength` scales screen-space contact shadows on skin; their light-angle fade uses the normal before detail is applied.
 
-`WrinkleStrength` scales how far facial expressions turn a head's normals, and `CreaseStrength` the fine lines drawn where an expression squeezes the skin (0 turns them off). Both only affect heads with model-space normal maps. Set them under `all` in a character file to age or smooth one face, for example `"parameters": { "WrinkleStrength": 1.4, "CreaseStrength": 1.2 }`.
+`WrinkleStrength` scales how far facial expressions turn a head's normals, and `CreaseStrength` the fine lines drawn where an expression squeezes the skin (0 turns them off). `BloodFlow` tints skin with the expression: redder where it bunches up, paler where it is pulled thin. All three only affect heads with model-space normal maps. Set them under `all` in a character file to age or smooth one face, for example `"parameters": { "WrinkleStrength": 1.4, "CreaseStrength": 1.2 }`.
 
 Post-process SSS continues to receive the scalar `baseColor.a * SSSAmount` through the existing render target and keeps the existing SSS feature and profile. Transmission is a separate direct-light term.
 
