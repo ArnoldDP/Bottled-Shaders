@@ -472,13 +472,19 @@ void PostProcessing::BuildPipeline()
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::Vignette)] = std::make_shared<Vignette>();
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::Camera)] = std::make_shared<Camera>();
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::Border)] = std::make_shared<Border>();
+	pipeline[static_cast<size_t>(FeaturePipelineIndex::ArnoldDoF)] = std::make_shared<ArnoldDoF>();
+	pipeline[static_cast<size_t>(FeaturePipelineIndex::SoftLens)] = std::make_shared<SoftLens>();
+	pipeline[static_cast<size_t>(FeaturePipelineIndex::SplitTone)] = std::make_shared<SplitTone>();
+	pipeline[static_cast<size_t>(FeaturePipelineIndex::ArnoldSharpen)] = std::make_shared<ArnoldSharpen>();
+	pipeline[static_cast<size_t>(FeaturePipelineIndex::OrtonGlow)] = std::make_shared<OrtonGlow>();
+	pipeline[static_cast<size_t>(FeaturePipelineIndex::FilmPrint)] = std::make_shared<FilmPrint>();
 	ApplyDefaultEnabledStates();
 }
 
 void PostProcessing::ApplyDefaultEnabledStates()
 {
 	using enum FeaturePipelineIndex;
-	constexpr std::array kOffByDefault = { Fire, LUT, MotionBlur, PhysicalGlare, PhysicalLens, Camera, Border };
+	constexpr std::array kOffByDefault = { Fire, ArnoldDoF, LUT, MotionBlur, PhysicalGlare, PhysicalLens, Camera, Border };
 	for (size_t index = 0; index < pipeline.size(); ++index) {
 		if (auto& pipe = pipeline[index]; pipe && !pipe->IsAutoEnabled())
 			pipe->enabled = std::ranges::find(kOffByDefault, static_cast<FeaturePipelineIndex>(index)) == kOffByDefault.end();

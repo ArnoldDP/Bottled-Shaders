@@ -20,6 +20,12 @@
 #include "PostProcessing/PhysicalGlare.h"
 #include "PostProcessing/PhysicalLens.h"
 #include "PostProcessing/Vignette.h"
+#include "PostProcessing/ArnoldDoF.h"
+#include "PostProcessing/ArnoldSharpen.h"
+#include "PostProcessing/FilmEffects.h"
+#include "PostProcessing/FilmPrint.h"
+#include "PostProcessing/OrtonGlow.h"
+#include "PostProcessing/SoftLens.h"
 
 #include <chrono>
 #include <map>
@@ -118,17 +124,23 @@ struct PostProcessing : Feature
 	{
 		Fire,
 		DoF,
+		ArnoldDoF,
 		Vignette,
 		LocalExposure,
 		AutoExposure,
 		MotionBlur,
 		PhysicalGlare,
 		CODBloom,
+		SoftLens,
 		LensFlare,
 		PhysicalLens,
 		Composite,
 		ColorGrading,
 		LUT,
+		SplitTone,
+		ArnoldSharpen,
+		OrtonGlow,
+		FilmPrint,
 		Camera,
 		Border,
 		COUNT
