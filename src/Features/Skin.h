@@ -128,6 +128,7 @@ private:
 		std::string target;  ///< `SkinCharacters::Target::key` of the owner; empty when it has none.
 		std::string diffuseKey;
 		std::string normalKey;
+		std::string specularKey;
 		std::string activeKey;
 		SkinMaterials::Material effective;
 		std::array<std::shared_ptr<TextureEntry>, SkinMaterials::TextureCount> textures;

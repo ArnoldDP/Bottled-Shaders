@@ -93,7 +93,7 @@ std::shared_ptr<Skin::TextureEntry> Skin::RequestTexture(const std::string& a_pa
 std::string Skin::ConventionTexture(const GeometryEntry& a_entry, std::string_view a_suffix)
 {
 	constexpr std::array<std::string_view, 4> stripped{ "_msn", "_n", "_d", "_s" };
-	for (const auto& key : { a_entry.diffuseKey, a_entry.normalKey }) {
+	for (const auto& key : { a_entry.diffuseKey, a_entry.normalKey, a_entry.specularKey }) {
 		if (key.size() <= 4)
 			continue;
 		std::string base = key.substr(0, key.size() - 4);
@@ -208,6 +208,7 @@ Skin::GeometryEntry& Skin::Observe(RE::BSGeometry* a_geometry, RE::BSShaderPrope
 		const auto keys = SkinSurfaces::TextureKeys(a_property);
 		entry.diffuseKey = keys.diffuse;
 		entry.normalKey = keys.normal;
+		entry.specularKey = keys.specular;
 		entry.activeKey.clear();
 		entry.head = SkinSurfaces::IsHead(a_geometry);
 		entry.thickness = SkinSurfaces::HasThickness(a_property);

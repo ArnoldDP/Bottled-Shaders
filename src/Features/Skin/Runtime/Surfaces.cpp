@@ -53,7 +53,8 @@ namespace SkinSurfaces
 		};
 		return {
 			resolve(material->diffuseTexture.get(), RE::BSTextureSet::Texture::kDiffuse),
-			resolve(material->normalTexture.get(), RE::BSTextureSet::Texture::kNormal)
+			resolve(material->normalTexture.get(), RE::BSTextureSet::Texture::kNormal),
+			resolve(material->specularBackLightingTexture.get(), RE::BSTextureSet::Texture::kSpecular)
 		};
 	}
 

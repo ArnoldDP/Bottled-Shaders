@@ -23,6 +23,7 @@ namespace SkinSurfaces
 	{
 		std::string diffuse;
 		std::string normal;
+		std::string specular;
 	};
 	Keys TextureKeys(RE::BSShaderProperty* a_property);
 	std::string DiffuseKey(RE::BSShaderProperty* a_property);
