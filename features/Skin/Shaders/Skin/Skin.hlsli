@@ -100,9 +100,8 @@ namespace Skin
 		return lerp(lerp(corners.x, corners.y, s.x), lerp(corners.z, corners.w, s.x), s.y);
 	}
 
-	// Tangent-space normal of fine creases running across the compression axis. Grooves are laid out along
-	// fixed UV angles and bent towards the axis, so the lines stay anchored to the skin while the
-	// expression changes. `uvFootprint` is the UV length one pixel covers; lines finer than that fade out.
+	// Tangent-space normal of fine creases running across the compression axis, which they follow from pixel
+	// to pixel, so they curve where it turns. `uvFootprint` is the UV length one pixel covers; lines finer than that fade out.
 	float3 CreaseNormal(float2 uv, float2 compression, float uvFootprint)
 	{
 		const float density = skinWrinkleParams.z;
@@ -112,33 +111,33 @@ namespace Skin
 			return float3(0, 0, 1);
 
 		const float2 axis = compression / max(length(compression), 1e-6f);
-		// Break the lines up: bend them by about one spacing and let them come and go along their length.
-		const float bend = CreaseNoise(uv * density * 0.17f);
+		// Break the lines up: shift them by up to half a spacing and let them come and go along their length.
+		const float2 shifted = uv + (float2(CreaseNoise(uv * density * 0.17f), CreaseNoise(uv * density * 0.17f + 47.0f)) - 0.5f) / density;
 		const float presence = lerp(0.35f, 1.0f, CreaseNoise(uv * density * 0.06f + 19.0f));
 
-		// The two fixed directions nearest the axis, 30 degrees apart, and how far the axis is from the first
-		// towards the second. A slow noise wobbles that, so lines do not all turn at the same place.
-		const float spacing = Math::PI / 6.0f;
-		const float turn = 0.5f * atan2(axis.y, axis.x) / spacing + (CreaseNoise(uv * density * 0.05f + 31.0f) - 0.5f) * 0.5f;
-		const float first = floor(turn);
-		const float blend = smoothstep(0.0f, 1.0f, turn - first);
-		float2 across0, across1;
-		sincos(first * spacing, across0.y, across0.x);
-		sincos((first + 1.0f) * spacing, across1.y, across1.x);
+		// The direction across the lines, straight from the axis. Its sign is arbitrary, which the rest allows for.
+		float2 across;
+		sincos(0.5f * atan2(axis.y, axis.x), across.y, across.x);
 
-		// Blending the two line sets themselves makes them cross or meet at a point. Blending their phase makes one
-		// set of lines that bends from one direction into the other. The second phase is taken at its nearest
-		// cycle; where that choice flips, a line forks, and it is faded out there so the fork has no hard edge.
-		const float phase0 = dot(uv, across0) * density + bend;
-		const float phase1 = dot(uv, across1) * density + bend;
-		const float apart = frac(phase1 - phase0 + 0.5f) - 0.5f;
-		const float phase = (phase0 + blend * apart) * Math::TAU;
-		const float fork = lerp(1.0f, smoothstep(0.5f, 0.32f, abs(apart)), 4.0f * blend * (1.0f - blend));
+		// Counting lines from the UV origin would crowd them wherever the direction turns, more so the further
+		// from the origin. They are counted from the nearest points of a grid instead, a few lines apart.
+		const float cellLines = 4.0f;
+		const float2 cell = shifted * density / cellLines - 0.5f;
+		const float2 corner = floor(cell);
+		const float2 blend = smoothstep(0.0f, 1.0f, cell - corner);
+		const float fromCorner = dot(shifted - (corner + 0.5f) * cellLines / density, across) * density;
+		// The neighbouring grid points count the same lines a whole number of lines off, plus a remainder that
+		// depends only on the direction. Easing that remainder in across the cell joins the counts into one set
+		// of lines. Where the remainder is half a line it could go either way, and the lines fade out there.
+		const float2 remainder = frac(-cellLines * across + 0.5f) - 0.5f;
+		const float2 undecided = smoothstep(0.5f, 0.38f, abs(remainder));
+		const float2 between = saturate(min(blend, 1.0f - blend) * 8.0f);
+		const float2 joined = lerp(1.0f, undecided, between);
+		const float phase = (fromCorner + dot(blend, remainder)) * Math::TAU;
 
 		// Height is a row of rounded grooves, -(0.5 + 0.5 cos)^3; this is its slope across the lines.
 		const float ridge = 0.5f + 0.5f * cos(phase);
-		const float2 across = normalize(lerp(across0, across1, blend));
-		const float2 slope = across * (1.5f * ridge * ridge * sin(phase)) * amount * presence * fork;
+		const float2 slope = across * (1.5f * ridge * ridge * sin(phase)) * amount * presence * joined.x * joined.y;
 		return normalize(float3(-slope, 1.0f));
 	}
 
