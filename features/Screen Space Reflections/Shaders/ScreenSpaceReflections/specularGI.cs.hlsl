@@ -22,6 +22,7 @@ Texture2D<float> DepthTexture : register(t0);
 Texture2D<unorm float3> NormalRoughnessTexture : register(t1);
 Texture2D<float4> ScreenColorTexture : register(t2);
 Texture2D<float> DepthTextureMips : register(t3);
+Texture2D<float3> ColorPyramidTexture : register(t7);
 #if defined(DYNAMIC_CUBEMAPS)
 TextureCube<float3> EnvTexture : register(t4);
 TextureCube<float3> EnvReflectionsTexture : register(t5);
@@ -36,6 +37,8 @@ RWTexture2D<float4> OutSpecRadianceHitDist : register(u0);
 SamplerState LinearSampler : register(s1);
 
 static const float DenoiserMaxExposedLuminance = 16.0;
+static const float ColorPyramidMaxMip = 4.0;
+static const float HitFootprintScale = 4.0 / 3.0;
 
 float3 ClampDenoiserRadiance(float3 radiance)
 {
@@ -441,7 +444,16 @@ float SSRT_ValidateHit(float3 hit,
 	float screenConfidence = isBackfaceHit ? traceWeight : confidence;
 	float3 sampleColor = 0;
 	if (confidence > 0.0f) {
-		sampleColor = ColorManagement::SceneToLinear(PreExposure::Decode(ScreenColorTexture.SampleLevel(LinearSampler, hit.xy * FrameBuffer::DynamicResolutionParams1.xy, 0).xyz));
+		const float2 hitUV = hit.xy * FrameBuffer::DynamicResolutionParams1.xy;
+		sampleColor = ColorManagement::SceneToLinear(PreExposure::Decode(ScreenColorTexture.SampleLevel(LinearSampler, hitUV, 0).xyz));
+		const float2 renderSize = float2(screen_size) * FrameBuffer::DynamicResolutionParams1.xy;
+		const float footprint = 1.0 + HitFootprintScale * length((hit.xy - uv) * renderSize) * roughness * roughness;
+		const float lod = log2(footprint);
+		[branch] if (lod > 0.0)
+		{
+			const float3 prefiltered = ColorPyramidTexture.SampleLevel(LinearSampler, hitUV, clamp(lod - 1.0, 0.0, ColorPyramidMaxMip));
+			sampleColor = lerp(sampleColor, prefiltered, saturate(lod));
+		}
 		sampleColor *= SharedData::ssrSettings.SpecularMult;
 	}
 
