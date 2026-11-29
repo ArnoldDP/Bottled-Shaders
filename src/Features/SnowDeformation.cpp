@@ -3142,6 +3142,12 @@ void SnowDeformation::Hooks::Install()
 
 void SnowDeformation::PostPostLoad()
 {
+	if (GetModuleHandleW(L"NMN_DeformableTerrain.dll")) {
+		loaded = false;
+		failedLoadedMessage = "Dynamic Terrain Deformation (NMN_DeformableTerrain.dll) is installed and handles terrain deformation instead.";
+		logger::info("[SnowDeformation] NMN_DeformableTerrain.dll detected, deferring to it; hooks not installed");
+		return;
+	}
 	if (REL::Module::IsVR()) {
 		logger::info("[SnowDeformation] Not supported in VR, hooks not installed");
 		return;

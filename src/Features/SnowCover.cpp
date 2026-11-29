@@ -6,9 +6,12 @@
 #include "Utils/FileSystem.h"
 #include <DDSTextureLoader.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string.h>
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
@@ -25,6 +28,129 @@ void copyString(const std::string& input, char* dst, size_t dst_size)
 {
 	strncpy(dst, input.c_str(), dst_size - 1);
 	dst[dst_size - 1] = '\0';
+}
+
+namespace
+{
+	struct ExternalSnowCover
+	{
+		bool active = false;
+		float2 mapScale;
+		float2 mapOffset;
+		float mapZscale = 0.0f;
+		float heightOffset = 0.0f;
+		float seasonalAltitude = 0.0f;
+		float blendSmoothness = 1.0f;
+		float weather = 0.0f;
+		float minAngle = 0.0f;
+		float maxAngle = 1.0f;
+		std::shared_ptr<const SnowCover::SnowMapLevel> map;
+	};
+
+	std::mutex externalLock;
+	std::shared_ptr<const ExternalSnowCover> externalSnapshot;
+	std::shared_ptr<const SnowCover::SnowMapLevel> externalMap;
+	std::array<uint64_t, 9> externalKey{};
+	uint32_t externalRevision = 1;
+
+	void PublishExternalSnowCover(bool a_loaded, const SnowCover::PerFrame& a_frame)
+	{
+		auto snapshot = std::make_shared<ExternalSnowCover>();
+		const auto& world = a_frame.wsettings;
+		snapshot->active = a_loaded && world.EnableSnowCover != 0;
+		snapshot->mapScale = world.mapScale;
+		snapshot->mapOffset = world.mapOffset;
+		snapshot->mapZscale = world.mapZscale;
+		snapshot->heightOffset = a_frame.settings.SnowHeightOffset;
+		snapshot->seasonalAltitude = a_frame.SeasonalAltitude;
+		snapshot->blendSmoothness = world.BlendSmoothness;
+		const float timeSnowing = a_frame.TimeSnowing;
+		snapshot->weather = timeSnowing * timeSnowing * timeSnowing * std::max(500.0f, a_frame.SnowingDensity) / 500.0f;
+		snapshot->minAngle = world.MinAngle;
+		snapshot->maxAngle = world.MaxAngle;
+		snapshot->map = externalMap;
+
+		const auto quantize = [](float a_value, float a_step) { return static_cast<uint64_t>(std::llround(a_value / a_step)); };
+		const std::array<uint64_t, 9> key = {
+			snapshot->active ? 1u : 0u,
+			reinterpret_cast<std::uintptr_t>(snapshot->map.get()),
+			quantize(std::clamp(snapshot->weather, -1.0f, 1.0f), 1.0f / 16.0f),
+			quantize(snapshot->seasonalAltitude, 64.0f),
+			quantize(snapshot->heightOffset, 16.0f),
+			quantize(snapshot->mapZscale, 1.0f),
+			quantize(snapshot->blendSmoothness, 1.0f),
+			quantize(snapshot->minAngle, 0.01f),
+			quantize(snapshot->maxAngle, 0.01f)
+		};
+
+		std::scoped_lock lock(externalLock);
+		if (key != externalKey) {
+			externalKey = key;
+			if (++externalRevision == 0)
+				externalRevision = 1;
+		}
+		externalSnapshot = std::move(snapshot);
+	}
+
+	float SampleExternalSnowCover(const ExternalSnowCover& a_snapshot, float a_x, float a_y, float a_landZ, float a_normalZ, float a_waterZ)
+	{
+		float map = 0.5f;
+		if (const auto* level = a_snapshot.map.get(); level && level->width > 0 && level->height > 0) {
+			const float u = std::clamp(a_x * a_snapshot.mapScale.x + a_snapshot.mapOffset.x, 0.0f, 1.0f) * static_cast<float>(level->width) - 0.5f;
+			const float v = std::clamp(a_y * a_snapshot.mapScale.y + a_snapshot.mapOffset.y, 0.0f, 1.0f) * static_cast<float>(level->height) - 0.5f;
+			const float u0f = std::floor(u);
+			const float v0f = std::floor(v);
+			const float fx = u - u0f;
+			const float fy = v - v0f;
+			const auto clampIndex = [](float a_value, uint32_t a_size) {
+				return static_cast<size_t>(std::clamp(static_cast<int64_t>(a_value), int64_t{ 0 }, static_cast<int64_t>(a_size) - 1));
+			};
+			const size_t x0 = clampIndex(u0f, level->width);
+			const size_t x1 = clampIndex(u0f + 1.0f, level->width);
+			const size_t y0 = clampIndex(v0f, level->height);
+			const size_t y1 = clampIndex(v0f + 1.0f, level->height);
+			const auto texel = [level](size_t a_tx, size_t a_ty) {
+				return static_cast<float>(level->texels[a_ty * level->width + a_tx]) / 255.0f;
+			};
+			const float top = std::lerp(texel(x0, y0), texel(x1, y0), fx);
+			const float bottom = std::lerp(texel(x0, y1), texel(x1, y1), fx);
+			map = std::lerp(top, bottom, fy);
+		}
+
+		const float environment = (a_landZ - a_snapshot.heightOffset + (map - 0.5f) * a_snapshot.mapZscale + a_snapshot.seasonalAltitude) / std::max(a_snapshot.blendSmoothness, 1.0f);
+		const float weather = std::clamp(a_snapshot.weather * std::max(a_snapshot.minAngle, a_normalZ), -1.0f, 1.0f);
+		const float slope = std::clamp((a_normalZ - a_snapshot.minAngle) / std::max(a_snapshot.maxAngle - a_snapshot.minAngle, 1e-4f), 0.0f, 1.0f);
+		const float water = std::clamp((a_waterZ - a_landZ + 64.0f) / 72.0f, 0.0f, 1.0f);
+		const float waterFade = water * water * (3.0f - 2.0f * water);
+		return std::max(std::clamp(std::max(environment, weather), 0.0f, 1.0f) - waterFade, 0.0f) * slope * slope * (3.0f - 2.0f * slope);
+	}
+}
+
+extern "C" __declspec(dllexport) uint32_t BottledShaders_SnowCoverAPIVersion()
+{
+	return 1;
+}
+
+extern "C" __declspec(dllexport) uint32_t BottledShaders_GetSnowCoverRevision()
+{
+	std::scoped_lock lock(externalLock);
+	return externalSnapshot && externalSnapshot->active ? externalRevision : 0;
+}
+
+extern "C" __declspec(dllexport) bool BottledShaders_GetSnowCover(float a_x, float a_y, float a_landZ, float a_normalZ, float a_waterZ, float* a_amount)
+{
+	if (!a_amount)
+		return false;
+	*a_amount = 0.0f;
+	std::shared_ptr<const ExternalSnowCover> snapshot;
+	{
+		std::scoped_lock lock(externalLock);
+		snapshot = externalSnapshot;
+	}
+	if (!snapshot || !snapshot->active)
+		return false;
+	*a_amount = SampleExternalSnowCover(*snapshot, a_x, a_y, a_landZ, a_normalZ, a_waterZ);
+	return true;
 }
 
 static bool IsObjectLODTree(const char* a_name, const RE::BSShaderProperty* a_property)
@@ -379,6 +505,7 @@ SnowCover::PerFrame SnowCover::GetCommonBufferData()
 		UpdateSurvival();
 	}
 
+	PublishExternalSnowCover(loaded, perFrame);
 	return perFrame;
 }
 
@@ -430,6 +557,7 @@ void SnowCover::ResetWorldConfig()
 	snowMapCpu.Release();
 	snowMapCpuPath.clear();
 	snowMapMax.clear();
+	externalMap.reset();
 }
 
 void SnowCover::UpdateMapTransform()
@@ -947,6 +1075,7 @@ void SnowCover::Hooks::BSLightingShader_SetupGeometry::thunk(RE::BSShader* This,
 void SnowCover::BuildSnowMapMax()
 {
 	snowMapMax.clear();
+	externalMap.reset();
 	const auto* image = snowMapCpu.GetImage(0, 0, 0);
 	if (!image || image->format != DXGI_FORMAT_R8_UNORM || image->width == 0 || image->height == 0)
 		return;
@@ -957,6 +1086,7 @@ void SnowCover::BuildSnowMapMax()
 	base.texels.resize(static_cast<size_t>(base.width) * base.height);
 	for (uint32_t y = 0; y < base.height; ++y)
 		std::memcpy(base.texels.data() + static_cast<size_t>(y) * base.width, image->pixels + y * image->rowPitch, base.width);
+	externalMap = std::make_shared<const SnowMapLevel>(base);
 	snowMapMax.push_back(std::move(base));
 
 	while (snowMapMax.back().width > 1 || snowMapMax.back().height > 1) {
