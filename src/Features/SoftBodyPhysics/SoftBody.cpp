@@ -3280,8 +3280,8 @@ namespace SoftBody
 						const auto pi = std::find(s.partName.begin(), s.partName.end(), side ? "R breast" : "L breast") - s.partName.begin();
 						if (!s.swing[side].on || pi >= static_cast<std::ptrdiff_t>(mats.size())) continue;
 						for (int r = 0; r < 3; ++r) {
-							for (int j = 0; j < 3; ++j) mats[pi].swing[r][j] = s.swing[side].world[r][j];
-							mats[pi].swing[r][3] = s.swing[side].pivot[r];
+							for (int j = 0; j < 3; ++j) mats[pi].coreFrame[r][j] = s.swing[side].world[r][j];
+							mats[pi].coreFrame[r][3] = s.swing[side].pivot[r];
 						}
 						// the core swings back to the pose at 1.3 Hz, 0.6 of critical; the deep flesh holds it at 0.01 a substep
 						constexpr float kCoreHz = 1.3f, kCoreZeta = 0.6f, kCoreHold = 0.01f;

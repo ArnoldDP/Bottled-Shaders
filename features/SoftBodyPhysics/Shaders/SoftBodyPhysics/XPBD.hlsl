@@ -27,7 +27,7 @@ cbuffer XFrame : register(b2)
 	uint substeps;
 	uint fine;  // fine cage points
 	float pad;
-	float4 swing[48];  // per part, 3 rows: its rigid core's frame (the chest's rotation, world), pivot in w
+	float4 coreFrame[48];  // per part, 3 rows: its rigid core's frame (the chest's rotation, world), pivot in w
 	float4 core[16];   // per part: its rigid core: x on, y spring back to the pose (w0^2), z damping (1/s), w how firmly the flesh holds it
 };
 
@@ -210,7 +210,6 @@ groupshared float4 gR[kGroup];  // the shape match's sums
 groupshared float3 gRot[3];     // and its rotation (rows)
 groupshared float3 gCentre;     // the part's anchor centroid: the wall's normal at a base point points away from it
 groupshared uint   gTouch[2];   // anything of the part touched in the substep (alternating)
-groupshared float3 gCx, gCa;    // the shape match's centroids: now, and of the pose
 groupshared float  gReach;      // the part's travel allowance now (1: none extra), eased
 
 // once a frame: each skin point's nearest skin point of another part of the body, if near enough to meet this frame
@@ -357,9 +356,7 @@ float3 Contact(uint a_i, float3 a_o, float3 a_start, float a_f0, float a_f1, flo
 		if (l >= r + (hand ? max(kMargin, kHandWide) : kMargin) || l < 1e-4 || (c >= capInfo.w && cPts[a_i].depth > kChestSkin))
 			continue;
 		float rr, tr;
-		// how far the capsule lies inside the point's rest place: through the body there, the flesh can't be pushed that far. The body's
-		// own arms push only flesh whose rest place is clear of them (an arm at the side lies in the breast's side at rest). Both ease off
-		// rather than cut out
+		// how far the capsule lies inside the point's place in the pose (an arm at the side lies in the breast's side there)
 		const float restGap = length(anchor - Closest(c, a_f1, anchor, rr, tr));
 		const float through = rr - restGap;
 		// a collider lying in the pose only as deep as the point is used to (resting there) pushes nothing; deeper, it has moved in
@@ -488,8 +485,6 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 	}
 	const float3 A0 = ReduceSum(a_t, r0).xyz, A1 = ReduceSum(a_t, r1).xyz, A2 = ReduceSum(a_t, r2).xyz;
 	if (a_t == 0) {
-		gCx = cx;
-		gCa = ca0;
 		const float3x3 R = Rotation(float3x3(A0, A1, A2));
 		gRot[0] = R[0];
 		gRot[1] = R[1];
@@ -566,8 +561,8 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 	// breast stands out. Its turn and spin are kept in the chest's frame across frames
 	const float4   coreP = core[min(part, 15u)];
 	const bool     hasCore = part < 16 && coreP.x > 0 && turns;
-	const float3x3 chest = float3x3(swing[part * 3].xyz, swing[part * 3 + 1].xyz, swing[part * 3 + 2].xyz);
-	const float3   pivot = float3(swing[part * 3].w, swing[part * 3 + 1].w, swing[part * 3 + 2].w);
+	const float3x3 chest = float3x3(coreFrame[part * 3].xyz, coreFrame[part * 3 + 1].xyz, coreFrame[part * 3 + 2].xyz);
+	const float3   pivot = float3(coreFrame[part * 3].w, coreFrame[part * 3 + 1].w, coreFrame[part * 3 + 2].w);
 	const float    cone = lerp(0.26, 2.62, saturate((standOut - 0.12) / 0.3));  // 15 deg flat to 150 deg full (radians)
 	float4 q = float4(0, 0, 0, 1);
 	float3 spin = 0;

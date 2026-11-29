@@ -32,7 +32,7 @@ namespace SOMBody::Xpbd
 		float travel{ 0.0f };                      ///< how far a point may move from its pose (game units, soft; 0: no limit)
 		float firmness{ 0.0f };                    ///< how fast the part is drawn back to its own shape, turned and moved as it has (1/s)
 		float slideK{ 0.0f };                      ///< its base slides on the chest wall, held this stiffly (N/m per m^2 of wall; 0: pinned)
-		float swing[3][4]{ { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } };  ///< its rigid core's frame: the chest's rotation (rows, world), pivot in w
+		float coreFrame[3][4]{ { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } };  ///< its rigid core's frame: the chest's rotation (rows, world), pivot in w
 		float core[4]{};  ///< its rigid core: on (1), spring back to the pose (w0^2, 1/s^2), damping (1/s), how firmly the flesh holds it (0-1)
 		bool  on{ false };                         ///< solved by XPBD
 	};
@@ -115,7 +115,7 @@ namespace SOMBody::Xpbd
 	struct Stats
 	{
 		std::uint32_t bodies{ 0 }, coarsePoints{ 0 }, tets{ 0 }, colours{ 0 }, substeps{ 0 };
-		float         swing[2]{};      ///< the largest breast bone swing, left and right (degrees)
+		float         swing[2]{};      ///< the largest breast core swing, left and right (degrees)
 		float         swingCap[2]{};   ///< and its cone limit
 		bool          touched[2]{};    ///< something pushed that breast
 		bool          shaderFailed{ false };

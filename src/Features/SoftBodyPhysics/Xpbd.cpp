@@ -33,7 +33,7 @@ namespace SOMBody::Xpbd
 			std::uint32_t substeps;
 			std::uint32_t fine;
 			float         pad;
-			float         swing[kMaxParts * 3][4];  // per part: its rigid core's frame (the chest's rotation, rows), pivot in w
+			float         coreFrame[kMaxParts * 3][4];  // per part: its rigid core's frame (the chest's rotation, rows), pivot in w
 			float         core[kMaxParts][4];       // per part: its rigid core (PartMaterial::core)
 		};
 		static_assert(sizeof(FrameConstants) == 48 + kMaxParts * 4 * 16);
@@ -562,15 +562,15 @@ namespace SOMBody::Xpbd
 			D3D11_SUBRESOURCE_DATA   init{ zero.data(), 0, 0 };
 			if (FAILED(device->CreateBuffer(&d, &init, &out)) || !out)
 				return false;
-			Util::SetResourceName(out, "SoftBodyPhysics::XPBD Part Pushes");
+			Util::SetResourceName(out, "SoftBodyPhysics::XPBD Part Cores");
 			if (FAILED(device->CreateUnorderedAccessView(out, nullptr, &outView)) || !outView)
 				return false;
-			Util::SetResourceName(outView, "SoftBodyPhysics::XPBD Part Pushes UAV");
+			Util::SetResourceName(outView, "SoftBodyPhysics::XPBD Part Cores UAV");
 			D3D11_BUFFER_DESC rd{ kMaxParts * 3 * 16, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
 			for (int k = 0; k < 2; ++k) {
 				if (FAILED(device->CreateBuffer(&rd, nullptr, &outRead[k])) || !outRead[k])
 					return false;
-				Util::SetResourceName(outRead[k], "SoftBodyPhysics::XPBD Part Pushes Readback");
+				Util::SetResourceName(outRead[k], "SoftBodyPhysics::XPBD Part Cores Readback");
 			}
 		}
 		{
@@ -637,8 +637,8 @@ namespace SOMBody::Xpbd
 		for (std::uint32_t k = 0; k < kMaxParts; ++k)
 			for (int r = 0; r < 3; ++r)
 				for (int j = 0; j < 4; ++j) {
-					const float v = k < a_parts.size() ? a_parts[k].swing[r][j] : (j == r ? 1.0f : 0.0f);
-					fc.swing[k * 3 + r][j] = std::isfinite(v) ? v : (j == r ? 1.0f : 0.0f);
+					const float v = k < a_parts.size() ? a_parts[k].coreFrame[r][j] : (j == r ? 1.0f : 0.0f);
+					fc.coreFrame[k * 3 + r][j] = std::isfinite(v) ? v : (j == r ? 1.0f : 0.0f);
 				}
 		for (std::uint32_t k = 0; k < kMaxParts && k < a_parts.size(); ++k)
 			for (int j = 0; j < 4; ++j) fc.core[k][j] = std::isfinite(a_parts[k].core[j]) ? a_parts[k].core[j] : 0.0f;
