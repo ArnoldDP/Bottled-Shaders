@@ -1,6 +1,7 @@
 // Carried over from SOMBody Physics as it stood; warnings are off for the file until it is brought to this project's level.
 #pragma warning(push, 0)
 
+#include <numbers>
 #include <fstream>
 #include <unordered_set>
 #include "SoftBody.h"
@@ -179,6 +180,13 @@ namespace SoftBody
 			std::vector<std::string>   partName;  // per cage part: its name in the cage
 			SOMBody::Xpbd::Body        xpbd;      // the XPBD solver's state (Xpbd.h), used when the setting picks it
 			bool                       xpbdWas{ false };  // it ran last frame (a switch starts it from rest)
+			// XPBD's breast rigid cores, left and right: where each pivots (Breast01) and the frame it's kept in (the chest)
+			struct Swing
+			{
+				bool  on{ false };
+				float world[3][3]{ { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };  // the chest's rotation this frame (the core's frame)
+				float pivot[3]{};
+			} swing[2];
 			std::uint64_t              popAt{ 0 };
 			std::uint64_t              popLogged{ 0 };
 			ID3D11Buffer*              cageSums{ nullptr };     // per part, fixed point, summed each frame: volume lost, centre (x, y, z)
@@ -2213,6 +2221,36 @@ namespace SoftBody
 			return table;
 		}
 
+		// the breasts' rigid cores (XPBD only): each breast's core is a rigid body solved with its flesh (XPBD.hlsl), on a ball joint at
+		// its Breast01, its turn kept in the chest's frame (Spine2). Here: that frame and the pivot for the solver, and the core's state
+		// as read back for the statistics
+		void StepSwing(Shape& s)
+		{
+			auto*      data = s.skin ? s.skin->skinData.get() : nullptr;
+			const auto bone = [&](const char* a_name) -> RE::NiAVObject* {
+				for (std::uint32_t i = 0; data && s.skin->bones && i < data->GetBoneCount(); ++i)
+					if (s.skin->bones[i] && s.skin->bones[i]->name == a_name) return s.skin->bones[i];
+				return nullptr;
+			};
+			auto* chest = bone("NPC Spine2 [Spn2]");
+			for (int side = 0; side < 2; ++side) {
+				auto&      w = s.swing[side];
+				const auto pi = std::find(s.partName.begin(), s.partName.end(), side ? "R breast" : "L breast") - s.partName.begin();
+				auto*      b01 = bone(side ? "R Breast01" : "L Breast01");
+				if (!(SOMBody::Config::Get().xpbd && chest && b01 && pi < static_cast<std::ptrdiff_t>(SOMBody::Xpbd::kMaxParts) && pi < static_cast<std::ptrdiff_t>(s.partName.size()))) {
+					w = Shape::Swing{};
+					continue;
+				}
+				for (int i = 0; i < 3; ++i)
+					for (int j = 0; j < 3; ++j) w.world[i][j] = chest->world.rotate.entry[i][j];
+				const auto& p = b01->world.translate;
+				w.pivot[0] = p.x, w.pivot[1] = p.y, w.pivot[2] = p.z;
+				w.on = true;
+				if (const auto& cs = s.xpbd.Cores()[pi]; s.xpbdWas && cs.valid)
+					SOMBody::Xpbd::NoteSwing(side, cs.angle, cs.cone, cs.touched);
+			}
+		}
+
 		// this frame's skin-to-world bone matrices for the shape, as 3 rows each (the game's own skinning: the bone's
 		// world transform times its skin-to-bone)
 		void UploadBones(ID3D11DeviceContext* ctx, const Shape& s)
@@ -3129,7 +3167,10 @@ namespace SoftBody
 			// and acceleration measured from the bones over it came out noisy. Paused, it's zero and nothing moves
 			const float rawDt = globals::game::deltaTime ? std::clamp(*globals::game::deltaTime, 0.0f, 0.1f) : 0.0f;
 			const float dt = std::clamp(rawDt, 0.0f, 0.05f);  // the step the springs take (kept stable)
-			if (g_mode == 2 || g_mode == 4) UploadBones(ctx, s);
+			if (g_mode == 2 || g_mode == 4) {
+				StepSwing(s);
+				UploadBones(ctx, s);
+			}
 			D3D11_MAPPED_SUBRESOURCE m{};
 			if (SUCCEEDED(ctx->Map(g_params, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
 				struct
@@ -3223,7 +3264,8 @@ namespace SoftBody
 							if (mp.part == k && !mp.w.empty()) omega = mp.w[0];
 						mats[k] = SOMBody::Xpbd::MaterialFor(nm, butt ? cfgNow.buttWeight : belly ? cfgNow.bellyWeight : 1.0f, butt ? cfgNow.buttDamping : belly ? cfgNow.bellyDamping : 1.0f, omega, cfgNow.jolt, cfgNow.travel, cfgNow.firmness);
 					}
-					// the colliders: everyone's hands, limbs and heads as the main shader has them, then the body's own arms
+					// the colliders: everyone's hands, limbs and heads as the main shader has them, the body's own arms, then its chest (a
+					// breast rolled up lands on it)
 					static float ca[SOMBody::Xpbd::kMaxCapsules][4], cb[SOMBody::Xpbd::kMaxCapsules][4];
 					std::uint32_t capN = 0;
 					const auto    append = [&](const Capsules& a_c) {
@@ -3231,9 +3273,22 @@ namespace SoftBody
                             std::copy_n(a_c.a[k], 4, ca[capN]), std::copy_n(a_c.b[k], 4, cb[capN]);
 					};
 					append(a_caps);
-					const std::uint32_t ownAt = capN;
 					append(a_set.own);
-					xpbdRan = s.xpbd.Run(ctx, rawDt, mats, a_actor ? a_actor->GetScale() : 1.0f, ca, cb, capN, ownAt, cfgNow.grip);
+					const std::uint32_t chestAt = capN;
+					append(a_set.trunk);
+					for (int side = 0; side < 2; ++side) {
+						const auto pi = std::find(s.partName.begin(), s.partName.end(), side ? "R breast" : "L breast") - s.partName.begin();
+						if (!s.swing[side].on || pi >= static_cast<std::ptrdiff_t>(mats.size())) continue;
+						for (int r = 0; r < 3; ++r) {
+							for (int j = 0; j < 3; ++j) mats[pi].swing[r][j] = s.swing[side].world[r][j];
+							mats[pi].swing[r][3] = s.swing[side].pivot[r];
+						}
+						// the core swings back to the pose at 1.3 Hz, 0.6 of critical; the deep flesh holds it at 0.01 a substep
+						constexpr float kCoreHz = 1.3f, kCoreZeta = 0.6f, kCoreHold = 0.01f;
+						const float     w0 = 2.0f * std::numbers::pi_v<float> * kCoreHz;
+						mats[pi].core[0] = 1.0f, mats[pi].core[1] = w0 * w0, mats[pi].core[2] = 2.0f * kCoreZeta * w0, mats[pi].core[3] = kCoreHold;
+					}
+					xpbdRan = s.xpbd.Run(ctx, rawDt, mats, a_actor ? a_actor->GetScale() : 1.0f, ca, cb, capN, chestAt, std::min<std::uint32_t>(a_set.thinAt, a_caps.n), std::min<std::uint32_t>(a_set.tightAt, a_caps.n), cfgNow.grip);
 				}
 				s.xpbdWas = xpbdRan;
 				if (!xpbdRan && g_modal && cfgNow.modal && !s.modal.empty() && s.cageModalView && s.modalQView) {

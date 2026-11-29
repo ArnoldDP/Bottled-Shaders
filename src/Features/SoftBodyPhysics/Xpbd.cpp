@@ -33,12 +33,14 @@ namespace SOMBody::Xpbd
 			std::uint32_t substeps;
 			std::uint32_t fine;
 			float         pad;
+			float         swing[kMaxParts * 3][4];  // per part: its rigid core's frame (the chest's rotation, rows), pivot in w
+			float         core[kMaxParts][4];       // per part: its rigid core (PartMaterial::core)
 		};
-		static_assert(sizeof(FrameConstants) == 48);
+		static_assert(sizeof(FrameConstants) == 48 + kMaxParts * 4 * 16);
 
 		struct CapsuleConstants
 		{
-			std::uint32_t count, sweep, grip, ownAt;  // grip: float bits
+			std::uint32_t count, hands, grip, chestAt;  // hands: first | end << 16; grip: float bits
 			float         a[kMaxCapsules][4], b[kMaxCapsules][4];    // this frame
 			float         pa[kMaxCapsules][4], pb[kMaxCapsules][4];  // last frame (sweep 0: the same)
 		};
@@ -500,6 +502,9 @@ namespace SOMBody::Xpbd
 		pending = {};
 		data.reset();
 		Drop(stateView), Drop(state), Drop(partsView), Drop(parts), Drop(frame), Drop(caps);
+		Drop(outView), Drop(out), Drop(outRead[0]), Drop(outRead[1]);
+		outCopied[0] = outCopied[1] = false;
+		cores = {};
 		prevCaps.clear();
 		prevCapCount = 0;
 		for (auto& v : views) Drop(v);
@@ -552,6 +557,23 @@ namespace SOMBody::Xpbd
 			Util::SetResourceName(stateView, "SoftBodyPhysics::XPBD State UAV");
 		}
 		{
+			const std::vector<float> zero(kMaxParts * 3 * 4, 0.0f);
+			D3D11_BUFFER_DESC        d{ kMaxParts * 3 * 16, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16 };
+			D3D11_SUBRESOURCE_DATA   init{ zero.data(), 0, 0 };
+			if (FAILED(device->CreateBuffer(&d, &init, &out)) || !out)
+				return false;
+			Util::SetResourceName(out, "SoftBodyPhysics::XPBD Part Pushes");
+			if (FAILED(device->CreateUnorderedAccessView(out, nullptr, &outView)) || !outView)
+				return false;
+			Util::SetResourceName(outView, "SoftBodyPhysics::XPBD Part Pushes UAV");
+			D3D11_BUFFER_DESC rd{ kMaxParts * 3 * 16, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+			for (int k = 0; k < 2; ++k) {
+				if (FAILED(device->CreateBuffer(&rd, nullptr, &outRead[k])) || !outRead[k])
+					return false;
+				Util::SetResourceName(outRead[k], "SoftBodyPhysics::XPBD Part Pushes Readback");
+			}
+		}
+		{
 			D3D11_BUFFER_DESC d{ kMaxParts * 3 * 16, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16 };
 			if (FAILED(device->CreateBuffer(&d, nullptr, &parts)) || !parts)
 				return false;
@@ -582,7 +604,7 @@ namespace SOMBody::Xpbd
 	}
 
 	bool Body::Run(ID3D11DeviceContext* a_ctx, float a_frameDt, const std::vector<PartMaterial>& a_parts, float a_scale,
-		const float (*a_ca)[4], const float (*a_cb)[4], std::uint32_t a_capsules, std::uint32_t a_ownAt, float a_grip)
+		const float (*a_ca)[4], const float (*a_cb)[4], std::uint32_t a_capsules, std::uint32_t a_chestAt, std::uint32_t a_handFrom, std::uint32_t a_handTo, float a_grip)
 	{
 		if (!a_ctx || !Ready() || !EnsureShaders())
 			return false;
@@ -611,7 +633,15 @@ namespace SOMBody::Xpbd
 		if (FAILED(a_ctx->Map(frame, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
 			return false;
 		const float          scale = std::isfinite(a_scale) && a_scale > 0.05f ? a_scale : 1.0f;
-		const FrameConstants fc{ h, dt, reset ? 1u : 0u, coarsePoints, { 0.0f, 0.0f, -kGravity, 0.0f }, scale, substeps, finePoints, 0.0f };
+		FrameConstants fc{ h, dt, reset ? 1u : 0u, coarsePoints, { 0.0f, 0.0f, -kGravity, 0.0f }, scale, substeps, finePoints, 0.0f, {}, {} };
+		for (std::uint32_t k = 0; k < kMaxParts; ++k)
+			for (int r = 0; r < 3; ++r)
+				for (int j = 0; j < 4; ++j) {
+					const float v = k < a_parts.size() ? a_parts[k].swing[r][j] : (j == r ? 1.0f : 0.0f);
+					fc.swing[k * 3 + r][j] = std::isfinite(v) ? v : (j == r ? 1.0f : 0.0f);
+				}
+		for (std::uint32_t k = 0; k < kMaxParts && k < a_parts.size(); ++k)
+			for (int j = 0; j < 4; ++j) fc.core[k][j] = std::isfinite(a_parts[k].core[j]) ? a_parts[k].core[j] : 0.0f;
 		std::memcpy(m.pData, &fc, sizeof(fc));
 		a_ctx->Unmap(frame, 0);
 
@@ -623,7 +653,7 @@ namespace SOMBody::Xpbd
 			auto* cc = static_cast<CapsuleConstants*>(m.pData);
 			cc->count = n;
 			cc->grip = std::bit_cast<std::uint32_t>(std::isfinite(a_grip) ? std::clamp(a_grip, 0.0f, 1.0f) : 0.0f);
-			cc->ownAt = std::min(a_ownAt, n);
+			cc->chestAt = std::min(a_chestAt, n);
 			bool sweep = n > 0 && prevCapCount == n && prevCaps.size() == static_cast<std::size_t>(n) * 8;
 			for (std::uint32_t k = 0; k < n; ++k) {
 				for (int j = 0; j < 4; ++j) {
@@ -639,7 +669,7 @@ namespace SOMBody::Xpbd
 					cc->pa[k][j] = sweep ? prevCaps[k * 8 + j] : cc->a[k][j];
 					cc->pb[k][j] = sweep ? prevCaps[k * 8 + 4 + j] : cc->b[k][j];
 				}
-			cc->sweep = sweep ? 1u : 0u;
+			cc->hands = std::min(a_handFrom, n) | (std::min(std::max(a_handTo, a_handFrom), n) << 16);
 			if (dt > 0.0f) {  // paused: last frame's stay
 				prevCaps.resize(static_cast<std::size_t>(n) * 8);
 				for (std::uint32_t k = 0; k < n; ++k)
@@ -651,15 +681,16 @@ namespace SOMBody::Xpbd
 
 		// the slots this pass adds, kept and put back
 		ID3D11ShaderResourceView*  oldSrv[6]{};
-		ID3D11UnorderedAccessView* oldUav = nullptr;
+		ID3D11UnorderedAccessView* oldUav[2]{};
 		ID3D11Buffer*              oldCb[2]{};
 		a_ctx->CSGetShaderResources(16, 6, oldSrv);
-		a_ctx->CSGetUnorderedAccessViews(7, 1, &oldUav);
+		a_ctx->CSGetUnorderedAccessViews(7, 2, oldUav);
 		a_ctx->CSGetConstantBuffers(2, 2, oldCb);
 
 		ID3D11ShaderResourceView* srv[6]{ views[0], partsView, views[1], views[2], views[3], views[4] };
 		a_ctx->CSSetShaderResources(16, 6, srv);
-		a_ctx->CSSetUnorderedAccessViews(7, 1, &stateView, nullptr);
+		ID3D11UnorderedAccessView* uav[2]{ stateView, outView };
+		a_ctx->CSSetUnorderedAccessViews(7, 2, uav, nullptr);
 		ID3D11Buffer* cbs[2]{ frame, caps };
 		a_ctx->CSSetConstantBuffers(2, 2, cbs);
 
@@ -676,11 +707,31 @@ namespace SOMBody::Xpbd
 		a_ctx->Dispatch((finePoints + 63) / 64, 1, 1);
 
 		a_ctx->CSSetShaderResources(16, 6, oldSrv);
-		a_ctx->CSSetUnorderedAccessViews(7, 1, &oldUav, nullptr);
+		a_ctx->CSSetUnorderedAccessViews(7, 2, oldUav, nullptr);
 		a_ctx->CSSetConstantBuffers(2, 2, oldCb);
 		for (auto* v : oldSrv) Drop(v);
-		Drop(oldUav);
+		for (auto* v : oldUav) Drop(v);
 		for (auto* b : oldCb) Drop(b);
+
+		// the parts' rigid cores: copied out now, the copy of the frame before read if it's there (never waited on)
+		if (substeps > 0) {
+			a_ctx->CopyResource(outRead[outRing], out);
+			outCopied[outRing] = true;
+			outRing ^= 1;
+			D3D11_MAPPED_SUBRESOURCE rm{};
+			if (outCopied[outRing] && a_ctx->Map(outRead[outRing], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &rm) == S_OK) {
+				const auto* q = static_cast<const float*>(rm.pData);
+				for (std::uint32_t k = 0; k < kMaxParts; ++k, q += 12) {
+					CoreState cs;
+					bool      finite = true;
+					for (int j = 0; j < 12; ++j) finite = finite && std::isfinite(q[j]);
+					cs.angle = q[8], cs.cone = q[9], cs.touched = q[10] > 0.5f;
+					cs.valid = finite && q[11] > 0.5f;
+					cores[k] = cs;
+				}
+				a_ctx->Unmap(outRead[outRing], 0);
+			}
+		}
 
 		++g_building.bodies;
 		g_building.coarsePoints += coarsePoints;
@@ -688,6 +739,15 @@ namespace SOMBody::Xpbd
 		g_building.colours += colourCount;
 		g_building.substeps = std::max(g_building.substeps, substeps);
 		return true;
+	}
+
+	void NoteSwing(int a_side, float a_deg, float a_cap, bool a_touched)
+	{
+		if (a_side < 0 || a_side > 1)
+			return;
+		if (a_deg >= g_building.swing[a_side])
+			g_building.swing[a_side] = a_deg, g_building.swingCap[a_side] = a_cap;
+		g_building.touched[a_side] = g_building.touched[a_side] || a_touched;
 	}
 
 	void NewFrame()

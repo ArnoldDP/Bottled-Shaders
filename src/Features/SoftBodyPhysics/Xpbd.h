@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <future>
 
 namespace Cage
@@ -31,6 +32,8 @@ namespace SOMBody::Xpbd
 		float travel{ 0.0f };                      ///< how far a point may move from its pose (game units, soft; 0: no limit)
 		float firmness{ 0.0f };                    ///< how fast the part is drawn back to its own shape, turned and moved as it has (1/s)
 		float slideK{ 0.0f };                      ///< its base slides on the chest wall, held this stiffly (N/m per m^2 of wall; 0: pinned)
+		float swing[3][4]{ { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } };  ///< its rigid core's frame: the chest's rotation (rows, world), pivot in w
+		float core[4]{};  ///< its rigid core: on (1), spring back to the pose (w0^2, 1/s^2), damping (1/s), how firmly the flesh holds it (0-1)
 		bool  on{ false };                         ///< solved by XPBD
 	};
 
@@ -38,6 +41,15 @@ namespace SOMBody::Xpbd
 	/// damping, and its lowest natural frequency (rad/s, 0: unknown) for a damping rate matching the modal one; the jolt
 	/// threshold (m/s^2), travel limit (m) and firmness (1/s) are the menu's.
 	PartMaterial MaterialFor(const std::string& a_part, float a_weight, float a_damping, float a_omega0, float a_jolt, float a_travel, float a_firmness);
+
+	/// A part's rigid core (the rigid body a breast swings as, solved with its flesh) as last read back, for the statistics.
+	struct CoreState
+	{
+		float angle{ 0.0f };  ///< its turn from the pose (degrees)
+		float cone{ 0.0f };   ///< its cone limit (degrees)
+		bool  touched{ false };
+		bool  valid{ false };
+	};
 
 	/// The coarse lattices of one cage, as the GPU takes them (Xpbd.cpp).
 	struct Coarse;
@@ -61,12 +73,16 @@ namespace SOMBody::Xpbd
 		 * @param a_scale The actor's scale (the masses go as its cube).
 		 * @param a_ca, a_cb Capsule ends this frame, world: xyz and radius in w (its sign marks an open end, ignored here).
 		 * @param a_capsules How many (at most kMaxCapsules); 0: no contact.
-		 * @param a_ownAt Where the body's own arms start among them: they push only flesh whose rest place is clear of them.
+		 * @param a_chestAt Where the body's own chest starts among them (the last ones): it pushes only the skin side of a part.
+		 * @param a_handFrom, a_handTo The hands and fingers among them: they never settle into the pose, and push the core wider.
 		 * @param a_grip Friction: sideways slip up to this times the push is held (0: the flesh slides freely).
 		 * @return False when the solver can't run (the caller falls back to the modal pass).
 		 */
 		bool Run(ID3D11DeviceContext* a_ctx, float a_frameDt, const std::vector<PartMaterial>& a_parts, float a_scale,
-			const float (*a_ca)[4], const float (*a_cb)[4], std::uint32_t a_capsules, std::uint32_t a_ownAt, float a_grip);
+			const float (*a_ca)[4], const float (*a_cb)[4], std::uint32_t a_capsules, std::uint32_t a_chestAt, std::uint32_t a_handFrom, std::uint32_t a_handTo, float a_grip);
+
+		/// Each part's rigid core, as last read back (invalid until the first one arrives).
+		const std::array<CoreState, kMaxParts>& Cores() const { return cores; }
 
 		/// The next Run starts every point at rest (a mode switch).
 		void Reset() { reset = true; }
@@ -87,15 +103,26 @@ namespace SOMBody::Xpbd
 		ID3D11Buffer*                                     caps{ nullptr };   // dynamic constant buffer: the capsules now and last frame
 		std::vector<float>                                prevCaps;          // last frame's capsules (a then b, 4 floats each)
 		std::uint32_t                                     prevCapCount{ 0 };
+		ID3D11Buffer*                                     out{ nullptr };  // per part, 3 float4: its rigid core (turn, spin, statistics)
+		ID3D11UnorderedAccessView*                        outView{ nullptr };
+		ID3D11Buffer*                                     outRead[2]{};   // staging, alternating: one is copied to while the other is read
+		std::uint32_t                                     outRing{ 0 };
+		bool                                              outCopied[2]{};
+		std::array<CoreState, kMaxParts>                  cores{};
 	};
 
 	/// Statistics for the debug section, over the shapes run last frame.
 	struct Stats
 	{
 		std::uint32_t bodies{ 0 }, coarsePoints{ 0 }, tets{ 0 }, colours{ 0 }, substeps{ 0 };
+		float         swing[2]{};      ///< the largest breast bone swing, left and right (degrees)
+		float         swingCap[2]{};   ///< and its cone limit
+		bool          touched[2]{};    ///< something pushed that breast
 		bool          shaderFailed{ false };
 	};
 	Stats LastStats();
+	/// A breast bone's swing this frame, for the statistics (side 0 left, 1 right; degrees).
+	void NoteSwing(int a_side, float a_deg, float a_cap, bool a_touched);
 	/// Called once a frame, before the bodies run.
 	void NewFrame();
 }

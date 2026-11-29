@@ -27,12 +27,14 @@ cbuffer XFrame : register(b2)
 	uint substeps;
 	uint fine;  // fine cage points
 	float pad;
+	float4 swing[48];  // per part, 3 rows: its rigid core's frame (the chest's rotation, world), pivot in w
+	float4 core[16];   // per part: its rigid core: x on, y spring back to the pose (w0^2), z damping (1/s), w how firmly the flesh holds it
 };
 
 // the colliders (hands, limbs, heads, shafts near the body), now and last frame: the substeps sweep from one to the other
 cbuffer XCaps : register(b3)
 {
-	uint4 capInfo;  // x: how many, y: 1 if last frame's are the same capsules (else pa/pb = ca/cb), z: grip (float bits), w: where the body's own arms start
+	uint4 capInfo;  // x: how many, y: the hands and fingers (first | end << 16), z: grip (float bits), w: where the body's own chest starts (last)
 	float4 ca[128];  // xyz end, w radius (its sign marks an open end: ignored here)
 	float4 cb[128];
 	float4 pa[128];
@@ -74,12 +76,14 @@ StructuredBuffer<FineEmbed> fEmbed : register(t21);
 
 RWStructuredBuffer<float4> cageWorld : register(u1);  // each fine point's offset from its anchor (w = depth): what is drawn
 RWStructuredBuffer<float4> cageState : register(u2);  // per fine point: position, velocity, anchor, scratch
+RWStructuredBuffer<float4> xOut : register(u8);       // per part, 3 float4, its rigid core: turn (quaternion, the chest's frame), spin (rad/s,
+                                                      // the same), statistics (degrees turned, cone, touched, 1)
 RWStructuredBuffer<float4> xState : register(u7);     // per coarse point: o (w = set), u (w = 1 / mass), anchor (w = set), last anchor velocity (w = set), o at the substep's start (w: the nearest point of another part, uint bits)
 
 static const float kUnit = 0.014286;   // metres per game unit
 static const float kPinned = 0.85;
 static const float kMaxKick = 300.0;   // the largest change of anchor velocity taken in one frame (units/s)
-static const float kMaxOffset = 30.0;  // further than this from its anchor a point is reset
+static const float kMaxOffset = 60.0;  // further than this from its anchor a point is reset (a breast rolled over moves its tip ~40)
 static const uint kGroup = 256;
 static const float kContactRelax = 0.25;  // the share of a penetration taken out per substep: soft, as a physics engine's error reduction (16 substeps still clear ~99% a frame)
 static const float kMargin = 1.0;         // game units: contact starts this far out, easing in, so its depth grows smoothly from nothing
@@ -87,6 +91,9 @@ static const float kMaxPush = 2.0;       // game units per substep at most
 static const float kDentFade = 3.0;      // game units: a collider this much deeper in the pose than the point is used to pushes in full
 static const float kSettle = 0.7;        // 1/s: how fast a point gets used to a collider resting in its pose (an arm at the side)
 static const float kUnsettle = 10.0;     // 1/s: and how fast it forgets one that has moved away
+static const float kChestSkin = 0.5;      // the body's own chest pushes only points nearer the skin than this (the rest lies on it)
+static const float kHandWide = 0.75;      // game units: hands and fingers push the core this much wider than they are (the lattice
+                                         // can't miss them, and a hand carries the breast as a palm would)
 static const float kSettleMax = 6.0;     // game units: at most this much is ever taken as resting there; deeper always pushes
 static const float kPinch = 0.5;         // pushes this much at odds (|sum of ways| / sum of weights) hold the point in a pinch: eased
 static const float kInward = 0.5;        // the share of a push into the part (toward its centre) that it takes: the rest of the body is behind
@@ -100,6 +107,37 @@ static const float kOwned = 2.0;         // written as the fine point's depth: t
 static const uint kMaxCoarse = 2048;
 
 // not finite (NaN or infinite), checked on the bits: the compiler may assume isnan() is false and drop it
+// quaternions (xyz, w): product, the rotation by a vector (axis times angle) and back, and as a matrix (rows)
+float4 QMul(float4 a_a, float4 a_b)
+{
+	return float4(a_a.w * a_b.xyz + a_b.w * a_a.xyz + cross(a_a.xyz, a_b.xyz), a_a.w * a_b.w - dot(a_a.xyz, a_b.xyz));
+}
+float4 QExp(float3 a_v)
+{
+	const float th = length(a_v);
+	return th < 1e-8 ? normalize(float4(0.5 * a_v, 1)) : float4(a_v * (sin(0.5 * th) / th), cos(0.5 * th));
+}
+float3 QLog(float4 a_q)
+{
+	const float4 q = a_q.w < 0 ? -a_q : a_q;
+	const float  l = length(q.xyz);
+	return l < 1e-8 ? 2 * q.xyz : q.xyz * (2 * atan2(l, q.w) / l);
+}
+float3x3 QMat(float4 a_q)
+{
+	const float x = a_q.x, y = a_q.y, z = a_q.z, w = a_q.w;
+	return float3x3(1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+		2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+		2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y));
+}
+
+// a pose place carried by its part's rigid core (turned a_r about a_p): in full in the flesh, easing to none at the base on the chest wall
+float  CoreShare(float a_depth) { return saturate((kPinned - a_depth) / 0.5); }
+float3 Swung(float3x3 a_r, float3 a_p, float3 a_a, float a_depth)
+{
+	return lerp(a_a, a_p + mul(a_r, a_a - a_p), CoreShare(a_depth));
+}
+
 bool Bad(float3 a_v)
 {
 	return any((asuint(a_v) & 0x7F800000) == 0x7F800000);
@@ -172,6 +210,7 @@ groupshared float4 gR[kGroup];  // the shape match's sums
 groupshared float3 gRot[3];     // and its rotation (rows)
 groupshared float3 gCentre;     // the part's anchor centroid: the wall's normal at a base point points away from it
 groupshared uint   gTouch[2];   // anything of the part touched in the substep (alternating)
+groupshared float3 gCx, gCa;    // the shape match's centroids: now, and of the pose
 groupshared float  gReach;      // the part's travel allowance now (1: none extra), eased
 
 // once a frame: each skin point's nearest skin point of another part of the body, if near enough to meet this frame
@@ -296,7 +335,10 @@ float3 Closest(uint a_c, float a_f, float3 a_x, out float a_r, out float a_t)
 
 // the colliders push the point out of themselves (most of the way, a substep at a time), its slip along them held by grip
 // a_n: the summed outward ways of what it touched (weighted by depth), a_v: their surfaces' velocity, world, the same weights
-float3 Contact(uint a_i, float3 a_o, float3 a_start, float a_f0, float a_f1, float3 a_in, inout float3 a_n, inout float3 a_v)
+bool IsHand(uint a_c) { return a_c >= (capInfo.y & 0xFFFF) && a_c < (capInfo.y >> 16); }
+
+// a_core: what the hands add for the part's core alone: their push as if they were kHandWide wider (not applied to the flesh)
+float3 Contact(uint a_i, float3 a_o, float3 a_start, float a_f0, float a_f1, float3 a_in, inout float3 a_n, inout float3 a_v, inout float3 a_core)
 {
 	const float3 anchor = AnchorAt(a_i, a_f1), anchorWas = AnchorAt(a_i, a_f0);
 	const float3 x = anchor + a_o;
@@ -311,7 +353,8 @@ float3 Contact(uint a_i, float3 a_o, float3 a_start, float a_f0, float a_f1, flo
 		const float3 q = Closest(c, a_f1, x, r, tc);
 		const float3 d = x - q;
 		const float l = length(d);
-		if (l >= r + kMargin || l < 1e-4)
+		const bool hand = IsHand(c);
+		if (l >= r + (hand ? max(kMargin, kHandWide) : kMargin) || l < 1e-4 || (c >= capInfo.w && cPts[a_i].depth > kChestSkin))
 			continue;
 		float rr, tr;
 		// how far the capsule lies inside the point's rest place: through the body there, the flesh can't be pushed that far. The body's
@@ -321,10 +364,15 @@ float3 Contact(uint a_i, float3 a_o, float3 a_start, float a_f0, float a_f1, flo
 		const float through = rr - restGap;
 		// a collider lying in the pose only as deep as the point is used to (resting there) pushes nothing; deeper, it has moved in
 		// and pushes, in full kDentFade past it. One clear of the pose always pushes
-		const float fade = through <= 0 ? 1.0 : saturate((through - settled) / kDentFade);
+		// hands and fingers never settle: one resting on the breast in a pose is still holding it
+		const float fade = through <= 0 || hand ? 1.0 : saturate((through - settled) / kDentFade);
 		if (!(fade > 0))
 			continue;
 		const float3 nn = d / l;
+		if (hand)
+			a_core += nn * min(saturate((r + kHandWide - l) / kHandWide) * kHandWide * kContactRelax * 0.5, kMaxPush);  // half: it adds to the real push
+		if (l >= r + kMargin)
+			continue;  // a hand's wide reach only: nothing on the flesh
 		// the depth past the margin's soft knee: quadratic through the margin either side of the surface, linear deeper in
 		const float pen = l < r - kMargin ? r - l : (r + kMargin - l) * (r + kMargin - l) / (4 * kMargin);
 		const float push = min(pen * kContactRelax, kMaxPush) * fade;
@@ -440,6 +488,8 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 	}
 	const float3 A0 = ReduceSum(a_t, r0).xyz, A1 = ReduceSum(a_t, r1).xyz, A2 = ReduceSum(a_t, r2).xyz;
 	if (a_t == 0) {
+		gCx = cx;
+		gCa = ca0;
 		const float3x3 R = Rotation(float3x3(A0, A1, A2));
 		gRot[0] = R[0];
 		gRot[1] = R[1];
@@ -447,7 +497,7 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 	}
 	GroupMemoryBarrierWithGroupSync();
 	const float3x3 R = float3x3(gRot[0], gRot[1], gRot[2]);
-	if (tx.w > 0)
+	if (tx.w > 0 && a_alpha > 0)
 		for (uint k3 = a_t; k3 < a_n; k3 += kGroup) {
 			const uint i = a_first + k3;
 			if (!(xState[i * 5 + 1].w > 0))
@@ -491,7 +541,62 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 	GroupMemoryBarrierWithGroupSync();
 	const float3 centre = gCentre;
 	const float  cell = kUnit * scale;
+	// the base in the pose (the points on the chest wall): what a breast turns on, and how far it stands out from it against how wide
+	// it is there. A flat one can only be pressed and slid; one that stands out can be rolled right over on its base
+	float4 sb = 0;
+	if (slideK > 0)
+		for (uint kb = t; kb < n; kb += kGroup)
+			if (cPts[first + kb].depth > kPinned)
+				sb += float4(xState[(first + kb) * 5 + 2].xyz, 1);
+	const float4 tb = ReduceSum(t, sb);
+	const bool   turns = slideK > 0 && tb.w >= 3;
+	const float3 baseRest = tb.xyz / max(tb.w, 1);
+	float4 sr = 0;
+	if (turns)
+		for (uint kr = t; kr < n; kr += kGroup)
+			if (cPts[first + kr].depth > kPinned)
+				sr.x += length(xState[(first + kr) * 5 + 2].xyz - baseRest);
+	const float baseR = ReduceSum(t, sr).x / max(tb.w, 1);
+	const float standOut = length(centre - baseRest) / max(baseR, 1e-3);
 
+	// the part's rigid core (Mueller et al. 2020, "Detailed Rigid Body Simulation with Extended Position Based Dynamics"): a rigid body on
+	// a ball joint at the pivot, the flesh held to it by soft attachments solved with the flesh. A hand pushing the flesh pulls the core
+	// along by the attachments (its share by the masses), so the push carries the whole breast with it and can roll it right over;
+	// the core is held to the pose by an angular spring, softened while touched, and kept inside a cone that grows with how far the
+	// breast stands out. Its turn and spin are kept in the chest's frame across frames
+	const float4   coreP = core[min(part, 15u)];
+	const bool     hasCore = part < 16 && coreP.x > 0 && turns;
+	const float3x3 chest = float3x3(swing[part * 3].xyz, swing[part * 3 + 1].xyz, swing[part * 3 + 2].xyz);
+	const float3   pivot = float3(swing[part * 3].w, swing[part * 3 + 1].w, swing[part * 3 + 2].w);
+	const float    cone = lerp(0.26, 2.62, saturate((standOut - 0.12) / 0.3));  // 15 deg flat to 150 deg full (radians)
+	float4 q = float4(0, 0, 0, 1);
+	float3 spin = 0;
+	float3x3 inertiaInv = 0;
+	if (hasCore) {
+		q = xOut[part * 3], spin = xOut[part * 3 + 1].xyz;
+		if (reset != 0 || !(abs(length(q) - 1) < 0.1) || Bad(q.xyz) || Bad(spin))
+			q = float4(0, 0, 0, 1), spin = 0;
+		// its inertia about the pivot, in the pose, from the flesh it carries
+		float4 i0 = 0, i1 = 0;
+		for (uint ki = t; ki < n; ki += kGroup) {
+			const float w = xState[(first + ki) * 5 + 1].w;
+			const float sh = CoreShare(cPts[first + ki].depth);
+			if (w > 0 && sh > 0) {
+				const float3 r = xState[(first + ki) * 5 + 2].xyz - pivot;
+				const float  m = sh / w;
+				i0 += m * float4(r.x * r.x, r.y * r.y, r.z * r.z, r.x * r.y);
+				i1 += m * float4(r.x * r.z, r.y * r.z, 0, 0);
+			}
+		}
+		const float4 I0 = ReduceSum(t, i0), I1 = ReduceSum(t, i1);
+		float3x3     I = float3x3(I0.y + I0.z, -I0.w, -I1.x, -I0.w, I0.x + I0.z, -I1.y, -I1.x, -I1.y, I0.x + I0.y);
+		const float  tr = I[0][0] + I[1][1] + I[2][2];
+		I += float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1) * max(1e-3 * tr, 1e-6);
+		const float3 c0 = cross(I[1], I[2]), c1 = cross(I[2], I[0]), c2 = cross(I[0], I[1]);
+		const float  det = dot(I[0], c0);
+		inertiaInv = abs(det) > 1e-12 ? transpose(float3x3(c0, c1, c2)) / det : 0;
+	}
+	float3x3 coreR = float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1);
 	[loop] for (uint s = 0; s < substeps; ++s)
 	{
 		for (uint k1 = t; k1 < n; k1 += kGroup) {
@@ -505,6 +610,15 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 			}
 		}
 		GroupMemoryBarrierWithGroupSync();
+		float4 qWas = q;
+		if (hasCore) {
+			// the core moves on by its spin, then its spring back to the pose (softer while it's held) as one XPBD step
+			q = normalize(QMul(QExp(spin * h), q));
+			const float soft = lerp(1.0, 0.1, saturate((gReach - 1) * 2));
+			const float aTilde = 1.0 / max(coreP.y * soft * h2, 1e-12);
+			q = normalize(QMul(QExp(-QLog(q) / (1 + aTilde)), q));
+			coreR = mul(chest, mul(QMat(q), transpose(chest)));
+		}
 		if (t == 0) {
 			gTouch[(s + 1) & 1] = 0;
 			// up fast on a touch, back down over a fraction of a second after: letting go doesn't snap the flesh back
@@ -520,6 +634,8 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 		if (firm > 0)
 			ShapeMatch(t, first, n, 1 - exp(-firm * h));
 		const float f1 = float(s + 1) / float(substeps), f0 = float(s) / float(substeps);
+		const float3x3 coreInvW = mul(coreR, mul(inertiaInv, transpose(coreR)));  // the core's inverse inertia as it's turned now
+		float3 coreTurn = 0;  // this thread's attachments' pull on the core this substep (world)
 		for (uint k3 = t; k3 < n; k3 += kGroup) {
 			const uint i = first + k3;
 			float4 u = xState[i * 5 + 1];
@@ -536,19 +652,58 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 				o -= nw * dot(o, nw);
 				const float side = 2 * cp.radius * cell, at = 1.0 / (slideK * side * side * h2);
 				o -= o * (u.w / (u.w + at));
-				o = Travel(o, 0.3 * travel);  // the loose layer lets it slide only so far
+				o = Travel(o, 0.3 * travel * gReach);  // the loose layer lets it slide only so far (further while held)
 			}
 			// while it's being pressed the travel limit lets it go further: a hand moves the whole part, the limit only stops jolts
 			const float reach = gReach;
-			o = Travel(o, reach * travel * lerp(0.35, 1.0, saturate(1 - cp.depth / kPinned)));
+			const float3 a = xState[i * 5 + 2].xyz;
+			const float3 home = hasCore ? Swung(coreR, pivot, a, cp.depth) : a;  // where the core carries the point's pose place
+			const float3 rel = Travel(a + o - home, reach * travel * lerp(0.35, 1.0, saturate(1 - cp.depth / kPinned)));
+			const float  share = hasCore ? CoreShare(cp.depth) : 0;
+			const float  stray = length(rel);
+			// the travel limit and the attachment both tie the point to the core: each is solved between the two by their inverse
+			// masses (the core's at the point through its inertia), so what holds the flesh back pushes the core on in turn. A hand
+			// pressing the flesh to its limit carries the whole breast. Their pulls on the core are summed over the flesh (each
+			// point's alone, a Jacobi step)
+			const float3 over = (a + o - home) - rel;  // what the limit takes off
+			if (share > 0) {
+				const float3 x = a + o, r = x - pivot;
+				// the limit, as a hard constraint
+				const float  ol = length(over);
+				if (ol > 1e-5) {
+					const float3 nn = -over / ol, rn = cross(r, nn);
+					const float  wb = dot(rn, mul(coreInvW, rn)), lam = ol * share / (u.w + wb);
+					o += nn * (u.w * lam) - over * (1 - share);
+					coreTurn += mul(coreInvW, cross(r, -lam * nn));
+				}
+				// the attachment, soft: only the deep flesh, so the skin and fat still shake on the core
+				const float  hold = share * saturate((cp.depth - 0.35) / 0.35);
+				const float3 x2 = a + o, gap = home - x2;
+				const float  gl = length(gap);
+				if (hold > 0 && gl > 1e-5) {
+					const float3 nn = gap / gl, r2 = x2 - pivot, rn = cross(r2, nn);
+					const float  wb = dot(rn, mul(coreInvW, rn)), aT = u.w * (1 / coreP.w - 1);
+					const float  lam = gl * hold / (u.w + wb + aT);
+					o += nn * (u.w * lam);
+					coreTurn += mul(coreInvW, cross(r2, -lam * nn));
+				}
+			} else
+				o = home + rel - a;
 			// the velocity is taken before the contacts push (split impulse): a push-out moves the flesh but gives it no speed, so
 			// nothing is flung back out of a press to wobble
 			// toward the end of its travel the swing is damped ever more: it sinks into the limit and settles rather than rebounding
-			const float lim = reach * travel, endF = lim > 0 ? saturate((length(o) - 0.4 * lim) / (0.6 * lim)) : 0;
+			const float lim = reach * travel, endF = lim > 0 ? saturate((stray - 0.4 * lim) / (0.6 * lim)) : 0;
 			u.xyz = (o - start) / h * damp * exp(-kEndDamp * endF * endF * h) * (cp.depth > kPinned ? exp(-30 * h) : 1.0);  // the base's slide is heavily damped
 			float3 cn = 0, cv = 0;
-			if (capInfo.x > 0)
-				o = Contact(i, o, start, f0, f1, normalize(centre - xState[i * 5 + 2].xyz + 1e-6), cn, cv);
+			if (capInfo.x > 0) {
+				const float3 pre = o;
+				float3       wide = 0;
+				o = Contact(i, o, start, f0, f1, normalize(centre - xState[i * 5 + 2].xyz + 1e-6), cn, cv, wide);
+				// flesh pressed is backed by the breast behind it (tissue gives little under compression, much to a shake): the push
+				// goes on to the core as the momentum it gave the point, so a hand carries the whole breast
+				if (share > 0)
+					coreTurn += mul(coreInvW, cross(a + o - pivot, (o - pre + wide) / u.w)) * share;
+			}
 			o = Flesh(i, asuint(st4.w), o, f1, cn, cv);
 			// against what it touches it keeps no speed into it (going away, it's free): it moves with the surface pushing it
 			const float ln = length(cn);
@@ -565,9 +720,35 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 			xState[i * 5 + 1] = u;
 		}
 		GroupMemoryBarrierWithGroupSync();
+		if (hasCore) {
+			const float3 dTurn = ReduceSum(t, float4(coreTurn, 0)).xyz;
+			if (!Bad(dTurn))
+				q = normalize(QMul(QExp(mul(transpose(chest), dTurn)), q));
+			// the cone: held at its edge, and no spin on outward past it
+			float3      th = QLog(q);
+			const float ang = length(th);
+			const bool  capped = ang > cone && ang > 1e-6;
+			if (capped)
+				q = QExp(th * (cone / ang)), th = th * (cone / ang);
+			spin = QLog(QMul(q, float4(-qWas.xyz, qWas.w))) / h * exp(-coreP.z * h);
+			if (capped) {
+				const float3 nn = th / max(length(th), 1e-6);
+				spin -= nn * max(dot(spin, nn), 0);
+			}
+			if (Bad(spin) || Bad(q.xyz))
+				q = float4(0, 0, 0, 1), spin = 0;
+		}
 	}
 
 	for (uint k4 = t; k4 < n; k4 += kGroup) xState[(first + k4) * 5] = float4(gO[k4], k4 == 0 ? max(gReach, 1.0) : 1.0);
+
+	if (t == 0 && part < 16)
+		if (hasCore) {
+			xOut[part * 3] = q;
+			xOut[part * 3 + 1] = float4(spin, 0);
+			xOut[part * 3 + 2] = float4(length(QLog(q)) * 57.29578, cone * 57.29578, gReach > 1.05 ? 1 : 0, 1);
+		} else
+			xOut[part * 3 + 2] = 0;
 }
 
 [numthreads(64, 1, 1)] void xWrite(uint3 id : SV_DispatchThreadID)

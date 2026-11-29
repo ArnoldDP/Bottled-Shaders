@@ -206,6 +206,8 @@ void SoftBodyPhysics::DrawDebugSection()
 		ImGui::Text("%s", T(TKEY("debug_xpbd_failed"), "XPBD shaders failed to compile: the modal solver is used."));
 	} else if (xs.bodies > 0) {
 		ImGui::Text(T(TKEY("debug_xpbd"), "XPBD: %u shapes, %u coarse points, %u tetrahedra, %u colours, %u substeps"), xs.bodies, xs.coarsePoints, xs.tets, xs.colours, xs.substeps);
+		ImGui::Text(T(TKEY("debug_xpbd_swing"), "Breast swing: left %.0f of %.0f deg%s, right %.0f of %.0f deg%s"), xs.swing[0], xs.swingCap[0],
+			xs.touched[0] ? T(TKEY("debug_xpbd_touched"), " (touched)") : "", xs.swing[1], xs.swingCap[1], xs.touched[1] ? T(TKEY("debug_xpbd_touched"), " (touched)") : "");
 	}
 }
 

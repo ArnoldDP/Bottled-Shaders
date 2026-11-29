@@ -4992,6 +4992,8 @@
     "feature.soft_body.debug_stage_modes": "solving the motion",
     "feature.soft_body.debug_xpbd": "XPBD: %u shapes, %u coarse points, %u tetrahedra, %u colours, %u substeps",
     "feature.soft_body.debug_xpbd_failed": "XPBD shaders failed to compile: the modal solver is used.",
+    "feature.soft_body.debug_xpbd_swing": "Breast swing: left %.0f of %.0f deg%s, right %.0f of %.0f deg%s",
+    "feature.soft_body.debug_xpbd_touched": " (touched)",
     "feature.soft_body.enabled": "Soft bodies",
     "feature.soft_body.enabled_tooltip": "Nude bodies near the camera get soft breasts, butt and belly. Each body shape is prepared once in the background, which can take a minute the first time, and is kept on disk after that. Until it is ready the body is drawn as usual.",
     "feature.soft_body.experimental": "Experimental",
