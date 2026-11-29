@@ -795,6 +795,25 @@ namespace SharedData
 		float4 Neutral;
 	};
 
+	struct WaterCustomizationSettings
+	{
+		float Brightness;
+		float ReflectionAmount;
+		float RefractionAmount;
+		float SunSpecularMultiplier;
+		float WaveAmplitude;
+		float FresnelMin;
+		float FresnelMax;
+		float Muddiness;
+		float CausticsStrength;
+		float CausticsTiling;
+		float CausticsSpeed;
+		float CausticsDispersion;
+		float ParallaxStrength;
+		uint ParallaxQuality;
+		float2 pad0;
+	};
+
 	cbuffer FeatureData : register(b6)
 	{
 		GrassLightingSettings grassLightingSettings;
@@ -829,6 +848,7 @@ namespace SharedData
 		PostProcessingSettings postProcessingSettings;
 		PhysSkyData physSkyData;
 		ViewAtmosphereSettings viewAtmosphereSettings;
+		WaterCustomizationSettings waterCustomizationSettings;
 	};
 
 	Texture2D<float4> DepthTexture : register(t17);

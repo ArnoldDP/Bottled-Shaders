@@ -86,8 +86,11 @@ namespace WaterEffects
 		float3 viewDirection = normalize(input.WPosition.xyz);
 		float2 parallaxOffsetTS = viewDirection.xy / -viewDirection.z;
 
+		if (SharedData::waterCustomizationSettings.ParallaxStrength == 0.0 || !any(normalsAmplitude))
+			return 0.0;
+
 		// Parallax scale is also multiplied by normalScalesRcp
-		parallaxOffsetTS *= 20.0;
+		parallaxOffsetTS *= 20.0 * SharedData::waterCustomizationSettings.ParallaxStrength;
 
 		float screenNoise = Random::InterleavedGradientNoise(input.HPosition.xy, SharedData::FrameCount);
 
@@ -99,7 +102,7 @@ namespace WaterEffects
 		// The water plane is the mean surface, so march relative to the mean height
 		float meanHeight = GetMeanHeight(normalsAmplitude);
 
-		float stepSize = rcp(16.0);
+		float stepSize = rcp((float)SharedData::waterCustomizationSettings.ParallaxQuality);
 		float currBound = 0.0;
 		float currHeight = GetHeight(input, -meanHeight * parallaxOffsetTS.xy, normalsAmplitude, normalScalesRcp, mipLevels);
 		float prevHeight = currHeight;
@@ -140,18 +143,19 @@ namespace WaterEffects
 	{
 		float viewDotUp = -viewDirection.z;
 
-		if (viewDotUp < 0.05)
+		if (viewDotUp < 0.05 || SharedData::waterCustomizationSettings.ParallaxStrength == 0.0)
 			return 0.0;
 
 		float2 parallaxDir = viewDirection.xy / -viewDirection.z;
 		parallaxDir.y = -parallaxDir.y;
 
-		float parallaxScale = 0.008 * saturate(viewDotUp * 2.0);
+		float parallaxScale = 0.008 * saturate(viewDotUp * 2.0) * SharedData::waterCustomizationSettings.ParallaxStrength;
 		parallaxDir *= parallaxScale;
 
 		float2 uvShiftPx = 1 / (128 * flowmapDims);
 
-		int numSteps = (int)lerp(32.0, 8.0, viewDotUp);
+		const float quality = (float)SharedData::waterCustomizationSettings.ParallaxQuality;
+		int numSteps = (int)lerp(quality * 2.0, quality * 0.5, viewDotUp);
 		float stepSize = rcp((float)numSteps);
 
 		float meanHeight = 1.0 - GetMeanAlpha(FlowMapNormalsTex, FlowMapNormalsSampler);
@@ -193,15 +197,18 @@ namespace WaterEffects
 
 	float2 GetFlowmapParallaxUVOffset(PS_INPUT input, float3 viewDirection, float normalsAmplitude, float3 normalScalesRcp)
 	{
+		if (SharedData::waterCustomizationSettings.ParallaxStrength == 0.0 || normalsAmplitude == 0.0)
+			return 0.0;
+
 		float2 parallaxOffsetTS = viewDirection.xy / -viewDirection.z;
-		parallaxOffsetTS *= 80.0;
+		parallaxOffsetTS *= 80.0 * SharedData::waterCustomizationSettings.ParallaxStrength;
 
 		float screenNoise = Random::InterleavedGradientNoise(input.HPosition.xy, SharedData::FrameCount);
 		float mipLevel = GetMipLevel(input.TexCoord1.xy, Normals01Tex, screenNoise);
 
 		float meanHeight = (1.0 - GetMeanAlpha(Normals01Tex, Normals01Sampler)) * normalsAmplitude;
 
-		float stepSize = rcp(16.0);
+		float stepSize = rcp((float)SharedData::waterCustomizationSettings.ParallaxQuality);
 		float currBound = 0.0;
 		float currHeight = GetFlowmapParallaxHeight(input, -meanHeight * parallaxOffsetTS.xy, normalsAmplitude, normalScalesRcp, mipLevel);
 		float prevHeight = currHeight;

@@ -37,6 +37,7 @@ class ViewAtmosphere;
 struct WaterEffects;
 struct PerformanceOverlay;
 struct WetnessEffects;
+struct WaterCustomization;
 struct ExtendedTranslucency;
 struct ReverseZ;
 struct Upscaling;
@@ -148,6 +149,7 @@ namespace globals
 		extern VanillaFresnel vanillaFresnel;
 		extern VolumetricLighting volumetricLighting;
 		extern ViewAtmosphere viewAtmosphere;
+		extern WaterCustomization waterCustomization;
 		extern WaterEffects waterEffects;
 		extern PerformanceOverlay performanceOverlay;
 		extern WetnessEffects wetnessEffects;
