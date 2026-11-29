@@ -205,17 +205,18 @@ void IntegrateBitfield(
 float3 SampleDiffuseFallbackCubemap(float3 worldPos, float3 worldNormal, float3 worldDir, float3 iblRatio)
 {
 	float3 envSampleRaw = EnvTexture.SampleLevel(samplerLinearClamp, worldDir, SSGI_FALLBACK_MIP);
+
+	[branch] if (SharedData::InInterior)
+		return ColorManagement::SceneToLinear(envSampleRaw);
+
 	float3 envColor = envSampleRaw;
 
 #	if defined(SKYLIGHTING)
-	float skylightingDiffuse = 1.0;
-	if (!SharedData::InInterior) {
-		float fadeOutFactor = Skylighting::GetFadeOutFactor(worldPos);
-		float3 skylightingNormal = normalize(float3(worldNormal.xy, max(0, worldNormal.z)));
-		float skylightingBoost = 1.0 + saturate(worldNormal.z) * (1.0 - SharedData::skylightingSettings.MinDiffuseVisibility);
-		sh2 skylightingSH = Skylighting::Sample(worldPos, worldDir);
-		skylightingDiffuse = Skylighting::EvaluateDiffuse(skylightingSH, skylightingNormal, fadeOutFactor) * skylightingBoost;
-	}
+	float fadeOutFactor = Skylighting::GetFadeOutFactor(worldPos);
+	float3 skylightingNormal = normalize(float3(worldNormal.xy, max(0, worldNormal.z)));
+	float skylightingBoost = 1.0 + saturate(worldNormal.z) * (1.0 - SharedData::skylightingSettings.MinDiffuseVisibility);
+	sh2 skylightingSH = Skylighting::Sample(worldPos, worldDir);
+	float skylightingDiffuse = Skylighting::EvaluateDiffuse(skylightingSH, skylightingNormal, fadeOutFactor) * skylightingBoost;
 #	endif
 
 #	if defined(IBL)
@@ -223,29 +224,22 @@ float3 SampleDiffuseFallbackCubemap(float3 worldPos, float3 worldNormal, float3 
 		uint dalcMode = SharedData::iblSettings.DALCMode;
 
 		if (dalcMode >= 2) {
-			// Mode 2: DALC-normalized env scaled by DALCAmount
 			float envLum = Color::RGBToLuminance(EnvTexture.SampleLevel(samplerLinearClamp, worldDir, 15));
 			float3 dalc = Color::Ambient(max(0, SharedData::GetAmbient(worldDir)));
 			envColor = (Color::RGBToLuminance(envSampleRaw) / max(envLum, 0.001)) * dalc * SharedData::iblSettings.DALCAmount;
 		} else {
-			// Mode 0/1: ratio-based
 			float3 saturatedEnv = Color::Saturation(envSampleRaw, SharedData::iblSettings.EnvIBLSaturation);
 			envColor = saturatedEnv * iblRatio * SharedData::iblSettings.EnvIBLScale;
 		}
 
-		float3 reflectionColor = 0;
-		if (!SharedData::InInterior) {
-			float3 skySample = ReflectionCubemap.SampleLevel(samplerLinearClamp, worldDir, SSGI_FALLBACK_MIP);
-			float3 skyColor = Color::Saturation(skySample, SharedData::iblSettings.SkyIBLSaturation) * SharedData::iblSettings.SkyIBLScale;
+		float3 skySample = ReflectionCubemap.SampleLevel(samplerLinearClamp, worldDir, SSGI_FALLBACK_MIP);
+		float3 reflectionColor = Color::Saturation(skySample, SharedData::iblSettings.SkyIBLSaturation) * SharedData::iblSettings.SkyIBLScale;
 #		if defined(SKYLIGHTING)
-			skyColor *= skylightingDiffuse;
-			if (SharedData::iblSettings.SkylightingAffectsEnv != 0)
-				envColor *= skylightingDiffuse;
+		reflectionColor *= skylightingDiffuse;
+		if (SharedData::iblSettings.SkylightingAffectsEnv != 0)
+			envColor *= skylightingDiffuse;
 #		endif
-			reflectionColor = skyColor;
-			envColor += skyColor;
-		}
-		envColor = ColorManagement::SceneToLinear(envColor);
+		envColor = ColorManagement::SceneToLinear(envColor + reflectionColor);
 		envColor = ImageBasedLighting::ApplyIBLReflectionFallback(envColor, ColorManagement::SceneToLinear(reflectionColor), worldPos);
 	} else
 #	endif
@@ -253,8 +247,7 @@ float3 SampleDiffuseFallbackCubemap(float3 worldPos, float3 worldNormal, float3 
 		float3 directionalAmbient = Color::Ambient(max(0, SharedData::GetAmbient(worldDir)));
 		envColor = ColorManagement::SceneToLinear(directionalAmbient);
 #	if defined(SKYLIGHTING)
-		if (!SharedData::InInterior)
-			envColor *= skylightingDiffuse;
+		envColor *= skylightingDiffuse;
 #	endif
 	}
 

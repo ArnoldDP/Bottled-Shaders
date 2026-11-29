@@ -563,9 +563,10 @@ namespace
 		static void thunk(ID3D11DeviceContext* context, ID3D11Resource* buffer, UINT subresource, const RE::BSWaterShaderMaterial* material)
 		{
 			auto& ll = globals::features::linearLighting;
-			if (material && ll.IsLinearLightingActive()) {
+			const bool interior = Util::IsInterior();
+			if (material && (interior || ll.IsLinearLightingActive())) {
 				static REL::Relocation<const RE::NiColor*> waterLighting{ REL::RelocationID(527901, 414848) };
-				const auto lighting = ll.SRGBToWorking(*waterLighting);
+				const auto lighting = interior ? RE::NiColor{ 1.0f, 1.0f, 1.0f } : ll.SRGBToWorking(*waterLighting);
 				const auto& deep = material->deepWaterColor;
 				const auto& reflection = material->reflectionColor;
 				WriteRGB(Group::PerMaterial, 1, ll.SRGBToWorking(material->shallowWaterColor) * lighting);
