@@ -22,6 +22,7 @@
         "effects11",
         "eastl",
         "efsw",
+        "eigen3",
         {
             "name": "imgui",
             "features": ["dx11-binding", "win32-binding", "docking-experimental"]

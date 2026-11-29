@@ -151,6 +151,7 @@ find_package(pystring CONFIG REQUIRED)
 find_package(cppwinrt CONFIG REQUIRED)
 find_package(unordered_dense CONFIG REQUIRED)
 find_package(efsw CONFIG REQUIRED)
+find_package(Eigen3 CONFIG REQUIRED)
 find_package(Tracy CONFIG REQUIRED)
 find_package(directx-headers CONFIG REQUIRED)
 find_package(effects11 CONFIG REQUIRED)
@@ -225,6 +226,7 @@ target_link_libraries(
         pystring::pystring
         unordered_dense::unordered_dense
         efsw::efsw
+        Eigen3::Eigen
         Tracy::TracyClient
         Streamline
         NRD

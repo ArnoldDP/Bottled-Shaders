@@ -47,6 +47,7 @@
 #include "Features/ScreenSpaceShadows.h"
 #include "Features/ScreenshotFeature.h"
 #include "Features/Skin.h"
+#include "Features/SoftBodyPhysics.h"
 #include "Features/SnowCover.h"
 #include "Features/SnowDeformation.h"
 #include "Features/SkySync.h"
@@ -132,6 +133,7 @@ namespace globals
 		TruePBR truePBR{};
 		PostProcessing postProcessing{};
 		Skin skin{};
+		SoftBodyPhysics softBodyPhysics{};
 		SnowCover snowCover{};
 		FootstepParticles footstepParticles{};
 		ProceduralLightning proceduralLightning{};

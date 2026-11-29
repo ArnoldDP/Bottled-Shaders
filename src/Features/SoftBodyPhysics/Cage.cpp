@@ -1,0 +1,1306 @@
+// Carried over from SOMBody Physics as it stood; warnings are off for the file until it is brought to this project's level.
+#pragma warning(push, 0)
+
+#include "Cage.h"
+
+#include <fstream>
+
+#include <DirectXPackedVector.h>
+#include <atomic>
+#include <thread>
+
+namespace Cage
+{
+	namespace
+	{
+		struct V3
+		{
+			float x, y, z;
+			V3   operator+(V3 o) const { return { x + o.x, y + o.y, z + o.z }; }
+			V3   operator-(V3 o) const { return { x - o.x, y - o.y, z - o.z }; }
+			V3   operator*(float s) const { return { x * s, y * s, z * s }; }
+			float dot(V3 o) const { return x * o.x + y * o.y + z * o.z; }
+			V3   cross(V3 o) const { return { y * o.z - z * o.y, z * o.x - x * o.z, x * o.y - y * o.x }; }
+			float len() const { return std::sqrt(dot(*this)); }
+		};
+
+		enum class Kind
+		{
+			Mass,      // a mass standing on the body (breast, butt): free out from a wall under it
+			Layer,     // a layer of flesh under the skin, with nothing firm to find behind it (belly)
+			Surround,  // attached by distance from its skin and canals, not from a base
+		};
+		// the soft parts: which bones' skin weight marks them (each group is measured against its own strongest, so a strongly painted anus doesn't make a
+		// lightly painted vulva look hard), how they sit on the body, their lattice spacing (fine enough for a finger
+		// to press on; 2.6 let fingers fall between the points), the flesh below their wall or skin, and how far across the skin a part
+		// goes past a bone that covers too little of it
+		struct PartDef
+		{
+			const char*                        name;
+			std::initializer_list<std::initializer_list<const char*>> bones;
+			Kind                               kind;
+			float                              cell;
+			float                              fat;
+			float                              grow{ 0.0f };
+		};
+		const PartDef kParts[] = {
+			{ "L breast", { { "L Breast" } }, Kind::Mass, 0.65f, 0.75f },  // finer: a mesh's breast is fine (0.4 edges), and a hand's dent is small
+			{ "R breast", { { "R Breast" } }, Kind::Mass, 0.65f, 0.75f },
+			{ "L butt", { { "NPC L Butt" } }, Kind::Mass, 1.0f, 3.0f, 10.0f },  // 3BA paints the cheek only: on up over the hip and lower back, down past the fold
+			{ "R butt", { { "NPC R Butt" } }, Kind::Mass, 1.0f, 3.0f, 10.0f },
+			{ "belly", { { "NPC Belly" } }, Kind::Layer, 1.3f, 3.0f, 10.0f },
+		};
+		// the parts that are a way in: their own fine lattice and middle line, the pelvis yielding to them
+		bool IsLumen(const PartDef& a_def) { return std::string_view(a_def.name) == "canal" || std::string_view(a_def.name) == "anus"; }
+		constexpr std::uint32_t kMaxPoints = 16000;  // per part: past it the lattice coarsens
+		constexpr float         kSurroundReach = 3.0f;
+
+		// a_f(i) for i in [0, a_n), on all cores; each i must be its own work
+		template <class F>
+		void ParallelFor(int a_n, F&& a_f)
+		{
+			// half the cores, eight at most: the game is running beside it
+			const int        threads = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 1, 8);
+			std::atomic<int> next{ 0 };
+			auto             run = [&] {
+				for (int i; (i = next.fetch_add(1, std::memory_order_relaxed)) < a_n;) a_f(i);
+			};
+			std::vector<std::thread> pool;
+			for (int t = 1; t < std::min(threads, a_n); ++t) pool.emplace_back(run);
+			run();
+			for (auto& t : pool) t.join();
+		}
+
+		float Smooth(float a_x)
+		{
+			const float x = std::clamp(a_x, 0.0f, 1.0f);
+			return x * x * (3.0f - 2.0f * x);
+		}
+
+		// nearest-vertex lookups on a uniform grid
+		class Grid
+		{
+		public:
+			Grid(const std::vector<V3>& a_p, const std::vector<std::uint32_t>& a_which, float a_cell) : p_(a_p), cell_(a_cell)
+			{
+				for (auto i : a_which) cells_[Key(a_p[i])].push_back(i);
+			}
+			// nearest point within a_max, or ~0u
+			std::uint32_t Nearest(V3 a_q, float a_max, float& a_dist) const
+			{
+				std::uint32_t best = ~0u;
+				float         bd = a_max * a_max;
+				const int     r = static_cast<int>(std::ceil(a_max / cell_));
+				const auto [cx, cy, cz] = Cell(a_q);
+				for (int k = 0; k <= r; ++k) {
+					// shell k: once something is closer than the shell's inner edge, nothing further can beat it
+					if (best != ~0u && (k - 1) * cell_ > std::sqrt(bd)) break;
+					for (int x = -k; x <= k; ++x)
+						for (int y = -k; y <= k; ++y) {
+							// only the shell's surface: whole columns on its sides, the two end cells inside them
+							const bool side = std::abs(x) == k || std::abs(y) == k;
+							const int  step = side || k == 0 ? 1 : 2 * k;
+							for (int z = -k; z <= k; z += step) {
+								auto it = cells_.find(Pack(cx + x, cy + y, cz + z));
+								if (it == cells_.end()) continue;
+								for (auto i : it->second) {
+									const V3    d = p_[i] - a_q;
+									const float d2 = d.dot(d);
+									if (d2 < bd) bd = d2, best = i;
+								}
+							}
+						}
+				}
+				a_dist = std::sqrt(bd);
+				return best;
+			}
+
+			// every point within a_r of a_q
+			template <class F>
+			void Within(V3 a_q, float a_r, F&& a_f) const
+			{
+				const int r = static_cast<int>(std::ceil(a_r / cell_));
+				const auto [cx, cy, cz] = Cell(a_q);
+				for (int x = -r; x <= r; ++x)
+					for (int y = -r; y <= r; ++y)
+						for (int z = -r; z <= r; ++z) {
+							auto it = cells_.find(Pack(cx + x, cy + y, cz + z));
+							if (it == cells_.end()) continue;
+							for (auto i : it->second) {
+								const float d = (p_[i] - a_q).len();
+								if (d < a_r) a_f(i, d);
+							}
+						}
+			}
+
+		private:
+			std::tuple<int, int, int> Cell(V3 a) const
+			{
+				return { static_cast<int>(std::floor(a.x / cell_)), static_cast<int>(std::floor(a.y / cell_)), static_cast<int>(std::floor(a.z / cell_)) };
+			}
+			static std::uint64_t Pack(int x, int y, int z)
+			{
+				return (static_cast<std::uint64_t>(x & 0x1FFFFF) << 42) | (static_cast<std::uint64_t>(y & 0x1FFFFF) << 21) | static_cast<std::uint64_t>(z & 0x1FFFFF);
+			}
+			std::uint64_t Key(V3 a) const
+			{
+				auto [x, y, z] = Cell(a);
+				return Pack(x, y, z);
+			}
+			const std::vector<V3>&                                   p_;
+			float                                                    cell_;
+			std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> cells_;
+		};
+
+		// a curved surface z = f(x, y) through some of the skin, x and y across the way a part faces
+		struct Quadric
+		{
+			V3    f{}, u{}, v{};
+			float cu{ 0 }, cv{ 0 }, co[6]{};
+			static void Row(float a_x, float a_y, float* a_r) { a_r[0] = 1, a_r[1] = a_x, a_r[2] = a_y, a_r[3] = a_x * a_x, a_r[4] = a_x * a_y, a_r[5] = a_y * a_y; }
+			float Height(float a_x, float a_y) const
+			{
+				float r[6];
+				Row(a_x, a_y, r);
+				float z = 0;
+				for (int k = 0; k < 6; ++k) z += co[k] * r[k];
+				return z;
+			}
+			// how far a point stands in front of the surface
+			float Over(V3 a_p) const { return a_p.dot(f) - Height(a_p.dot(u) - cu, a_p.dot(v) - cv); }
+			bool Solve(const std::vector<std::uint32_t>& a_which, const std::vector<V3>& a_pos, const std::vector<bool>* a_keep)
+			{
+				double m[6][7]{};
+				for (std::size_t i = 0; i < a_which.size(); ++i) {
+					if (a_keep && !(*a_keep)[i]) continue;
+					const V3 p = a_pos[a_which[i]];
+					float    r[6];
+					Row(p.dot(u) - cu, p.dot(v) - cv, r);
+					for (int a = 0; a < 6; ++a) {
+						for (int b = 0; b < 6; ++b) m[a][b] += double(r[a]) * r[b];
+						m[a][6] += double(r[a]) * p.dot(f);
+					}
+				}
+				for (int c = 0; c < 6; ++c) {
+					int best = c;
+					for (int r = c + 1; r < 6; ++r)
+						if (std::abs(m[r][c]) > std::abs(m[best][c])) best = r;
+					if (std::abs(m[best][c]) < 1e-9) return false;
+					std::swap(m[c], m[best]);
+					for (int r = 0; r < 6; ++r) {
+						if (r == c) continue;
+						const double k = m[r][c] / m[c][c];
+						for (int q = c; q < 7; ++q) m[r][q] -= k * m[c][q];
+					}
+				}
+				for (int c = 0; c < 6; ++c) co[c] = static_cast<float>(m[c][6] / m[c][c]);
+				return true;
+			}
+			bool Fit(const std::vector<std::uint32_t>& a_rim, const std::vector<V3>& a_pos, V3 a_facing)
+			{
+				if (a_rim.size() < 12) return false;
+				f = a_facing;
+				u = f.cross(V3{ 0, 0, 1 });
+				if (const float l = u.len(); l > 1e-6f) u = u * (1.0f / l); else u = V3{ 1, 0, 0 };
+				v = f.cross(u);
+				for (auto i : a_rim) cu += a_pos[i].dot(u), cv += a_pos[i].dot(v);
+				cu /= static_cast<float>(a_rim.size()), cv /= static_cast<float>(a_rim.size());
+				if (!Solve(a_rim, a_pos, nullptr)) return false;
+				// again without what stands off it (the fold under a breast)
+				double sq = 0;
+				std::vector<float> miss(a_rim.size());
+				for (std::size_t i = 0; i < a_rim.size(); ++i) miss[i] = Over(a_pos[a_rim[i]]), sq += double(miss[i]) * miss[i];
+				const float sd = static_cast<float>(std::sqrt(sq / static_cast<double>(a_rim.size())));
+				std::vector<bool> keep(a_rim.size());
+				for (std::size_t i = 0; i < a_rim.size(); ++i) keep[i] = std::abs(miss[i]) < 2.0f * sd;
+				return Solve(a_rim, a_pos, &keep);
+			}
+		};
+
+		// the six tetrahedra of a lattice cube, all sharing its main diagonal (corner bits: x 1, y 2, z 4), so
+		// neighbouring cubes' faces match
+		constexpr int kTets[6][4] = { { 0, 1, 3, 7 }, { 0, 1, 5, 7 }, { 0, 2, 3, 7 }, { 0, 2, 6, 7 }, { 0, 4, 5, 7 }, { 0, 4, 6, 7 } };
+
+		// barycentric weights of q in the tetrahedron a b c d (all four)
+		std::array<float, 4> Bary(V3 q, V3 a, V3 b, V3 c, V3 d)
+		{
+			const V3    e1 = b - a, e2 = c - a, e3 = d - a, r = q - a;
+			const float det = e1.dot(e2.cross(e3));
+			if (std::abs(det) < 1e-12f) return { -1, -1, -1, -1 };
+			const float u = r.dot(e2.cross(e3)) / det, v = e1.dot(r.cross(e3)) / det, w = e1.dot(e2.cross(r)) / det;
+			return { 1 - u - v - w, u, v, w };
+		}
+
+		// the canal's walls, found by place: which triangles a box or a short segment can touch, and whether a segment goes through one
+		// (Moller & Trumbore 1997, its edges counted as hits so a segment can't slip between two triangles)
+		struct Walls
+		{
+			std::vector<std::array<V3, 3>>                           tris;
+			float                                                    g{ 0.6f };
+			std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> cells;
+
+			std::uint64_t Key(int x, int y, int z) const { return (static_cast<std::uint64_t>(x + 0x100000) << 42) | (static_cast<std::uint64_t>(y + 0x100000) << 21) | static_cast<std::uint64_t>(z + 0x100000); }
+			std::array<int, 3> Cell(V3 p) const { return { static_cast<int>(std::floor(p.x / g)), static_cast<int>(std::floor(p.y / g)), static_cast<int>(std::floor(p.z / g)) }; }
+			void Build()
+			{
+				for (std::uint32_t t = 0; t < tris.size(); ++t) {
+					const auto& q = tris[t];
+					V3          lo{ std::min({ q[0].x, q[1].x, q[2].x }), std::min({ q[0].y, q[1].y, q[2].y }), std::min({ q[0].z, q[1].z, q[2].z }) };
+					V3          hi{ std::max({ q[0].x, q[1].x, q[2].x }), std::max({ q[0].y, q[1].y, q[2].y }), std::max({ q[0].z, q[1].z, q[2].z }) };
+					const auto  a = Cell(lo), b = Cell(hi);
+					for (int z = a[2]; z <= b[2]; ++z)
+						for (int y = a[1]; y <= b[1]; ++y)
+							for (int x = a[0]; x <= b[0]; ++x) cells[Key(x, y, z)].push_back(t);
+				}
+			}
+			// every triangle whose cell the box touches (a triangle may come more than once)
+			template <class F>
+			void Near(V3 a_lo, V3 a_hi, F&& a_f) const
+			{
+				if (cells.empty()) return;
+				const auto a = Cell(a_lo), b = Cell(a_hi);
+				for (int z = a[2]; z <= b[2]; ++z)
+					for (int y = a[1]; y <= b[1]; ++y)
+						for (int x = a[0]; x <= b[0]; ++x)
+							if (auto it = cells.find(Key(x, y, z)); it != cells.end())
+								for (auto t : it->second) a_f(t);
+			}
+			static bool Through(V3 p, V3 q, const std::array<V3, 3>& t)
+			{
+				const V3    d = q - p, e1 = t[1] - t[0], e2 = t[2] - t[0], h = d.cross(e2);
+				const float det = e1.dot(h);
+				if (std::abs(det) < 1e-12f) return false;  // along its plane
+				const float inv = 1.0f / det;
+				const V3    s = p - t[0];
+				const float u = s.dot(h) * inv;
+				if (u < -1e-5f || u > 1.0f + 1e-5f) return false;
+				const V3    qv = s.cross(e1);
+				const float v = d.dot(qv) * inv;
+				if (v < -1e-5f || u + v > 1.0f + 1e-5f) return false;
+				const float f = e2.dot(qv) * inv;
+				return f >= -1e-6f && f <= 1.0f + 1e-6f;
+			}
+			bool Crosses(V3 p, V3 q) const
+			{
+				bool hit = false;
+				Near({ std::min(p.x, q.x), std::min(p.y, q.y), std::min(p.z, q.z) }, { std::max(p.x, q.x), std::max(p.y, q.y), std::max(p.z, q.z) }, [&](std::uint32_t t) {
+					if (!hit && Through(p, q, tris[t])) hit = true;
+				});
+				return hit;
+			}
+			bool Touches(V3 a_lo, V3 a_hi) const
+			{
+				bool hit = false;
+				Near(a_lo, a_hi, [&](std::uint32_t t) {
+					if (hit) return;
+					const auto& q = tris[t];
+					hit = std::max({ q[0].x, q[1].x, q[2].x }) >= a_lo.x && std::min({ q[0].x, q[1].x, q[2].x }) <= a_hi.x && std::max({ q[0].y, q[1].y, q[2].y }) >= a_lo.y &&
+					      std::min({ q[0].y, q[1].y, q[2].y }) <= a_hi.y && std::max({ q[0].z, q[1].z, q[2].z }) >= a_lo.z && std::min({ q[0].z, q[1].z, q[2].z }) <= a_hi.z;
+				});
+				return hit;
+			}
+		};
+	}
+
+	namespace
+	{
+	Result BuildFresh(const Input& a_in)
+	{
+		const auto start = std::chrono::steady_clock::now();
+		auto       lap = start;  // where the time goes, per stage and part (logged at the end)
+		std::string timing;
+		auto        mark_ = [&](std::string_view a_what) {
+			const auto now = std::chrono::steady_clock::now();
+			timing += fmt::format(" {} {:.0f}", a_what, std::chrono::duration<double, std::milli>(now - lap).count());
+			lap = now;
+		};
+		Result     out;
+		const auto n = a_in.count;
+		out.embed.assign(n, Embed{ { 0, 0, 0, 0 }, { 0, 0, 0 }, 0.0f });
+
+		// the vertices: position, skin, and a normal from their triangles
+		std::vector<V3>                         pos(n), nrm(n, V3{ 0, 0, 0 });
+		std::vector<std::array<float, 4>>       w(n);
+		std::vector<std::array<std::uint8_t, 4>> ix(n);
+		for (std::uint32_t i = 0; i < n; ++i) {
+			const std::uint8_t* v = a_in.verts.data() + static_cast<std::size_t>(i) * a_in.stride;
+			std::memcpy(&pos[i], v, 12);
+			std::uint16_t h[4];
+			std::memcpy(h, v + a_in.skinAt, 8);
+			for (int k = 0; k < 4; ++k) w[i][k] = DirectX::PackedVector::XMConvertHalfToFloat(h[k]);
+			std::memcpy(ix[i].data(), v + a_in.skinAt + 8, 4);
+		}
+		std::vector<std::uint64_t> edgeKeys;
+		std::vector<float> skinOf(n, 0.0f);  // each vertex's share of the skin
+		for (std::size_t t = 0; t + 2 < a_in.tris.size(); t += 3) {
+			const std::uint32_t a = a_in.tris[t], b = a_in.tris[t + 1], c = a_in.tris[t + 2];
+			if (a >= n || b >= n || c >= n) continue;
+			const V3    e = pos[b] - pos[a], f = pos[c] - pos[a];
+			const float third = std::sqrt((e.y * f.z - e.z * f.y) * (e.y * f.z - e.z * f.y) + (e.z * f.x - e.x * f.z) * (e.z * f.x - e.x * f.z) + (e.x * f.y - e.y * f.x) * (e.x * f.y - e.y * f.x)) / 6.0f;
+			skinOf[a] += third, skinOf[b] += third, skinOf[c] += third;
+		}
+		edgeKeys.reserve(a_in.tris.size());
+		for (std::size_t t = 0; t + 2 < a_in.tris.size(); t += 3) {
+			const std::uint32_t a = a_in.tris[t], b = a_in.tris[t + 1], c = a_in.tris[t + 2];
+			if (a >= n || b >= n || c >= n) continue;
+			const V3 f = (pos[b] - pos[a]).cross(pos[c] - pos[a]);
+			nrm[a] = nrm[a] + f, nrm[b] = nrm[b] + f, nrm[c] = nrm[c] + f;
+			for (auto [p, q] : { std::pair{ a, b }, std::pair{ b, c }, std::pair{ c, a } })
+				edgeKeys.push_back((static_cast<std::uint64_t>(std::min(p, q)) << 32) | std::max(p, q));
+		}
+		std::ranges::sort(edgeKeys);
+		// a UV seam is one point of the skin held by two vertices, up to about .01 apart: they have to move alike, or the seam shows the moment the flesh
+		// does. They're joined by an edge of no length, so softness and distance cross the seam as if it weren't there. Only open edges can be seams
+		{
+			std::vector<bool> open(n, false);
+			for (std::size_t k = 0; k < edgeKeys.size();) {
+				std::size_t e = k + 1;
+				while (e < edgeKeys.size() && edgeKeys[e] == edgeKeys[k]) ++e;
+				if (e - k == 1) open[static_cast<std::uint32_t>(edgeKeys[k] >> 32)] = open[static_cast<std::uint32_t>(edgeKeys[k])] = true;
+				k = e;
+			}
+			constexpr float kWeld = 0.015f, kWeldCell = 0.02f;
+			const auto      key = [](std::int64_t a_x, std::int64_t a_y, std::int64_t a_z) {
+                return static_cast<std::uint64_t>(a_x & 0x1FFFFF) | (static_cast<std::uint64_t>(a_y & 0x1FFFFF) << 21) | (static_cast<std::uint64_t>(a_z & 0x1FFFFF) << 42);
+			};
+			std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> at;
+			for (std::uint32_t i = 0; i < n; ++i) {
+				if (!open[i]) continue;
+				const auto x = static_cast<std::int64_t>(std::floor(pos[i].x / kWeldCell)), y = static_cast<std::int64_t>(std::floor(pos[i].y / kWeldCell)), z = static_cast<std::int64_t>(std::floor(pos[i].z / kWeldCell));
+				std::uint32_t twin = ~0u;
+				for (std::int64_t ax = x - 1; ax <= x + 1 && twin == ~0u; ++ax)
+					for (std::int64_t ay = y - 1; ay <= y + 1 && twin == ~0u; ++ay)
+						for (std::int64_t az = z - 1; az <= z + 1 && twin == ~0u; ++az)
+							if (auto it = at.find(key(ax, ay, az)); it != at.end())
+								for (auto c : it->second)
+									if ((pos[c] - pos[i]).len() < kWeld) { twin = c; break; }
+				if (twin == ~0u) at[key(x, y, z)].push_back(i);
+				else out.twins.emplace_back(twin, i), edgeKeys.push_back((static_cast<std::uint64_t>(twin) << 32) | i);
+			}
+			for (auto [c, t] : out.twins) nrm[c] = nrm[c] + nrm[t];
+			for (auto [c, t] : out.twins) nrm[t] = nrm[c];
+			std::ranges::sort(edgeKeys);
+		}
+		edgeKeys.erase(std::unique(edgeKeys.begin(), edgeKeys.end()), edgeKeys.end());
+		std::vector<std::uint32_t> degree(n, 0);
+		for (auto e : edgeKeys) ++degree[static_cast<std::uint32_t>(e >> 32)], ++degree[static_cast<std::uint32_t>(e)];
+		for (auto& v : nrm)
+			if (float l = v.len(); l > 1e-8f) v = v * (1.0f / l);
+		// which way the triangles wind: the normals should point away from the body's middle
+		{
+			V3 mid{ 0, 0, 0 };
+			for (auto& p : pos) mid = mid + p;
+			mid = mid * (1.0f / std::max(1u, n));
+			double out_ = 0;
+			for (std::uint32_t i = 0; i < n; ++i) out_ += (pos[i] - mid).dot(nrm[i]);
+			if (out_ < 0)
+				for (auto& v : nrm) v = v * -1.0f;
+		}
+		std::vector<std::uint32_t> all(n);
+		std::iota(all.begin(), all.end(), 0u);
+		const Grid body(pos, all, 3.0f);
+
+		std::vector<V3>            extraPos;
+		std::vector<std::uint32_t> extraAll;
+		for (const auto& x : a_in.extras)
+			for (std::uint32_t i = 0; i < x.count; ++i) {
+				float f[3];
+				std::memcpy(f, x.verts.data() + std::size_t(i) * x.stride, sizeof f);
+				extraAll.push_back(static_cast<std::uint32_t>(extraPos.size()));
+				extraPos.push_back({ f[0], f[1], f[2] });
+			}
+		const Grid extraGrid(extraPos, extraAll, 3.0f);
+
+		// the canal the pelvis cage is carved along: on 3BA the vagina shape's pocket, the piece of its mesh that goes into the body (the vulva's piece
+		// lies on the skin); on a body of one shape (SOMBody) its own skin painted to VaginaDeep1, the canal's bone. Its inside is air, not flesh, so a
+		// shaft in it parts the walls instead of pushing a solid. 3BA's anus mesh is a drum lying sideways behind it, not a way in
+		Walls                      canalWalls;
+		auto&                      canal = canalWalls.tris;
+		std::vector<V3>            wallPos;  // its vertices
+		V3                         canalLo{ 1e30f, 1e30f, 1e30f }, canalHi{ -1e30f, -1e30f, -1e30f };
+		{
+			std::uint32_t at0 = 0;
+			for (const auto& x : a_in.extras) {
+				if (x.name.find("Vagina") != std::string::npos && !x.tris.empty()) {
+					std::vector<std::uint32_t> up(x.count);
+					std::iota(up.begin(), up.end(), 0u);
+					auto root = [&](std::uint32_t a) { while (up[a] != a) a = up[a] = up[up[a]]; return a; };
+					auto valid = [&](std::size_t t) { return x.tris[t] < x.count && x.tris[t + 1] < x.count && x.tris[t + 2] < x.count; };
+					for (std::size_t t = 0; t + 2 < x.tris.size(); t += 3)
+						if (valid(t)) up[root(x.tris[t])] = root(x.tris[t + 1]), up[root(x.tris[t + 1])] = root(x.tris[t + 2]);
+					// a piece is the pocket when most of it lies half a unit or more behind the body's skin
+					std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> deep;  // piece -> (vertices deep in, all)
+					for (std::uint32_t i = 0; i < x.count; ++i) {
+						const V3   q = extraPos[at0 + i];
+						float      d = 0;
+						const auto v = body.Nearest(q, 8.0f, d);
+						auto&      c = deep[root(i)];
+						c.first += v != ~0u && (q - pos[v]).dot(nrm[v]) < 0 && d > 0.5f ? 1 : 0, ++c.second;
+					}
+					auto pocket = [&](std::uint32_t i) { const auto& c = deep[root(i)]; return 2 * c.first >= c.second; };
+					for (std::size_t t = 0; t + 2 < x.tris.size(); t += 3) {
+						if (!valid(t) || !pocket(x.tris[t])) continue;
+						auto& tri = canal.emplace_back(std::array<V3, 3>{ extraPos[at0 + x.tris[t]], extraPos[at0 + x.tris[t + 1]], extraPos[at0 + x.tris[t + 2]] });
+						for (auto& q : tri)
+							canalLo = { std::min(canalLo.x, q.x), std::min(canalLo.y, q.y), std::min(canalLo.z, q.z) },
+							canalHi = { std::max(canalHi.x, q.x), std::max(canalHi.y, q.y), std::max(canalHi.z, q.z) };
+					}
+					for (std::uint32_t i = 0; i < x.count; ++i)
+						if (pocket(i)) wallPos.push_back(extraPos[at0 + i]);
+				}
+				at0 += x.count;
+			}
+		}
+		if (canal.empty())
+			if (const auto it = std::ranges::find(a_in.boneNames, std::string("VaginaDeep1")); it != a_in.boneNames.end()) {
+				const auto        bone = static_cast<std::uint8_t>(it - a_in.boneNames.begin());
+				std::vector<char> wall(n, 0);
+				for (std::uint32_t i = 0; i < n; ++i) {
+					float x = 0;
+					for (int k = 0; k < 4; ++k) x += ix[i][k] == bone ? w[i][k] : 0.0f;
+					if (x > 0.01f) wall[i] = 1, wallPos.push_back(pos[i]);
+				}
+				for (std::size_t t = 0; t + 2 < a_in.tris.size(); t += 3) {
+					const auto a = a_in.tris[t], b = a_in.tris[t + 1], c = a_in.tris[t + 2];
+					if (a >= n || b >= n || c >= n || !wall[a] || !wall[b] || !wall[c]) continue;
+					auto& tri = canal.emplace_back(std::array<V3, 3>{ pos[a], pos[b], pos[c] });
+					for (auto& q : tri)
+						canalLo = { std::min(canalLo.x, q.x), std::min(canalLo.y, q.y), std::min(canalLo.z, q.z) },
+						canalHi = { std::max(canalHi.x, q.x), std::max(canalHi.y, q.y), std::max(canalHi.z, q.z) };
+				}
+			}
+		// the anus's way in, on a body of one shape: the skin behind its ring (Anus2), within a unit of the ring's axis, reached from the ring
+		// across the mesh (not the vagina's canal, a couple of units off). Carved like the vagina's, and its own part's walls
+		const std::vector<V3> vaginaWall = wallPos;
+		std::vector<char>     anusTube(n, 0);
+		std::vector<V3>       anusWall;
+		V3                    anusC{ 0, 0, 0 }, anusIn{ 0, 0, 1 };
+		float                 anusDepth = 0;
+		{
+			std::vector<float> aw(n, 0.0f);
+			float              awMax = 0;
+			for (std::uint32_t i = 0; i < n; ++i) {
+				for (int k = 0; k < 4; ++k)
+					if (ix[i][k] < a_in.boneNames.size() && a_in.boneNames[ix[i][k]].find("Anus2") != std::string::npos) aw[i] += w[i][k];
+				awMax = std::max(awMax, aw[i]);
+			}
+			if (awMax > 0.02f) {
+				double sw = 0, cv[3][3]{};
+				for (std::uint32_t i = 0; i < n; ++i)
+					if (aw[i] > 0.05f * awMax) anusC = anusC + pos[i] * aw[i], sw += aw[i];
+				anusC = anusC * static_cast<float>(1.0 / sw);
+				for (std::uint32_t i = 0; i < n; ++i)
+					if (aw[i] > 0.05f * awMax) {
+						const V3     d = pos[i] - anusC;
+						const double v[3]{ d.x, d.y, d.z };
+						for (int a = 0; a < 3; ++a)
+							for (int b = 0; b < 3; ++b) cv[a][b] += aw[i] * v[a] * v[b];
+					}
+				// the ring's flattest way (its smallest spread): the largest of (trace - C)
+				const double tr = cv[0][0] + cv[1][1] + cv[2][2];
+				double       ax[3]{ 0.3, 0.5, 0.8 };
+				for (int it = 0; it < 128; ++it) {
+					double nv[3]{};
+					for (int a = 0; a < 3; ++a)
+						for (int b = 0; b < 3; ++b) nv[a] += ((a == b ? tr : 0.0) - cv[a][b]) * ax[b];
+					const double l = std::sqrt(nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]);
+					if (l < 1e-12) break;
+					for (int a = 0; a < 3; ++a) ax[a] = nv[a] / l;
+				}
+				anusIn = { static_cast<float>(ax[0]), static_cast<float>(ax[1]), static_cast<float>(ax[2]) };
+				auto radial = [&](V3 a_q, float a_h) { return (a_q - anusC - anusIn * a_h).len(); };
+				int side = 0;  // inward: the side the narrow way in is on
+				for (std::uint32_t i = 0; i < n; ++i) {
+					const float h = (pos[i] - anusC).dot(anusIn);
+					if (std::abs(h) > 0.6f && std::abs(h) < 3.0f && radial(pos[i], h) < 0.9f) side += h > 0 ? 1 : -1;
+				}
+				if (side < 0) anusIn = anusIn * -1.0f;
+				std::vector<char> in(n, 0);
+				for (std::uint32_t i = 0; i < n; ++i) {
+					const float h = (pos[i] - anusC).dot(anusIn);
+					in[i] = aw[i] > 0.3f * awMax || (h > -0.5f && h < 3.0f && radial(pos[i], h) < 0.9f);
+				}
+				std::vector<char> reach(n, 0);
+				for (std::uint32_t i = 0; i < n; ++i) reach[i] = aw[i] > 0.3f * awMax;
+				for (bool moved = true; moved;) {
+					moved = false;
+					for (auto e : edgeKeys) {
+						const auto a = static_cast<std::uint32_t>(e >> 32), b = static_cast<std::uint32_t>(e);
+						if (reach[a] && !reach[b] && in[b]) reach[b] = 1, moved = true;
+						if (reach[b] && !reach[a] && in[a]) reach[a] = 1, moved = true;
+					}
+				}
+				for (std::uint32_t i = 0; i < n; ++i) {
+					const float h = (pos[i] - anusC).dot(anusIn);
+					if (reach[i] && h > 0.3f) anusTube[i] = 1, anusWall.push_back(pos[i]), anusDepth = std::max(anusDepth, h);
+				}
+				if (anusWall.size() < 16) anusWall.clear(), std::ranges::fill(anusTube, 0);
+				else {
+					for (std::size_t t = 0; t + 2 < a_in.tris.size(); t += 3) {
+						const auto a = a_in.tris[t], b = a_in.tris[t + 1], c = a_in.tris[t + 2];
+						if (a >= n || b >= n || c >= n || !reach[a] || !reach[b] || !reach[c] || !(anusTube[a] || anusTube[b] || anusTube[c])) continue;
+						auto& tri = canal.emplace_back(std::array<V3, 3>{ pos[a], pos[b], pos[c] });
+						for (auto& q : tri)
+							canalLo = { std::min(canalLo.x, q.x), std::min(canalLo.y, q.y), std::min(canalLo.z, q.z) },
+							canalHi = { std::max(canalHi.x, q.x), std::max(canalHi.y, q.y), std::max(canalHi.z, q.z) };
+					}
+					wallPos.insert(wallPos.end(), anusWall.begin(), anusWall.end());
+				}
+			}
+		}
+		canalWalls.Build();
+		// inside it: its winding number (Jacobson et al. 2013), which an open mesh still gives cleanly (-0.99 in the pocket, under 0.25 in the flesh)
+		auto windingAt = [&](V3 a_q) {
+			double w = 0;
+			for (const auto& t : canal) {
+				const V3     a = t[0] - a_q, b = t[1] - a_q, c = t[2] - a_q;
+				const double la = a.len(), lb = b.len(), lc = c.len();
+				const double num = a.dot(b.cross(c)), den = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
+				w += 2.0 * std::atan2(num, den);
+			}
+			return std::abs(w) / (4.0 * 3.14159265358979);
+		};
+		// the canal's hole in the lattice: its inside, and the flesh within kPad of its walls. A canal lying closed is narrower than a cell (3BA's
+		// is 1 by 1.5 across), and the flesh round it within a cell is one piece that nothing can part; a hole a cell or two across opens, each wall
+		// riding the flesh on its own side
+		constexpr float kPad = 0.25f;
+		std::vector<std::uint32_t> wallAll(wallPos.size());
+		std::iota(wallAll.begin(), wallAll.end(), 0u);
+		const Grid wallGrid(wallPos, wallAll, 1.0f);
+		float      canalPad = kPad;  // set per lattice
+		auto            inCanal = [&](V3 a_q) {
+			if (canal.empty() || a_q.x < canalLo.x - kPad || a_q.y < canalLo.y - kPad || a_q.z < canalLo.z - kPad || a_q.x > canalHi.x + kPad || a_q.y > canalHi.y + kPad ||
+				a_q.z > canalHi.z + kPad)
+				return false;
+			float d = 0;
+			return (canalPad > 0.0f && wallGrid.Nearest(a_q, canalPad, d) != ~0u) || windingAt(a_q) > 0.5;
+		};
+
+		// a steep outer edge eases, the core stays: only ever down
+		auto ease = [&](std::vector<float>& a_s, int a_times) {
+			std::vector<float> sum(n);
+			for (int it = 0; it < a_times; ++it) {
+				std::ranges::fill(sum, 0.0f);
+				for (auto e : edgeKeys) {
+					const auto p = static_cast<std::uint32_t>(e >> 32), q = static_cast<std::uint32_t>(e);
+					sum[p] += a_s[q], sum[q] += a_s[p];
+				}
+				for (std::uint32_t i = 0; i < n; ++i)
+					if (degree[i]) a_s[i] = std::min(a_s[i], 0.5f * a_s[i] + 0.5f * sum[i] / static_cast<float>(degree[i]));
+			}
+		};
+
+		// how soft each part's skin is. A physics bone's weight only says where the bone was painted to pull (3BA's stop at 0.73 on a breast, 0.25 on a
+		// butt, 0.15 on a belly, around a patch the size of a palm): it marks the part, and the softness is full by about half its strongest weight
+		constexpr std::size_t kPartCount = std::size(kParts);
+		std::array<std::vector<float>, kPartCount> softOf, markOf;
+		for (std::size_t pi = 0; pi < kPartCount; ++pi) {
+			const auto&       def = kParts[pi];
+			auto&             mark = markOf[pi];
+			mark.assign(n, 0.0f);
+			for (const auto& group : def.bones) {
+				std::vector<bool> bonesIn(a_in.boneNames.size());
+				for (std::size_t b = 0; b < a_in.boneNames.size(); ++b)
+					for (const char* m : group) bonesIn[b] = bonesIn[b] || a_in.boneNames[b].find(m) != std::string::npos;
+				std::vector<float> sum(n, 0.0f);
+				float              strongest = 0;
+				for (std::uint32_t i = 0; i < n; ++i) {
+					float s = 0;
+					for (int k = 0; k < 4; ++k)
+						if (ix[i][k] < bonesIn.size() && bonesIn[ix[i][k]]) s += w[i][k];
+					sum[i] = std::min(s, 1.0f);
+					strongest = std::max(strongest, sum[i]);
+				}
+				if (strongest <= 0.02f) continue;
+				for (std::uint32_t i = 0; i < n; ++i) mark[i] = std::max(mark[i], sum[i] / strongest);
+			}
+			if (std::string_view(def.name) == "anus")
+				for (std::uint32_t i = 0; i < n; ++i)
+					if (anusTube[i]) mark[i] = 1.0f;
+			if (std::ranges::all_of(mark, [](float m) { return m <= 0.0f; })) mark.clear();
+		}
+		for (std::size_t pi = 0; pi < kPartCount; ++pi) {
+			const auto& def = kParts[pi];
+			auto&       mark = markOf[pi];
+			if (mark.empty()) continue;
+			std::vector<float> soft(n);
+			for (std::uint32_t i = 0; i < n; ++i) soft[i] = Smooth((mark[i] - 0.04f) / 0.5f);
+			if (def.grow > 0.0f) {
+				// a part whose bone covers less than its flesh: out across the skin from the bone's patch, on the side it faces.
+				// A mass doesn't grow onto skin another part's bone paints (one cheek over the crack onto the other)
+				std::vector<bool> taken(n, false);
+				if (def.kind == Kind::Mass || (def.kind == Kind::Surround && !IsLumen(def)))  // nor a surround part onto skin another paints (the pelvis off the canal's walls; the canal, finer, grows over the pelvis's: the entrance and the inner lips)
+					for (std::size_t pj = 0; pj < kPartCount; ++pj)
+						if (pj != pi && !markOf[pj].empty() && (def.kind == Kind::Mass || kParts[pj].kind == Kind::Surround))
+							for (std::uint32_t i = 0; i < n; ++i) taken[i] = taken[i] || (markOf[pj][i] > 0.04f && markOf[pj][i] > mark[i]);
+				V3                 facing{ 0, 0, 0 };
+				std::vector<float> dist(n, 1e9f);
+				for (std::uint32_t i = 0; i < n; ++i)
+					if (mark[i] > 0.3f) dist[i] = 0, facing = facing + nrm[i];
+				if (float l = facing.len(); l > 1e-6f) facing = facing * (1.0f / l);
+				for (bool moved = true; moved;) {
+					moved = false;
+					for (auto e : edgeKeys) {
+						const auto  p = static_cast<std::uint32_t>(e >> 32), q = static_cast<std::uint32_t>(e);
+						const float len = (pos[p] - pos[q]).len();
+						if (!taken[q] && dist[p] + len < dist[q]) dist[q] = dist[p] + len, moved = true;
+						if (!taken[p] && dist[q] + len < dist[p]) dist[p] = dist[q] + len, moved = true;
+					}
+				}
+				for (std::uint32_t i = 0; i < n; ++i) {
+					const float g = Smooth(1.0f - (dist[i] - def.grow * 0.45f) / (def.grow * 0.55f)) * (def.kind == Kind::Surround ? 1.0f : Smooth((nrm[i].dot(facing) + 0.2f) / 0.5f));  // canals face every way
+					soft[i] = std::max(soft[i], g);
+					if (def.kind != Kind::Mass) mark[i] = soft[i];  // a mass keeps its bone's own patch: its rim and wall are the cheek's, not the skin it grew onto
+				}
+			}
+			ease(soft, 6);
+			softOf[pi] = std::move(soft);
+		}
+		// a vertex two parts want rides both, each by its share of their softness, and as soft as both together: where one part's
+		// softness fades the next one's takes over, so their cages hand the skin across with no stiff band between them
+		// the canal's finer lattice takes the skin it reaches from the pelvis (the entrance, the inner lips): thin flaps on the pelvis's coarse
+		// cells, beside the canal carved out of them, were dragged along with its walls
+		for (std::size_t pc = 0; pc < kPartCount; ++pc)
+			if (IsLumen(kParts[pc]) && !softOf[pc].empty())
+				for (std::size_t pp = 0; pp < kPartCount; ++pp)
+					if (std::string_view(kParts[pp].name) == "pelvis" && !softOf[pp].empty())
+						for (std::uint32_t i = 0; i < n; ++i) softOf[pp][i] *= 1.0f - softOf[pc][i];
+		std::vector<float> blend(n, 0.0f), share(n, 1.0f);
+		std::vector<int>   owner(n, -1), owner2(n, -1);
+		for (std::uint32_t i = 0; i < n; ++i) {
+			float first = 0, second = 0;
+			for (std::size_t pi = 0; pi < kPartCount; ++pi) {
+				if (softOf[pi].empty()) continue;
+				const float s = softOf[pi][i];
+				if (s > first) second = first, owner2[i] = owner[i], first = s, owner[i] = static_cast<int>(pi);
+				else if (s > second) second = s, owner2[i] = static_cast<int>(pi);
+			}
+			blend[i] = std::min(first + second, 1.0f);
+			share[i] = first + second > 1e-6f ? first / (first + second) : 1.0f;
+			if (second <= 0.0f) owner2[i] = -1;
+		}
+		ease(blend, 3);
+		// no edge sharper than kEdgeFade units from full to none: where a part ends within a vertex or two (the belly's facing cut at the
+		// flank, where the torso turns away), the skin past it takes a ramp down instead, riding the same part, so a sag or a sway
+		// bends the skin there instead of folding it along a line
+		const std::vector<float> blendCore = blend;  // before the ramp: where the part's middle, facing and spread are taken from
+		{
+			constexpr float kEdgeFade = 4.0f;
+			for (bool moved = true; moved;) {
+				moved = false;
+				for (auto e : edgeKeys) {
+					const auto  p = static_cast<std::uint32_t>(e >> 32), q = static_cast<std::uint32_t>(e);
+					const float step = (pos[p] - pos[q]).len() / kEdgeFade;
+					for (auto [a, b] : { std::pair{ p, q }, std::pair{ q, p } })
+						if (owner[a] >= 0 && blend[a] - step > blend[b] + 1e-4f) {
+							if (owner[b] < 0) owner[b] = owner[a], owner2[b] = owner2[a], share[b] = share[a];
+							blend[b] = blend[a] - step, moved = true;
+						}
+				}
+			}
+		}
+		for (auto [c, t] : out.twins) blend[c] = std::min(blend[c], blend[t]);
+		for (auto [c, t] : out.twins) blend[t] = blend[c], owner[t] = owner[c], owner2[t] = owner2[c], share[t] = share[c];
+		// the same without the ramp past the part's edge: the part as its bones paint it
+		auto coreOf = [&](std::uint32_t i, std::size_t pi) {
+			const float b = std::min(blendCore[i], blend[i]);
+			return owner[i] == static_cast<int>(pi) ? b * share[i] : owner2[i] == static_cast<int>(pi) ? b * (1.0f - share[i]) : 0.0f;
+		};
+		// how much of a vertex part pi moves
+		auto weightOf = [&](std::uint32_t i, std::size_t pi) {
+			return owner[i] == static_cast<int>(pi) ? blend[i] * share[i] : owner2[i] == static_cast<int>(pi) ? blend[i] * (1.0f - share[i]) : 0.0f;
+		};
+
+		mark_("setup");
+		for (std::size_t pi = 0; pi < kPartCount; ++pi) {
+			const auto& def = kParts[pi];
+			const auto& mark = markOf[pi];
+			int         latticeTries = 0;
+			std::vector<std::uint32_t> sel;
+			V3                         lo0{ 1e30f, 1e30f, 1e30f }, hi0{ -1e30f, -1e30f, -1e30f };
+			V3                         middle{ 0, 0, 0 };
+			float                      middleW = 0;
+			for (std::uint32_t i = 0; i < n; ++i) {
+				const float wi = weightOf(i, pi);
+				if (wi <= 0.001f) continue;
+				sel.push_back(i);
+				const float ci = coreOf(i, pi);
+				middle = middle + pos[i] * ci, middleW += ci;
+				lo0 = { std::min(lo0.x, pos[i].x), std::min(lo0.y, pos[i].y), std::min(lo0.z, pos[i].z) };
+				hi0 = { std::max(hi0.x, pos[i].x), std::max(hi0.y, pos[i].y), std::max(hi0.z, pos[i].z) };
+			}
+			if (sel.empty()) continue;
+			middle = middle * (1.0f / std::max(middleW, 1e-6f));
+			const Grid part(pos, sel, 3.0f);
+			const bool surround = def.kind == Kind::Surround;
+			const bool  useExtras = surround && !IsLumen(def);  // the genital shapes ride the pelvis
+			const float reachS = def.fat > 0.0f ? def.fat : kSurroundReach;           // how deep a surround part's tissue goes
+			if (useExtras)
+				for (auto& q : extraPos) {
+					lo0 = { std::min(lo0.x, q.x), std::min(lo0.y, q.y), std::min(lo0.z, q.z) };
+					hi0 = { std::max(hi0.x, q.x), std::max(hi0.y, q.y), std::max(hi0.z, q.z) };
+				}
+
+			// the way it faces
+			V3 facing{ 0, 0, 0 };
+			for (auto i : sel)
+				if (mark[i] > 0.5f) facing = facing + nrm[i];
+			if (facing.len() < 1e-6f)
+				for (auto i : sel) facing = facing + nrm[i] * coreOf(i, pi);
+			if (float l = facing.len(); l > 1e-6f) facing = facing * (1.0f / l);
+
+			// what it stands on. The skin around its rim carries on under it as the ribs and hips do, so a curved surface through that skin is where the part
+			// would end: within 0.2 units on average of 3BA's own BreastsGone morph, at any breast size, where a sheet stretched across the rim is 2 too deep
+			Kind       kind = def.kind;
+			Quadric    wall;
+			float      flesh = def.fat;  // deepest flesh
+			if (kind == Kind::Mass) {
+				std::vector<std::uint32_t> rim;
+				for (std::uint32_t i = 0; i < n; ++i)
+					if (mark[i] > 0.1f && mark[i] < 0.4f && nrm[i].dot(facing) > 0.0f) rim.push_back(i);
+				if (wall.Fit(rim, pos, facing)) {
+					for (auto i : sel)
+						if (mark[i] > 0.04f) flesh = std::max(flesh, std::max(wall.Over(pos[i]), 0.0f) + def.fat);  // the cheek's own: past its rim the wall is a guess
+				} else
+					kind = Kind::Layer;  // no rim to go by: a layer of flesh under the skin
+			}
+
+			// the lattice, on multiples of its spacing so a left part's is the mirror image of its right's; coarsened until its points fit one thread group
+			float                                            h = def.cell;
+			V3                                               lo{};
+			int                                              nx = 0, ny = 0, nz = 0;
+			std::vector<std::uint8_t>                        occ;
+			std::unordered_map<std::uint64_t, std::uint32_t> corner;
+			std::unordered_map<std::uint64_t, float>         depthAt;
+			std::unordered_map<std::uint64_t, std::uint8_t>  air;  // lattice nodes in the canal
+			auto cellOf = [&](V3 p) {
+				return std::array<int, 3>{ std::clamp(static_cast<int>((p.x - lo.x) / h), 0, nx - 1), std::clamp(static_cast<int>((p.y - lo.y) / h), 0, ny - 1),
+					std::clamp(static_cast<int>((p.z - lo.z) / h), 0, nz - 1) };
+			};
+			auto cornerKey = [&](int x, int y, int z) { return (static_cast<std::uint64_t>(x) << 42) | (static_cast<std::uint64_t>(y) << 21) | static_cast<std::uint64_t>(z); };
+			auto cornerAt = [&](std::uint64_t key) { return lo + V3{ static_cast<float>(key >> 42) * h, static_cast<float>((key >> 21) & 0x1FFFFF) * h, static_cast<float>(key & 0x1FFFFF) * h }; };
+			// how attached a point is, 0 free to above 0.85 riding the bone: everything in front of the wall moves, and only the layer on it rides.
+			// A canal's tissue goes by distance from its skin
+			auto attached = [&](V3 p) {
+				if (surround) {
+					float dp = reachS, dx = reachS;
+					part.Nearest(p, reachS, dp);
+					if (useExtras) extraGrid.Nearest(p, reachS, dx);
+					return std::clamp(std::min(dp, dx) / reachS, 0.0f, 1.0f);
+				}
+				float dr = 0;
+				const auto near_ = part.Nearest(p, 64.0f, dr);
+				if (near_ == ~0u) return 1.0f;
+				auto layer = [&] {
+					float      ds = 0;
+					const auto v = body.Nearest(p, 64.0f, ds);
+					const float under = v != ~0u && (p - pos[v]).dot(nrm[v]) < 0 ? ds : 0.0f, ramp = 1.5f * h;
+					return std::clamp((under - (def.fat - ramp)) / ramp, 0.0f, 1.0f);
+				};
+				float a;
+				if (kind == Kind::Mass) {
+					a = std::clamp(1.0f - (wall.Over(p) + def.fat) / std::max(1.5f * h, 0.35f * flesh), 0.0f, 1.0f);
+					// the skin a mass grew onto (hip, lower back, the thigh under the fold) is a layer of flesh, not the mass
+					if (const float own = Smooth(mark[near_] / 0.3f); own < 1.0f) a = own * a + (1.0f - own) * layer();
+				} else {
+					a = layer();
+				}
+				// past the rim the part is over, whatever the wall says
+				const float rimFade = Smooth(weightOf(near_, pi) / 0.2f) * Smooth(1.0f - (dr - h) / (2.0f * h));
+				return std::max(a, 1.0f - rimFade);
+			};
+			for (int tries = 0; tries < 16; ++tries, h *= 1.12f) {
+				++latticeTries;
+				const float reach = surround ? reachS + 0.5f : flesh + 2.0f * h + 1.0f;
+				canalPad = h >= 0.6f ? kPad : 0.0f;  // a fine lattice parts the walls itself: no hole round them
+				lo = { std::floor((lo0.x - reach) / h) * h, std::floor((lo0.y - reach) / h) * h, std::floor((lo0.z - reach) / h) * h };
+				const V3 top{ std::ceil((hi0.x + reach) / h) * h, std::ceil((hi0.y + reach) / h) * h, std::ceil((hi0.z + reach) / h) * h };
+				nx = std::max(1, static_cast<int>(std::round((top.x - lo.x) / h))), ny = std::max(1, static_cast<int>(std::round((top.y - lo.y) / h))), nz = std::max(1, static_cast<int>(std::round((top.z - lo.z) / h)));
+				occ.assign(static_cast<std::size_t>(nx) * ny * nz, 0);
+				auto at = [&](int x, int y, int z) -> std::uint8_t& { return occ[(static_cast<std::size_t>(z) * ny + y) * nx + x]; };
+				// cells holding a part vertex (every one must land in a tetrahedron): 2 stays whatever else happens
+				for (auto i : sel) {
+					auto c = cellOf(pos[i]);
+					at(c[0], c[1], c[2]) = 2;
+				}
+				// a smooth ride reads the lattice a cell round each vertex's own: those cells are there too
+				if (!surround)
+					for (auto i : sel) {
+						const auto c = cellOf(pos[i]);
+						for (int dz = -1; dz <= 1; ++dz)
+							for (int dy = -1; dy <= 1; ++dy)
+								for (int dx = -1; dx <= 1; ++dx) {
+									const int x = c[0] + dx, y = c[1] + dy, z = c[2] + dz;
+									if (x >= 0 && y >= 0 && z >= 0 && x < nx && y < ny && z < nz && !at(x, y, z)) at(x, y, z) = 2;
+								}
+					}
+				if (useExtras)
+					for (auto& q : extraPos) {
+						auto c = cellOf(q);
+						at(c[0], c[1], c[2]) = 2;
+					}
+				// and the tissue under them: inside the body (behind the nearest skin), down to the wall and a riding layer on it
+				// (slices of it side by side: each cell is its own, and the lookups only read)
+				ParallelFor(nz, [&](int z) {
+					for (int y = 0; y < ny; ++y)
+						for (int x = 0; x < nx; ++x) {
+							if (at(x, y, z)) continue;
+							const V3 c = lo + V3{ (x + 0.5f) * h, (y + 0.5f) * h, (z + 0.5f) * h };
+							float    d = 0, dp = 0;
+							auto     v = body.Nearest(c, reach + 2.0f, d);
+							if (v == ~0u || (c - pos[v]).dot(nrm[v]) >= 0) continue;
+							if (part.Nearest(c, reach + 2.0f, dp) == ~0u) continue;
+							if (surround) {
+								if (dp >= reachS) continue;
+							} else if (kind == Kind::Mass) {
+								if (wall.Over(c) <= -def.fat - 2.0f * h || dp >= 2.0f * h + flesh) continue;
+							} else if (d >= def.fat + 2.0f * h) continue;
+							at(x, y, z) = 1;
+						}
+				});
+				// a cell of only riding points, with nothing moving near it, does nothing
+				auto collect = [&] {
+					corner.clear();
+					for (int z = 0; z < nz; ++z)
+						for (int y = 0; y < ny; ++y)
+							for (int x = 0; x < nx; ++x)
+								if (at(x, y, z))
+									for (int b = 0; b < 8; ++b) corner.try_emplace(cornerKey(x + (b & 1), y + ((b >> 1) & 1), z + ((b >> 2) & 1)), 0u);
+				};
+				collect();
+				depthAt.clear();
+				std::vector<V3>            movers;
+				std::vector<std::uint32_t> moverIds;
+				{
+					// each corner's attachment on its own (side by side), then kept in the map's order
+					std::vector<std::uint64_t> keys;
+					keys.reserve(corner.size());
+					for (auto& [key, idx] : corner) keys.push_back(key);
+					std::vector<float> att(keys.size());
+					ParallelFor(static_cast<int>(keys.size()), [&](int i) { att[i] = attached(cornerAt(keys[i])); });
+					for (std::size_t i = 0; i < keys.size(); ++i) {
+						depthAt[keys[i]] = att[i];
+						if (att[i] <= 0.85f) moverIds.push_back(static_cast<std::uint32_t>(movers.size())), movers.push_back(cornerAt(keys[i]));
+					}
+				}
+				if (!surround) {
+					const Grid moving(movers, moverIds, std::max(3.0f, 2.0f * h));
+					ParallelFor(nz, [&](int z) {
+						for (int y = 0; y < ny; ++y)
+							for (int x = 0; x < nx; ++x) {
+								if (at(x, y, z) != 1) continue;
+								float d = 0;
+								if (moving.Nearest(lo + V3{ (x + 0.5f) * h, (y + 0.5f) * h, (z + 0.5f) * h }, 3.0f * h, d) == ~0u) at(x, y, z) = 0;
+							}
+					});
+					collect();
+				}
+				// the canal's air: a cell all in it, holding no vertex, is no flesh
+				air.clear();
+				if (surround && !canal.empty()) {
+					for (auto& [key, idx] : corner)
+						if (inCanal(cornerAt(key))) air.emplace(key, std::uint8_t(1));
+					bool dropped = false;
+					for (int z = 0; z < nz; ++z)
+						for (int y = 0; y < ny; ++y)
+							for (int x = 0; x < nx; ++x) {
+								if (at(x, y, z) != 1) continue;
+								bool all = true;
+								for (int b = 0; b < 8 && all; ++b) all = air.contains(cornerKey(x + (b & 1), y + ((b >> 1) & 1), z + ((b >> 2) & 1)));
+								if (all) at(x, y, z) = 0, dropped = true;
+							}
+					if (dropped) collect();
+				}
+				if (corner.size() < kMaxPoints) break;  // one more for its base
+				// too many: skip the steps it can't fit in. Points go at most as 1/h^3, so this shouldn't jump past a spacing that would
+				// have fitted, and it stays on the same steps of 1.12 (a left part still mirrors its right)
+				for (float need = std::cbrt(static_cast<float>(corner.size()) / kMaxPoints); need > 1.12f * 1.0001f && tries + 1 < 16; need /= 1.12f) h *= 1.12f, ++tries;
+			}
+			mark_(fmt::format("| {}: lattice ({} tries, {}x{}x{} cells)", def.name, latticeTries, nx, ny, nz));
+			if (corner.size() >= kMaxPoints) {
+				logger::warn("cage: {} needs {} points even coarse; skipped", def.name, corner.size());
+				continue;
+			}
+
+			Part pr{ def.name, static_cast<std::uint32_t>(out.points.size()), 0, static_cast<std::uint32_t>(out.tets.size()), 0, 0, h, surround };
+			// the skin of a point: the weights of the vertices around it, nearer ones counting more, cut to the strongest four.
+			// One nearest vertex's weights jumped between neighbouring points and crumpled the surface between them
+			auto addPoint = [&](V3 p, float a_depth) {
+				const auto idx = static_cast<std::uint32_t>(out.points.size());
+				float      d = 0;
+				auto       v = body.Nearest(p, 64.0f, d);
+				out.points.push_back({ p.x, p.y, p.z, a_depth });
+				std::unordered_map<std::uint8_t, float> acc;
+				const float                             r = std::max(1.5f * h, d * 1.25f);
+				body.Within(p, r, [&](std::uint32_t i, float di) {
+					const float f = (1.0f - di / r) * (1.0f - di / r);
+					for (int k = 0; k < 4; ++k)
+						if (w[i][k] > 0) acc[ix[i][k]] += f * w[i][k];
+				});
+				std::vector<std::pair<float, std::uint8_t>> top;
+				for (auto [b, x] : acc) top.emplace_back(x, b);
+				std::ranges::sort(top, std::greater<>());
+				std::array<std::uint8_t, 4> pb{};
+				std::array<float, 4>        pw{ 1, 0, 0, 0 };
+				if (!top.empty()) {
+					float sum = 0;
+					for (std::size_t k = 0; k < std::min<std::size_t>(4, top.size()); ++k) sum += top[k].first;
+					for (std::size_t k = 0; k < 4; ++k) {
+						pb[k] = k < top.size() ? top[k].second : 0;
+						pw[k] = k < top.size() && sum > 0 ? top[k].first / sum : 0;
+					}
+				} else if (v != ~0u) {
+					pb = ix[v], pw = w[v];
+				}
+				out.pointBones.push_back(pb);
+				out.pointWeights.push_back(pw);
+				return idx;
+			};
+			std::uint32_t moving = 0;
+			for (auto& [key, idx] : corner) {
+				const float a = depthAt.at(key);
+				moving += a <= 0.85f ? 1 : 0;
+				idx = addPoint(cornerAt(key), a);
+			}
+			// neighbours (face and edge), for the coupling that makes the part move as one
+			out.nbrs.resize(out.points.size());
+			for (auto& [key, idx] : corner) {
+				auto&     nb = out.nbrs[idx];
+				nb.fill(~0u);
+				const int x = static_cast<int>(key >> 42), y = static_cast<int>((key >> 21) & 0x1FFFFF), z = static_cast<int>(key & 0x1FFFFF);
+				// 10 points 4 cells away, then 10 at 2 (the solver's long reach); ~0 where the lattice has none
+				static constexpr int kDir[10][3] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 }, { 1, 1, 0 }, { -1, 1, 0 }, { 1, -1, 0 }, { -1, -1, 0 } };
+				for (int level = 0; level < 2; ++level)
+					for (int k = 0; k < 10; ++k) {
+						const int r = level == 0 ? 4 : 2, gx = x + kDir[k][0] * r, gy = y + kDir[k][1] * r, gz = z + kDir[k][2] * r;
+						if (gx < 0 || gy < 0 || gz < 0) continue;
+						// none across the canal: its far wall isn't this one's flesh
+						bool across = !air.empty() && air.contains(key) && air.contains(cornerKey(gx, gy, gz));
+						for (int st = 1; st < r && !across && !air.empty(); ++st) across = air.contains(cornerKey(x + kDir[k][0] * st, y + kDir[k][1] * st, z + kDir[k][2] * st));
+						if (across) continue;
+						if (auto it = corner.find(cornerKey(gx, gy, gz)); it != corner.end()) {
+							if (surround && !canal.empty() && canalWalls.Crosses(cornerAt(key), cornerAt(it->first))) continue;  // nor through its walls where it lies closed
+							nb[level * 10 + k] = it->second;
+						}
+					}
+			}
+			// the part's base: a point of no tetrahedron behind its wall, as far back as the part is wide, that contacts press toward. On the wall itself
+			// the way in at the part's edge would be sideways along the body
+			float spread = 0;
+			for (auto i : sel) spread += (pos[i] - middle).len() * coreOf(i, pi);
+			spread /= std::max(middleW, 1e-6f);
+			pr.basePt = addPoint(middle - facing * std::max(spread, 2.0f), 1.0f);
+			out.nbrs.emplace_back().fill(~0u);
+			// the canal's own line down its middle (points of no tetrahedron, skinned with its walls): a shaft opens the canal round it, and the
+			// line follows the shaft. Opened round the shaft's own axis instead, a shaft running a unit off the canal's middle (most do, deep in)
+			// cut through the wall on that side
+			std::uint32_t lumenFirst = 0, lumenCount = 0;
+			const std::vector<V3>& lw = std::string_view(def.name) == "anus" ? anusWall : vaginaWall;  // the anus: along its ring's axis
+			if (IsLumen(def) && lw.size() >= 16) {
+				V3 c0{ 0, 0, 0 };
+				for (const auto& q : lw) c0 = c0 + q;
+				c0 = c0 * (1.0f / static_cast<float>(lw.size()));
+				double cv[3][3]{};
+				for (const auto& q : lw) {
+					const V3     dq = q - c0;
+					const double v[3]{ dq.x, dq.y, dq.z };
+					for (int i = 0; i < 3; ++i)
+						for (int j = 0; j < 3; ++j) cv[i][j] += v[i] * v[j];
+				}
+				double ax[3]{ 0.0, 0.0, 1.0 };
+				for (int it = 0; it < 64; ++it) {
+					double nv[3]{};
+					for (int i = 0; i < 3; ++i)
+						for (int j = 0; j < 3; ++j) nv[i] += cv[i][j] * ax[j];
+					const double l = std::sqrt(nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]);
+					if (l < 1e-12) break;
+					for (int i = 0; i < 3; ++i) ax[i] = nv[i] / l;
+				}
+				const V3 axis = std::string_view(def.name) == "anus" ? anusIn : V3{ static_cast<float>(ax[0]), static_cast<float>(ax[1]), static_cast<float>(ax[2]) };
+				float    tmin = 1e30f, tmax = -1e30f;
+				for (const auto& q : lw) tmin = std::min(tmin, (q - c0).dot(axis)), tmax = std::max(tmax, (q - c0).dot(axis));
+				constexpr int                kLumen = 10;
+				std::array<V3, kLumen>       sum{};
+				std::array<float, kLumen>    cnt{};
+				for (const auto& q : lw) {
+					const int k = std::clamp(static_cast<int>(((q - c0).dot(axis) - tmin) / std::max(tmax - tmin, 1e-3f) * kLumen), 0, kLumen - 1);
+					sum[k] = sum[k] + q, cnt[k] += 1.0f;
+				}
+				lumenFirst = static_cast<std::uint32_t>(out.points.size());
+				for (int k = 0; k < kLumen; ++k)
+					if (cnt[k] > 0.0f) addPoint(sum[k] * (1.0f / cnt[k]), 1.0f), out.nbrs.emplace_back().fill(~0u), ++lumenCount;
+			}
+			pr.points = static_cast<std::uint32_t>(out.points.size()) - pr.firstPoint;
+			pr.moving = moving;
+
+			// the right side's tetrahedra are the mirror image of the left's, so a press on one behaves as on the other
+			const int flipX = middle.x > 0.5f ? 1 : 0;
+			auto      at = [&](int x, int y, int z) { return occ[(static_cast<std::size_t>(z) * ny + y) * nx + x]; };
+			auto      P = [&](std::uint32_t i) { return V3{ out.points[i][0], out.points[i][1], out.points[i][2] }; };
+			// the canal's air holds no flesh: a tetrahedron in it is left out
+			std::unordered_map<std::size_t, std::array<std::int32_t, 6>> cellTets;  // a cell's tetrahedra in out.tets (-1: the canal's air took it)
+			std::vector<std::uint32_t>                                   cut;       // the points of the tetrahedra it took
+			for (int z = 0; z < nz; ++z)
+				for (int y = 0; y < ny; ++y)
+					for (int x = 0; x < nx; ++x) {
+						if (!at(x, y, z)) continue;
+						std::uint32_t c[8];
+						for (int b = 0; b < 8; ++b) c[b] = corner.at(cornerKey(x + (b & 1), y + ((b >> 1) & 1), z + ((b >> 2) & 1)));
+						auto& ids = cellTets[(static_cast<std::size_t>(z) * ny + y) * nx + x];
+						for (int t = 0; t < 6; ++t) {
+							const std::array<std::uint32_t, 4> q{ c[kTets[t][0] ^ flipX], c[kTets[t][1] ^ flipX], c[kTets[t][2] ^ flipX], c[kTets[t][3] ^ flipX] };
+							const V3 mid = (P(q[0]) + P(q[1]) + P(q[2]) + P(q[3])) * 0.25f;
+							float    toWall = 1e9f;
+							// a fine lattice keeps the tetrahedra the walls pass through (the split parts the two sides where they meet): only those
+							// well inside the canal are air, so every wall vertex has flesh round it
+							if (!air.empty() && inCanal(mid) && (canalPad > 0.0f || wallGrid.Nearest(mid, 0.6f * h, toWall) == ~0u)) {
+								ids[t] = -1, ++out.carved;
+								cut.insert(cut.end(), q.begin(), q.end());
+								continue;
+							}
+							ids[t] = static_cast<std::int32_t>(out.tets.size());
+							out.tets.push_back(q);
+						}
+					}
+			pr.tets = static_cast<std::uint32_t>(out.tets.size()) - pr.firstTet;
+			mark_("tets");
+			// and the walls apart (the virtual node algorithm, Molino, Bao & Fedkiw 2004): around a point the air cut, the tetrahedra left that
+			// meet face to face are one piece of flesh; a point in two pieces (both walls, where the canal is a cell or two across) gets a copy for each
+			// past the first, so a shaft parting one wall doesn't drag the other
+			if (!cut.empty()) {
+				std::ranges::sort(cut);
+				cut.erase(std::unique(cut.begin(), cut.end()), cut.end());
+				std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> star;
+				for (auto t = pr.firstTet; t < static_cast<std::uint32_t>(out.tets.size()); ++t)
+					for (auto v : out.tets[t])
+						if (std::ranges::binary_search(cut, v)) star[v].push_back(t);
+				for (auto v : cut) {
+					const auto it = star.find(v);
+					if (it == star.end()) continue;
+					const auto&                L = it->second;
+					std::vector<std::uint32_t> up(L.size());
+					std::iota(up.begin(), up.end(), 0u);
+					auto root = [&](std::uint32_t a) { while (up[a] != a) a = up[a] = up[up[a]]; return a; };
+					for (std::uint32_t a = 0; a < L.size(); ++a)
+						for (std::uint32_t b = a + 1; b < L.size(); ++b) {
+							int common = 0;
+							for (auto i : out.tets[L[a]])
+								for (auto j : out.tets[L[b]]) common += i == j;
+							if (common >= 3) up[root(a)] = root(b);
+						}
+					const std::uint32_t                              first = root(0);
+					std::unordered_map<std::uint32_t, std::uint32_t> copyOf;
+					for (std::uint32_t a = 0; a < L.size(); ++a) {
+						const auto g = root(a);
+						if (g == first) continue;
+						auto [c, fresh] = copyOf.try_emplace(g, 0u);
+						if (fresh) {
+							const float depth = out.points[v][3];
+							c->second = addPoint(P(v), depth);
+							out.nbrs.emplace_back().fill(~0u);
+							++out.split, pr.moving += depth <= 0.85f ? 1 : 0;
+						}
+						for (auto& i : out.tets[L[a]])
+							if (i == v) i = c->second;
+					}
+				}
+				pr.points = static_cast<std::uint32_t>(out.points.size()) - pr.firstPoint;
+			}
+			// the tetrahedron that holds a point best: its cell's, or where the air took the cell's, its neighbours' too (a wall rides its own flesh)
+			auto holder = [&](V3 a_q, std::array<int, 3> a_c, Embed& a_e) {
+				float bestMin = -1e30f;
+				bool  cutHere = false;
+				for (int r = 0; r <= 1; ++r) {
+					if (r == 1 && (bestMin >= -1e-3f || !cutHere)) break;
+					for (int dz = -r; dz <= r; ++dz)
+						for (int dy = -r; dy <= r; ++dy)
+							for (int dx = -r; dx <= r; ++dx) {
+								const int x = a_c[0] + dx, y = a_c[1] + dy, z = a_c[2] + dz;
+								if (x < 0 || y < 0 || z < 0 || x >= nx || y >= ny || z >= nz) continue;
+								const auto it = cellTets.find((static_cast<std::size_t>(z) * ny + y) * nx + x);
+								if (it == cellTets.end()) continue;
+								for (auto id : it->second) {
+									if (id < 0) {
+										cutHere |= r == 0;
+										continue;
+									}
+									const auto& q = out.tets[id];
+									auto        b = Bary(a_q, P(q[0]), P(q[1]), P(q[2]), P(q[3]));
+									const float m = std::min({ b[0], b[1], b[2], b[3] });
+									if (m > bestMin) bestMin = m, a_e = { { q[0], q[1], q[2], q[3] }, { b[0], b[1], b[2] }, a_e.blend };
+								}
+							}
+				}
+				return bestMin;
+			};
+
+			// each part vertex in the tetrahedron of its cube that holds it best
+			for (auto i : sel) {
+				Embed e{};
+				e.blend = weightOf(i, pi);
+				if (surround) {  // a canal's walls each ride their own side, which a smooth ride over the lattice round them would blend back together
+					const float bestMin = holder(pos[i], cellOf(pos[i]), e);
+					if (bestMin < -1e-3f && !inCanal(pos[i])) ++out.unplaced;  // a canal's wall (one-shape bodies) rides the flesh beside its hole: not a miss
+				} else {
+					const V3 g = (pos[i] - lo) * (1.0f / h);
+					e.idx[0] = pr.firstPoint, e.idx[1] = kSpline, e.idx[2] = e.idx[3] = 0;
+					e.bary[0] = g.x, e.bary[1] = g.y, e.bary[2] = g.z;
+				}
+				++pr.vertices;
+				pr.area += skinOf[i];
+				// the stronger part's tetrahedron first, the other's second
+				auto& slot = out.embed[i];
+				if (owner[i] == static_cast<int>(pi)) std::copy_n(e.idx, 4, slot.idx), std::copy_n(e.bary, 3, slot.bary), slot.blend = e.blend;
+				else std::copy_n(e.idx, 4, slot.idx2), std::copy_n(e.bary, 3, slot.bary2), slot.blend2 = e.blend;
+			}
+			if (useExtras) {
+				std::uint32_t at0 = 0;
+				for (const auto& x : a_in.extras) {
+					std::vector<Embed> em(x.count, Embed{ { 0, 0, 0, 0 }, { 0, 0, 0 }, 0.0f });
+					for (std::uint32_t i = 0; i < x.count; ++i) {
+						const V3 q = extraPos[at0 + i];
+						em[i].blend = 1.0f;
+						if (holder(q, cellOf(q), em[i]) < -1e29f) {
+							em[i].blend = 0.0f;
+							continue;
+						}
+						// at the seam it moves exactly as the body's skin it touches; away from the seam, fully
+						float d = 0;
+						if (auto v = body.Nearest(q, 2.0f, d); v != ~0u) em[i].blend = std::max(weightOf(v, pi), d / 2.0f);
+					}
+					at0 += x.count;
+					out.extraEmbed.emplace_back(x.name, std::move(em));
+				}
+			}
+			// its lattice, corner by corner, for the smooth ride
+			auto& grid = out.grids.emplace_back(std::array<std::uint32_t, 4>{ 0, 0, 0, 0 });
+			if (surround && lumenCount > 1) grid = { lumenFirst, lumenCount, std::string_view(def.name) == "anus" ? 1u : 0u, 0 };  // z 1: a sphincter (its opening spreads, see expandL)  // a canal: its middle line's points (its vertices ride tetrahedra)
+			if (!surround) {
+				const std::uint32_t cx = nx + 1, cy = ny + 1, cz = nz + 1;
+				grid = { static_cast<std::uint32_t>(out.gridPts.size()), cx, cy, cz };
+				out.gridPts.resize(out.gridPts.size() + static_cast<std::size_t>(cx) * cy * cz, ~0u);
+				for (auto& [key, idx] : corner) {
+					const auto x = static_cast<std::uint32_t>(key >> 42), y = static_cast<std::uint32_t>((key >> 21) & 0x1FFFFF), z = static_cast<std::uint32_t>(key & 0x1FFFFF);
+					out.gridPts[grid[0] + (static_cast<std::size_t>(z) * cy + y) * cx + x] = idx;
+				}
+			}
+			out.parts.push_back(pr);
+			mark_("rest");
+		}
+		for (auto [c, t] : out.twins) out.embed[t] = out.embed[c];
+		out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+		logger::info("cage: build time (ms):{}", timing);
+		return out;
+	}
+
+		// the cache: a build keyed on everything it comes from (the drawn shape, its triangles and bones, the extras, and
+		// this file's own build: changed code builds afresh)
+		constexpr std::uint32_t kCacheVersion = 2;  // raise when the build changes: the only thing that makes a cached cage stale
+
+		std::uint64_t InputKey(const Input& a_in)
+		{
+			std::uint64_t h = 1469598103934665603ull;
+			auto add = [&](const void* a_p, std::size_t a_n) {
+				const auto* b = static_cast<const std::uint8_t*>(a_p);
+				for (std::size_t i = 0; i < a_n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+			};
+			add(&kCacheVersion, 4), add(&a_in.count, 4);
+			// what the cage is built from, and no more: each vertex's position (to a 200th of a unit, so float noise between two
+			// loads of one shape isn't another shape) and its skin weights and bones. Normals, colours and the rest of the vertex
+			// don't reach the cage, and hashing them made every body miss
+			for (std::uint32_t v = 0; v < a_in.count && (std::size_t(v) + 1) * a_in.stride <= a_in.verts.size(); ++v) {
+				const auto* at = a_in.verts.data() + std::size_t(v) * a_in.stride;
+				float       p[3];
+				std::memcpy(p, at, 12);
+				const std::int32_t q[3]{ std::int32_t(std::lround(p[0] * 200.0f)), std::int32_t(std::lround(p[1] * 200.0f)), std::int32_t(std::lround(p[2] * 200.0f)) };
+				add(q, 12);
+				if (a_in.skinAt + 12 <= a_in.stride) add(at + a_in.skinAt, 12);
+			}
+			add(a_in.tris.data(), a_in.tris.size() * 2);
+			for (auto& b : a_in.boneNames) add(b.data(), b.size()), add("|", 1);
+			for (auto& x : a_in.extras) add(x.name.data(), x.name.size()), add(&x.stride, 4), add(&x.count, 4), add(x.verts.data(), x.verts.size()), add(x.tris.data(), x.tris.size() * 2);
+			return h;
+		}
+
+		struct Out
+		{
+			std::ofstream f;
+			template <class T> void Pod(const T& v) { f.write(reinterpret_cast<const char*>(&v), sizeof(T)); }
+			void Str(const std::string& s) { Pod(std::uint32_t(s.size())), f.write(s.data(), s.size()); }
+			template <class T> void Vec(const std::vector<T>& v) { Pod(std::uint64_t(v.size())), f.write(reinterpret_cast<const char*>(v.data()), std::streamsize(v.size() * sizeof(T))); }
+		};
+		struct In
+		{
+			std::ifstream f;
+			template <class T> bool Pod(T& v) { return bool(f.read(reinterpret_cast<char*>(&v), sizeof(T))); }
+			bool Str(std::string& s) { std::uint32_t n = 0; if (!Pod(n) || n > 4096) return false; s.resize(n); return bool(f.read(s.data(), n)); }
+			template <class T> bool Vec(std::vector<T>& v) { std::uint64_t n = 0; if (!Pod(n) || n > (1ull << 28)) return false; v.resize(n); return bool(f.read(reinterpret_cast<char*>(v.data()), std::streamsize(n * sizeof(T)))); }
+		};
+
+		std::filesystem::path CachePath(std::uint64_t a_key)
+		{
+			auto dir = SKSE::log::log_directory();
+			return dir ? *dir / "SOMBody Physics cages" / fmt::format("{:016x}.bin", a_key) : std::filesystem::path{};
+		}
+
+		void Save(const Result& r, std::uint64_t a_key)
+		{
+			const auto path = CachePath(a_key);
+			if (path.empty()) return;
+			std::error_code ec;
+			std::filesystem::create_directories(path.parent_path(), ec);
+			const auto tmp = path.string() + ".tmp";
+			{
+				Out o{ std::ofstream(tmp, std::ios::binary) };
+				if (!o.f) return;
+				o.Pod(kCacheVersion), o.Pod(std::uint32_t(r.parts.size()));
+				for (auto& p : r.parts) {
+					o.Str(p.name);
+					o.Pod(p.firstPoint), o.Pod(p.points), o.Pod(p.firstTet), o.Pod(p.tets), o.Pod(p.vertices), o.Pod(p.cell), o.Pod(p.surround), o.Pod(p.basePt), o.Pod(p.moving), o.Pod(p.area);
+				}
+				o.Vec(r.points), o.Vec(r.tets), o.Vec(r.embed), o.Vec(r.twins);
+				o.Pod(std::uint32_t(r.extraEmbed.size()));
+				for (auto& [name, em] : r.extraEmbed) o.Str(name), o.Vec(em);
+				o.Vec(r.pointBones), o.Vec(r.pointWeights), o.Vec(r.nbrs), o.Vec(r.grids), o.Vec(r.gridPts);
+				o.Pod(r.unplaced), o.Pod(r.carved), o.Pod(r.split);
+				if (!o.f) return;
+			}
+			std::filesystem::rename(tmp, path, ec);  // whole or not at all
+		}
+
+		bool Load(Result& r, std::uint64_t a_key)
+		{
+			const auto path = CachePath(a_key);
+			if (path.empty()) return false;
+			In i{ std::ifstream(path, std::ios::binary) };
+			if (!i.f) return false;
+			std::uint32_t ver = 0, parts = 0;
+			if (!i.Pod(ver) || ver != kCacheVersion || !i.Pod(parts) || parts > 64) return false;
+			r.parts.resize(parts);
+			for (auto& p : r.parts)
+				if (!i.Str(p.name) || !i.Pod(p.firstPoint) || !i.Pod(p.points) || !i.Pod(p.firstTet) || !i.Pod(p.tets) || !i.Pod(p.vertices) || !i.Pod(p.cell) || !i.Pod(p.surround) || !i.Pod(p.basePt) || !i.Pod(p.moving) || !i.Pod(p.area)) return false;
+			if (!i.Vec(r.points) || !i.Vec(r.tets) || !i.Vec(r.embed) || !i.Vec(r.twins)) return false;
+			std::uint32_t extras = 0;
+			if (!i.Pod(extras) || extras > 64) return false;
+			r.extraEmbed.resize(extras);
+			for (auto& [name, em] : r.extraEmbed)
+				if (!i.Str(name) || !i.Vec(em)) return false;
+			return i.Vec(r.pointBones) && i.Vec(r.pointWeights) && i.Vec(r.nbrs) && i.Vec(r.grids) && i.Vec(r.gridPts) && i.Pod(r.unplaced) && i.Pod(r.carved) && i.Pod(r.split);
+		}
+	}
+
+	Result Build(const Input& a_in)
+	{
+		const auto start = std::chrono::steady_clock::now();
+		const auto key = InputKey(a_in);
+		Result     r;
+		if (Load(r, key) && r.embed.size() == a_in.count) {
+			r.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+			logger::info("cage: from the cache ({:016x})", key);
+			return r;
+		}
+		r = BuildFresh(a_in);
+		Save(r, key);
+		return r;
+	}
+}

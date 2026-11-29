@@ -48,6 +48,7 @@ struct HDRDisplay;
 struct PostProcessing;
 struct ScreenshotFeature;
 struct Skin;
+struct SoftBodyPhysics;
 struct SnowCover;
 struct FootstepParticles;
 struct ProceduralLightning;
@@ -166,6 +167,7 @@ namespace globals
 		extern TruePBR truePBR;
 		extern PostProcessing postProcessing;
 		extern Skin skin;
+		extern SoftBodyPhysics softBodyPhysics;
 		extern SnowCover snowCover;
 		extern FootstepParticles footstepParticles;
 		extern ProceduralLightning proceduralLightning;
