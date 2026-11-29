@@ -6,7 +6,11 @@ namespace SOMBody
 {
 	struct Config
 	{
-		bool  xpbd{ false };         // the soft parts are solved by XPBD (Xpbd.h) in place of their modes
+		bool  xpbd{ false };
+		float jolt{ 1.5f };          // XPBD: body acceleration (m/s^2) the flesh ignores
+		float travel{ 0.08f };       // XPBD: how far the flesh may move from its pose (m, soft)
+		float firmness{ 15.0f };     // XPBD: how fast a part is drawn back to its own shape as a whole (1/s): a push moves it whole
+		float grip{ 0.1f };          // XPBD contact friction: sideways slip up to this times the push is held         // the soft parts are solved by XPBD (Xpbd.h) in place of their modes
 		bool  modal{ true };         // the held bodies' soft parts move by their tissue's own modes (Modal.h); off: they hold the pose
 		// the butt's and belly's weight and damping, against the measured tissue (1: as measured)
 		float buttWeight{ 1.0f }, buttDamping{ 1.0f }, bellyWeight{ 1.0f }, bellyDamping{ 1.0f };

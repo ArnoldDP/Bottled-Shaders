@@ -3221,9 +3221,19 @@ namespace SoftBody
 						float       omega = 0.0f;
 						for (const auto& mp : s.modal)
 							if (mp.part == k && !mp.w.empty()) omega = mp.w[0];
-						mats[k] = SOMBody::Xpbd::MaterialFor(nm, butt ? cfgNow.buttWeight : belly ? cfgNow.bellyWeight : 1.0f, butt ? cfgNow.buttDamping : belly ? cfgNow.bellyDamping : 1.0f, omega);
+						mats[k] = SOMBody::Xpbd::MaterialFor(nm, butt ? cfgNow.buttWeight : belly ? cfgNow.bellyWeight : 1.0f, butt ? cfgNow.buttDamping : belly ? cfgNow.bellyDamping : 1.0f, omega, cfgNow.jolt, cfgNow.travel, cfgNow.firmness);
 					}
-					xpbdRan = s.xpbd.Run(ctx, rawDt, mats, a_actor ? a_actor->GetScale() : 1.0f);
+					// the colliders: everyone's hands, limbs and heads as the main shader has them, then the body's own arms
+					static float ca[SOMBody::Xpbd::kMaxCapsules][4], cb[SOMBody::Xpbd::kMaxCapsules][4];
+					std::uint32_t capN = 0;
+					const auto    append = [&](const Capsules& a_c) {
+                        for (std::uint32_t k = 0; k < a_c.n && k < 96 && capN < SOMBody::Xpbd::kMaxCapsules; ++k, ++capN)
+                            std::copy_n(a_c.a[k], 4, ca[capN]), std::copy_n(a_c.b[k], 4, cb[capN]);
+					};
+					append(a_caps);
+					const std::uint32_t ownAt = capN;
+					append(a_set.own);
+					xpbdRan = s.xpbd.Run(ctx, rawDt, mats, a_actor ? a_actor->GetScale() : 1.0f, ca, cb, capN, ownAt, cfgNow.grip);
 				}
 				s.xpbdWas = xpbdRan;
 				if (!xpbdRan && g_modal && cfgNow.modal && !s.modal.empty() && s.cageModalView && s.modalQView) {

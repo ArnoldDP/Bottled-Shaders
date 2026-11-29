@@ -12,6 +12,10 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	Enabled,
 	Contact,
 	Solver,
+	Grip,
+	Jolt,
+	Travel,
+	Firmness,
 	MaxBodies,
 	Range,
 	ButtWeight,
@@ -30,6 +34,10 @@ void SoftBodyPhysics::Apply()
 	const auto finite = [](float a_value, float a_fallback) { return std::isfinite(a_value) ? a_value : a_fallback; };
 	settings.MaxBodies = std::clamp(settings.MaxBodies, 1, 8);
 	settings.Solver = std::clamp(settings.Solver, 0, 1);
+	settings.Grip = std::clamp(finite(settings.Grip, 0.1f), 0.0f, 1.0f);
+	settings.Jolt = std::clamp(finite(settings.Jolt, 1.5f), 0.0f, 10.0f);
+	settings.Travel = std::clamp(finite(settings.Travel, 8.0f), 2.0f, 20.0f);
+	settings.Firmness = std::clamp(finite(settings.Firmness, 15.0f), 0.0f, 60.0f);
 	settings.Range = std::clamp(finite(settings.Range, 1500.0f), 300.0f, 5000.0f);
 	settings.ButtWeight = std::clamp(finite(settings.ButtWeight, 1.0f), 0.25f, 4.0f);
 	settings.ButtDamping = std::clamp(finite(settings.ButtDamping, 1.0f), 0.25f, 4.0f);
@@ -40,6 +48,10 @@ void SoftBodyPhysics::Apply()
 	config.nearby = settings.Enabled && !standalone;
 	config.contact = config.contactModes = settings.Contact;
 	config.xpbd = settings.Solver == 1;
+	config.grip = settings.Grip;
+	config.jolt = settings.Jolt;
+	config.travel = settings.Travel / 100.0f;
+	config.firmness = settings.Firmness;
 	config.maxBodies = static_cast<float>(settings.MaxBodies);
 	config.range = settings.Range;
 	config.buttWeight = settings.ButtWeight;
@@ -143,6 +155,31 @@ void SoftBodyPhysics::DrawSettings()
 		changed |= ImGui::Combo(T(TKEY("solver"), "Solver"), &settings.Solver, solvers, IM_ARRAYSIZE(solvers));
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("solver_tooltip"), "Modal moves each soft part by its lowest natural modes, solved once per body shape. XPBD solves the flesh's tetrahedra directly every frame, in small substeps: more GPU time, and the base for proper contact later. Switch between them to compare on the same body."));
+		}
+		{
+			auto xpbdOnly = Util::DisableGuard(settings.Solver != 1);
+			changed |= ImGui::SliderFloat(T(TKEY("jolt"), "Jolt threshold"), &settings.Jolt, 0.0f, 10.0f, "%.1f m/sÂ²", ImGuiSliderFlags_AlwaysClamp);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("jolt_tooltip"), "XPBD only: how hard the body has to speed up, stop or turn before the flesh feels it. Higher keeps walking calm; 0 makes every step bounce."));
+			}
+			changed |= ImGui::SliderFloat(T(TKEY("travel"), "Travel"), &settings.Travel, 2.0f, 20.0f, "%.0f cm", ImGuiSliderFlags_AlwaysClamp);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("travel_tooltip"), "XPBD only: how far the flesh can swing from its pose. It moves freely up to half of this, then ever more stiffly; flesh near the bone moves a third as far."));
+			}
+		}
+		{
+			auto xpbdFirm = Util::DisableGuard(settings.Solver != 1);
+			changed |= ImGui::SliderFloat(T(TKEY("firmness"), "Firmness"), &settings.Firmness, 0.0f, 60.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("firmness_tooltip"), "XPBD only: how much each part keeps its own shape as a whole. Higher: a hand pushes the whole breast or cheek aside, and it jiggles less; lower: it dents and ripples more. 0 turns it off."));
+			}
+		}
+		{
+			auto contactOnly = Util::DisableGuard(settings.Solver != 1 || !settings.Contact);
+			changed |= ImGui::SliderFloat(T(TKEY("grip"), "Grip"), &settings.Grip, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("grip_tooltip"), "XPBD only: how much the flesh is carried along by a hand sliding over it. 0 slides freely; higher drags the skin with the hand."));
+			}
 		}
 	}
 	if (changed)

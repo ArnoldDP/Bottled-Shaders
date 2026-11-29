@@ -36,11 +36,21 @@ namespace SOMBody::Xpbd
 		};
 		static_assert(sizeof(FrameConstants) == 48);
 
+		struct CapsuleConstants
+		{
+			std::uint32_t count, sweep, grip, ownAt;  // grip: float bits
+			float         a[kMaxCapsules][4], b[kMaxCapsules][4];    // this frame
+			float         pa[kMaxCapsules][4], pb[kMaxCapsules][4];  // last frame (sweep 0: the same)
+		};
+		static_assert(sizeof(CapsuleConstants) % 16 == 0);
+		constexpr float kSweepJump = 30.0f;  // a capsule end that moved further in a frame is a different capsule (the list changed): not swept
+
 		struct ShaderSet
 		{
 			std::atomic<int>     stage{ 0 };  // 0 not started, 1 compiling (a worker), 2 done
 			bool                 ok{ false };
 			ID3D11ComputeShader* begin{ nullptr };
+			ID3D11ComputeShader* pairs{ nullptr };
 			ID3D11ComputeShader* solve{ nullptr };
 			ID3D11ComputeShader* write{ nullptr };
 		};
@@ -63,13 +73,14 @@ namespace SOMBody::Xpbd
 				return static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\SoftBodyPhysics\\XPBD.hlsl", {}, "cs_5_0", a_entry));
 			};
 			g_shaders.begin = compile("xBegin");
+			g_shaders.pairs = compile("xPairs");
 			g_shaders.solve = compile("xSolve");
 			g_shaders.write = compile("xWrite");
-			g_shaders.ok = g_shaders.begin && g_shaders.solve && g_shaders.write;
+			g_shaders.ok = g_shaders.begin && g_shaders.pairs && g_shaders.solve && g_shaders.write;
 			if (g_shaders.ok) {
 				logger::info("softbody xpbd: shaders compiled");
 			} else {
-				Drop(g_shaders.begin), Drop(g_shaders.solve), Drop(g_shaders.write);
+				Drop(g_shaders.begin), Drop(g_shaders.pairs), Drop(g_shaders.solve), Drop(g_shaders.write);
 				logger::error("softbody xpbd: shaders failed to compile; the modal solver is used");
 			}
 			g_shaders.stage.store(2, std::memory_order_release);
@@ -163,7 +174,7 @@ namespace SOMBody::Xpbd
 			float         restVol;  // the flesh it carries (skin units^3)
 			float         depth;
 			std::uint32_t part;
-			float         pad;
+			float         radius;  // half its lattice spacing (skin units): its contact sphere against the body's other parts
 		};
 		struct Tet
 		{
@@ -261,7 +272,7 @@ namespace SOMBody::Xpbd
 				}
 				for (std::uint32_t k = 0; k < pt.points; ++k) {
 					const std::uint32_t i = pt.firstPoint + k;
-					Coarse::Point       cp{ { i, i, i, i }, { 1.0f, 0.0f, 0.0f, 0.0f }, share[k], a_in.points[i][3], a_pi, 0.0f };
+					Coarse::Point       cp{ { i, i, i, i }, { 1.0f, 0.0f, 0.0f, 0.0f }, share[k], a_in.points[i][3], a_pi, 0.5f * h };
 					a_out.points.push_back(cp);
 					auto& e = a_out.embed[i];
 					for (int c = 0; c < 4; ++c) e.c[c] = first + k, e.b[c] = c == 0 ? 1.0f : 0.0f;
@@ -331,7 +342,7 @@ namespace SOMBody::Xpbd
 				auto& cp = a_out.points[idx];
 				cp.part = a_pi;
 				cp.restVol = 0.0f;
-				cp.pad = 0.0f;
+				cp.radius = 0.5f * H;
 				if (best == kNone) {  // a corner of an active cell always has one in a cell it touches; kept safe
 					cp.depth = 1.0f;
 					for (int c = 0; c < 4; ++c) cp.fine[c] = pt.firstPoint, cp.w[c] = c == 0 ? 1.0f : 0.0f;
@@ -443,7 +454,7 @@ namespace SOMBody::Xpbd
 		}
 	}
 
-	PartMaterial MaterialFor(const std::string& a_part, float a_weight, float a_damping, float a_omega0)
+	PartMaterial MaterialFor(const std::string& a_part, float a_weight, float a_damping, float a_omega0, float a_jolt, float a_travel, float a_firmness)
 	{
 		PartMaterial m;
 		m.on = IsSoftPart(a_part);
@@ -463,6 +474,10 @@ namespace SOMBody::Xpbd
 		// part on the same tissue rings 1/sqrt(weight) as fast
 		const float omega = (a_omega0 > 0.0f ? a_omega0 : 2.0f * std::numbers::pi_v<float> * 3.0f) / std::sqrt(weight);
 		m.damping = 2.0f * t.zeta * omega * std::max(a_damping, 0.0f);
+		m.jolt = std::max(a_jolt, 0.0f) / kUnit;
+		m.travel = std::max(a_travel, 0.0f) / kUnit;
+		m.firmness = std::max(a_firmness, 0.0f);
+		m.slideK = (a_part == "L breast" || a_part == "R breast") ? std::max(t.slideK, 0.0f) : 0.0f;
 		m.gravity = (a_part == "belly" || a_part == "L butt" || a_part == "R butt") ? 1.0f : 0.0f;
 		return m;
 	}
@@ -484,7 +499,9 @@ namespace SOMBody::Xpbd
 	{
 		pending = {};
 		data.reset();
-		Drop(stateView), Drop(state), Drop(partsView), Drop(parts), Drop(frame);
+		Drop(stateView), Drop(state), Drop(partsView), Drop(parts), Drop(frame), Drop(caps);
+		prevCaps.clear();
+		prevCapCount = 0;
 		for (auto& v : views) Drop(v);
 		for (auto& b : buffers) Drop(b);
 		coarsePoints = groups = tetCount = colourCount = 0;
@@ -535,7 +552,7 @@ namespace SOMBody::Xpbd
 			Util::SetResourceName(stateView, "SoftBodyPhysics::XPBD State UAV");
 		}
 		{
-			D3D11_BUFFER_DESC d{ kMaxParts * 2 * 16, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16 };
+			D3D11_BUFFER_DESC d{ kMaxParts * 3 * 16, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16 };
 			if (FAILED(device->CreateBuffer(&d, nullptr, &parts)) || !parts)
 				return false;
 			Util::SetResourceName(parts, "SoftBodyPhysics::XPBD Parts");
@@ -549,6 +566,12 @@ namespace SOMBody::Xpbd
 				return false;
 			Util::SetResourceName(frame, "SoftBodyPhysics::XPBD Frame");
 		}
+		{
+			D3D11_BUFFER_DESC d{ sizeof(CapsuleConstants), D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+			if (FAILED(device->CreateBuffer(&d, nullptr, &caps)) || !caps)
+				return false;
+			Util::SetResourceName(caps, "SoftBodyPhysics::XPBD Capsules");
+		}
 		groups = static_cast<std::uint32_t>(data->ranges.size());
 		tetCount = static_cast<std::uint32_t>(data->tets.size());
 		colourCount = static_cast<std::uint32_t>(data->colours.size());
@@ -558,7 +581,8 @@ namespace SOMBody::Xpbd
 		return true;
 	}
 
-	bool Body::Run(ID3D11DeviceContext* a_ctx, float a_frameDt, const std::vector<PartMaterial>& a_parts, float a_scale)
+	bool Body::Run(ID3D11DeviceContext* a_ctx, float a_frameDt, const std::vector<PartMaterial>& a_parts, float a_scale,
+		const float (*a_ca)[4], const float (*a_cb)[4], std::uint32_t a_capsules, std::uint32_t a_ownAt, float a_grip)
 	{
 		if (!a_ctx || !Ready() || !EnsureShaders())
 			return false;
@@ -573,13 +597,14 @@ namespace SOMBody::Xpbd
 			return false;
 		{
 			auto* p = static_cast<float*>(m.pData);
-			std::memset(p, 0, kMaxParts * 2 * 16);
+			std::memset(p, 0, kMaxParts * 3 * 16);
 			for (std::uint32_t k = 0; k < kMaxParts && k < a_parts.size(); ++k) {
 				const auto& mat = a_parts[k];
 				const bool  on = mat.on && mat.mu > 0.0f && mat.lambda > 0.0f && mat.rho > 0.0f;
-				float*      row = p + k * 8;
+				float*      row = p + k * 12;
 				row[0] = mat.mu, row[1] = mat.lambda, row[2] = mat.skinMu, row[3] = mat.damping;
 				row[4] = mat.rho, row[5] = on ? 1.0f : 0.0f, row[6] = mat.skinLambda, row[7] = mat.gravity;
+				row[8] = mat.jolt, row[9] = mat.travel, row[10] = mat.firmness, row[11] = mat.slideK;
 			}
 		}
 		a_ctx->Unmap(parts, 0);
@@ -590,21 +615,58 @@ namespace SOMBody::Xpbd
 		std::memcpy(m.pData, &fc, sizeof(fc));
 		a_ctx->Unmap(frame, 0);
 
+		// the colliders, now and last frame, so the substeps sweep them (a fast hand can't skip through the flesh)
+		const std::uint32_t n = (a_ca && a_cb) ? std::min(a_capsules, kMaxCapsules) : 0u;
+		if (FAILED(a_ctx->Map(caps, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+			return false;
+		{
+			auto* cc = static_cast<CapsuleConstants*>(m.pData);
+			cc->count = n;
+			cc->grip = std::bit_cast<std::uint32_t>(std::isfinite(a_grip) ? std::clamp(a_grip, 0.0f, 1.0f) : 0.0f);
+			cc->ownAt = std::min(a_ownAt, n);
+			bool sweep = n > 0 && prevCapCount == n && prevCaps.size() == static_cast<std::size_t>(n) * 8;
+			for (std::uint32_t k = 0; k < n; ++k) {
+				for (int j = 0; j < 4; ++j) {
+					const float va = std::isfinite(a_ca[k][j]) ? a_ca[k][j] : 0.0f, vb = std::isfinite(a_cb[k][j]) ? a_cb[k][j] : 0.0f;
+					cc->a[k][j] = va, cc->b[k][j] = vb;
+				}
+				if (sweep)
+					for (int j = 0; j < 3 && sweep; ++j)
+						sweep = std::abs(prevCaps[k * 8 + j] - cc->a[k][j]) < kSweepJump && std::abs(prevCaps[k * 8 + 4 + j] - cc->b[k][j]) < kSweepJump;
+			}
+			for (std::uint32_t k = 0; k < n; ++k)
+				for (int j = 0; j < 4; ++j) {
+					cc->pa[k][j] = sweep ? prevCaps[k * 8 + j] : cc->a[k][j];
+					cc->pb[k][j] = sweep ? prevCaps[k * 8 + 4 + j] : cc->b[k][j];
+				}
+			cc->sweep = sweep ? 1u : 0u;
+			if (dt > 0.0f) {  // paused: last frame's stay
+				prevCaps.resize(static_cast<std::size_t>(n) * 8);
+				for (std::uint32_t k = 0; k < n; ++k)
+					for (int j = 0; j < 4; ++j) prevCaps[k * 8 + j] = cc->a[k][j], prevCaps[k * 8 + 4 + j] = cc->b[k][j];
+				prevCapCount = n;
+			}
+		}
+		a_ctx->Unmap(caps, 0);
+
 		// the slots this pass adds, kept and put back
 		ID3D11ShaderResourceView*  oldSrv[6]{};
 		ID3D11UnorderedAccessView* oldUav = nullptr;
-		ID3D11Buffer*              oldCb = nullptr;
+		ID3D11Buffer*              oldCb[2]{};
 		a_ctx->CSGetShaderResources(16, 6, oldSrv);
 		a_ctx->CSGetUnorderedAccessViews(7, 1, &oldUav);
-		a_ctx->CSGetConstantBuffers(2, 1, &oldCb);
+		a_ctx->CSGetConstantBuffers(2, 2, oldCb);
 
 		ID3D11ShaderResourceView* srv[6]{ views[0], partsView, views[1], views[2], views[3], views[4] };
 		a_ctx->CSSetShaderResources(16, 6, srv);
 		a_ctx->CSSetUnorderedAccessViews(7, 1, &stateView, nullptr);
-		a_ctx->CSSetConstantBuffers(2, 1, &frame);
+		ID3D11Buffer* cbs[2]{ frame, caps };
+		a_ctx->CSSetConstantBuffers(2, 2, cbs);
 
 		if (substeps > 0) {
 			a_ctx->CSSetShader(g_shaders.begin, nullptr, 0);
+			a_ctx->Dispatch((coarsePoints + 63) / 64, 1, 1);
+			a_ctx->CSSetShader(g_shaders.pairs, nullptr, 0);  // which skin point of another part each one may meet this frame
 			a_ctx->Dispatch((coarsePoints + 63) / 64, 1, 1);
 			a_ctx->CSSetShader(g_shaders.solve, nullptr, 0);  // every substep of every part, one group per part
 			a_ctx->Dispatch(groups, 1, 1);
@@ -615,10 +677,10 @@ namespace SOMBody::Xpbd
 
 		a_ctx->CSSetShaderResources(16, 6, oldSrv);
 		a_ctx->CSSetUnorderedAccessViews(7, 1, &oldUav, nullptr);
-		a_ctx->CSSetConstantBuffers(2, 1, &oldCb);
+		a_ctx->CSSetConstantBuffers(2, 2, oldCb);
 		for (auto* v : oldSrv) Drop(v);
 		Drop(oldUav);
-		Drop(oldCb);
+		for (auto* b : oldCb) Drop(b);
 
 		++g_building.bodies;
 		g_building.coarsePoints += coarsePoints;

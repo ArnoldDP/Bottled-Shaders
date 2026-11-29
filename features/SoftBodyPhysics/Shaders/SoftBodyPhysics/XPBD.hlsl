@@ -22,11 +22,21 @@ cbuffer XFrame : register(b2)
 	float frameDt;   // the game's frame time (s)
 	uint reset;      // nonzero: every point starts at rest
 	uint coarse;     // coarse points
-	float4 gravity;  // world, game units/s^2, scaled per part by xParts[part * 2 + 1].w
+	float4 gravity;  // world, game units/s^2, scaled per part by xParts[part * 3 + 1].w
 	float scale;     // the actor's: masses go as its cube
 	uint substeps;
 	uint fine;  // fine cage points
 	float pad;
+};
+
+// the colliders (hands, limbs, heads, shafts near the body), now and last frame: the substeps sweep from one to the other
+cbuffer XCaps : register(b3)
+{
+	uint4 capInfo;  // x: how many, y: 1 if last frame's are the same capsules (else pa/pb = ca/cb), z: grip (float bits), w: where the body's own arms start
+	float4 ca[128];  // xyz end, w radius (its sign marks an open end: ignored here)
+	float4 cb[128];
+	float4 pa[128];
+	float4 pb[128];
 };
 
 struct CoarsePoint
@@ -36,7 +46,7 @@ struct CoarsePoint
 	float restVol;  // the flesh it carries (skin units^3)
 	float depth;    // 0 skin, 1 bone; past kPinned it rides the bone
 	uint part;
-	float pad;
+	float radius;  // half its lattice spacing (skin units): its contact sphere against the body's other parts
 };
 
 struct CoarseTet
@@ -56,7 +66,7 @@ struct FineEmbed
 StructuredBuffer<float4> cagePts : register(t3);  // rest position (skin space), w = depth
 StructuredBuffer<uint> cagePtPart : register(t10);
 StructuredBuffer<CoarsePoint> cPts : register(t16);
-StructuredBuffer<float4> xParts : register(t17);  // per part: (mu, lambda, skin mu, damping), (density, on, skin lambda, gravity scale)
+StructuredBuffer<float4> xParts : register(t17);  // per part: (mu, lambda, skin mu, damping), (density, on, skin lambda, gravity scale), (jolt threshold units/s^2, travel units, firmness 1/s, 0)
 StructuredBuffer<CoarseTet> cTets : register(t18);
 StructuredBuffer<uint4> cRanges : register(t19);   // per group: (part, first point, points, first colour), (colours, 0, 0, 0)
 StructuredBuffer<uint2> cColours : register(t20);  // first tetrahedron, count
@@ -64,13 +74,27 @@ StructuredBuffer<FineEmbed> fEmbed : register(t21);
 
 RWStructuredBuffer<float4> cageWorld : register(u1);  // each fine point's offset from its anchor (w = depth): what is drawn
 RWStructuredBuffer<float4> cageState : register(u2);  // per fine point: position, velocity, anchor, scratch
-RWStructuredBuffer<float4> xState : register(u7);     // per coarse point: o (w = set), u (w = 1 / mass), anchor (w = set), last anchor velocity (w = set), o at the substep's start
+RWStructuredBuffer<float4> xState : register(u7);     // per coarse point: o (w = set), u (w = 1 / mass), anchor (w = set), last anchor velocity (w = set), o at the substep's start (w: the nearest point of another part, uint bits)
 
 static const float kUnit = 0.014286;   // metres per game unit
 static const float kPinned = 0.85;
 static const float kMaxKick = 300.0;   // the largest change of anchor velocity taken in one frame (units/s)
 static const float kMaxOffset = 30.0;  // further than this from its anchor a point is reset
 static const uint kGroup = 256;
+static const float kContactRelax = 0.25;  // the share of a penetration taken out per substep: soft, as a physics engine's error reduction (16 substeps still clear ~99% a frame)
+static const float kMargin = 1.0;         // game units: contact starts this far out, easing in, so its depth grows smoothly from nothing
+static const float kMaxPush = 2.0;       // game units per substep at most
+static const float kDent = 4.0;          // a capsule this deep inside the point's rest place has gone through the body there: it lets go...
+static const float kDentFade = 3.0;      // ...easing off over this much deeper (game units), so nothing flickers on and off at the edge
+static const float kPinch = 0.5;         // pushes this much at odds (|sum of ways| / sum of weights) hold the point in a pinch: eased
+static const float kInward = 0.5;        // the share of a push into the part (toward its centre) that it takes: the rest of the body is behind
+static const float kMinDamp = 4.0;       // 1/s: the least damping of a part's motion (the tissue's own, the modal rate alone rings on)
+static const float kEndDamp = 40.0;      // 1/s: extra damping toward the travel limit, so a swing sinks into its end instead of rebounding
+static const float kReachUp = 30.0, kReachDown = 5.0;  // 1/s: how fast the travel allowance grows on a touch and eases back after
+static const float kSurface = 0.15;      // shallower than this a point is on the skin: it meets the body's other parts
+static const float kPairReach = 4.0;     // game units past touching a partner is looked for (what a frame can close)
+static const uint kNone = 0xFFFFFFFF;
+static const float kOwned = 2.0;         // written as the fine point's depth: the main shader's later contact, pressure and sway leave it alone
 static const uint kMaxCoarse = 2048;
 
 // not finite (NaN or infinite), checked on the bits: the compiler may assume isnan() is false and drop it
@@ -81,7 +105,7 @@ bool Bad(float3 a_v)
 
 bool PartOn(uint a_part)
 {
-	return a_part < 16 && xParts[a_part * 2 + 1].y > 0;
+	return a_part < 16 && xParts[a_part * 3 + 1].y > 0;
 }
 
 [numthreads(64, 1, 1)] void xBegin(uint3 id : SV_DispatchThreadID)
@@ -98,20 +122,21 @@ bool PartOn(uint a_part)
 	const float4 lastA = xState[i * 5 + 2], lastV = xState[i * 5 + 3];
 	const float3 va = frameDt > 0 && lastA.w > 0 ? (anchor - lastA.xyz) / frameDt : 0;
 	const bool teleport = dot(va, va) > 4e6;
-	const bool pinned = cp.depth > kPinned;
+	// past kPinned it rides the bone, unless the part slides on the chest wall (.w of its third row: the wall's stiffness)
+	const bool pinned = cp.depth > kPinned && !(xParts[cp.part * 3 + 2].w > 0);
 	const bool bad = reset != 0 || o.w == 0 || Bad(o.xyz) || Bad(u.xyz) || length(o.xyz) > kMaxOffset;
 	if (bad || pinned || teleport) {
 		o = float4(0, 0, 0, 1);
 		u.xyz = 0;
-	} else if (lastV.w > 0) {
+	} else if (lastV.w > 0 && cp.depth <= kPinned) {  // the base rides the body: a jolt reaches it only through the flesh
+		// the jolt: only the change of the body's speed beyond what its threshold allows over the frame reaches the flesh (a walk
+		// stays calm, a landing still bounces), at most kMaxKick
 		float3 dv = va - lastV.xyz;
-		const float l = length(dv);
-		if (l > kMaxKick)
-			dv *= kMaxKick / l;
-		u.xyz -= dv;
+		const float l = length(dv), keep = max(l - xParts[cp.part * 3 + 2].x * frameDt, 0);
+		u.xyz -= l > 1e-6 ? dv * (min(keep, kMaxKick) / l) : 0;
 	}
 	const float m3 = kUnit * scale;
-	const float m = xParts[cp.part * 2 + 1].x * cp.restVol * m3 * m3 * m3;
+	const float m = xParts[cp.part * 3 + 1].x * cp.restVol * m3 * m3 * m3;
 	u.w = pinned || !(m > 0) ? 0 : 1.0 / m;
 	xState[i * 5] = o;
 	xState[i * 5 + 1] = u;
@@ -120,6 +145,38 @@ bool PartOn(uint a_part)
 }
 
 groupshared float3 gO[kMaxCoarse];
+groupshared float4 gR[kGroup];  // the shape match's sums
+groupshared float3 gRot[3];     // and its rotation (rows)
+groupshared float3 gCentre;     // the part's anchor centroid: the wall's normal at a base point points away from it
+groupshared uint   gTouch[2];   // anything of the part touched in the substep (alternating)
+groupshared float  gReach;      // the part's travel allowance now (1: none extra), eased
+
+// once a frame: each skin point's nearest skin point of another part of the body, if near enough to meet this frame
+[numthreads(64, 1, 1)] void xPairs(uint3 id : SV_DispatchThreadID)
+{
+	const uint i = id.x;
+	if (i >= coarse)
+		return;
+	const CoarsePoint cp = cPts[i];
+	uint best = kNone;
+	if (PartOn(cp.part) && cp.depth < kSurface && xState[i * 5 + 1].w > 0) {
+		const float3 x = xState[i * 5 + 2].xyz + xState[i * 5].xyz;
+		float bd = 1e30;
+		[loop] for (uint j = 0; j < coarse; ++j)
+		{
+			const CoarsePoint cq = cPts[j];
+			if (cq.part == cp.part || cq.depth >= kSurface || !PartOn(cq.part))
+				continue;
+			const float3 d = x - (xState[j * 5 + 2].xyz + xState[j * 5].xyz);
+			const float l2 = dot(d, d), reach = (cp.radius + cq.radius) * scale + kPairReach;
+			if (l2 < reach * reach && l2 < bd) {
+				bd = l2;
+				best = j;
+			}
+		}
+	}
+	xState[i * 5 + 4] = float4(xState[i * 5 + 4].xyz, asfloat(best));
+}
 
 // the rest-to-now map of a tetrahedron, transposed (rows: F's columns), from the inverse rest edge matrix tm
 float3x3 DeformationT(float3 a_q[4], float3x3 a_tm)
@@ -189,25 +246,232 @@ void SolveTet(CoarseTet a_t, uint a_first, float4 a_mat, float4 a_mat2, float a_
 	[unroll] for (uint c3 = 0; c3 < 4; ++c3) if (w[c3] > 0) gO[l[c3]] = o[c3];
 }
 
+// the travel limit, soft: a point moves freely up to half of its limit, then ever more stiffly toward the limit itself
+float3 Travel(float3 a_o, float a_limit)
+{
+	const float l = length(a_o), knee = 0.5 * a_limit;
+	if (!(a_limit > 0) || l <= knee)
+		return a_o;
+	return a_o * ((knee + knee * tanh((l - knee) / knee)) / l);
+}
+
+// the anchor partway through the frame: last frame's (this one's less its velocity times the frame) toward this one's
+float3 AnchorAt(uint a_i, float a_f)
+{
+	const float4 v = xState[a_i * 5 + 3];
+	return xState[a_i * 5 + 2].xyz - (v.w > 0 ? v.xyz * (frameDt * (1 - a_f)) : 0);
+}
+
+// the closest point on capsule c at frame fraction f, its radius there and where along it (0-1)
+float3 Closest(uint a_c, float a_f, float3 a_x, out float a_r, out float a_t)
+{
+	const float3 a = lerp(pa[a_c].xyz, ca[a_c].xyz, a_f), b = lerp(pb[a_c].xyz, cb[a_c].xyz, a_f), ab = b - a;
+	a_t = saturate(dot(a_x - a, ab) / max(dot(ab, ab), 1e-6));
+	a_r = lerp(abs(ca[a_c].w), abs(cb[a_c].w), a_t);
+	return a + ab * a_t;
+}
+
+// the colliders push the point out of themselves (most of the way, a substep at a time), its slip along them held by grip
+// a_n: the summed outward ways of what it touched (weighted by depth), a_v: their surfaces' velocity, world, the same weights
+float3 Contact(uint a_i, float3 a_o, float3 a_start, float a_f0, float a_f1, float3 a_in, inout float3 a_n, inout float3 a_v)
+{
+	const float3 anchor = AnchorAt(a_i, a_f1), anchorWas = AnchorAt(a_i, a_f0);
+	const float3 x = anchor + a_o;
+	// every capsule's push is weighed together and applied once (a Jacobi step): the result is the same in any order of the capsules,
+	// and fingers side by side add up rather than taking turns
+	float3 sumPush = 0, sumN = 0, sumHold = 0;
+	float  sumW = 0;
+	[loop] for (uint c = 0; c < capInfo.x; ++c)
+	{
+		float r, tc;
+		const float3 q = Closest(c, a_f1, x, r, tc);
+		const float3 d = x - q;
+		const float l = length(d);
+		if (l >= r + kMargin || l < 1e-4)
+			continue;
+		float rr, tr;
+		// how far the capsule lies inside the point's rest place: through the body there, the flesh can't be pushed that far. The body's
+		// own arms push only flesh whose rest place is clear of them (an arm at the side lies in the breast's side at rest). Both ease off
+		// rather than cut out
+		const float restGap = length(anchor - Closest(c, a_f1, anchor, rr, tr));
+		const float through = rr - restGap;
+		const float fade = 1 - saturate((through - (c >= capInfo.w ? 0.0 : kDent)) / kDentFade);
+		if (!(fade > 0))
+			continue;
+		const float3 nn = d / l;
+		// the depth past the margin's soft knee: quadratic through the margin either side of the surface, linear deeper in
+		const float pen = l < r - kMargin ? r - l : (r + kMargin - l) * (r + kMargin - l) / (4 * kMargin);
+		const float push = min(pen * kContactRelax, kMaxPush) * fade;
+		// slip: how the point moved this substep against how the capsule's surface there moved
+		const float3 capMove = (lerp(ca[c].xyz - pa[c].xyz, cb[c].xyz - pb[c].xyz, tc)) * (a_f1 - a_f0);
+		const float3 slip = (x - (anchorWas + a_start)) - capMove;
+		const float3 st = slip - nn * dot(slip, nn);
+		const float ls = length(st);
+		const float3 hold = ls > 1e-5 ? st * min(1.0, asfloat(capInfo.z) * push / ls) : 0;  // grip: slip up to this times the push is held
+		const float w = pen * fade;
+		sumPush += nn * push * w;
+		sumHold += hold * w;
+		sumN += nn * w;
+		sumW += w;
+		a_n += nn * w;
+		a_v += lerp(ca[c].xyz - pa[c].xyz, cb[c].xyz - pb[c].xyz, tc) / max(frameDt, 1e-4) * w;
+	}
+	if (!(sumW > 1e-6))
+		return a_o;
+	float3 dx = (sumPush - sumHold) / sumW;
+	// pinched between colliders pushing opposite ways: the pushes would flip it back and forth, so they're eased as they disagree
+	const float coherence = length(sumN) / sumW;
+	dx *= saturate(coherence / kPinch);
+	// into the part the flesh has the rest of the body behind it: it takes only part of a push that way
+	const float inward = dot(dx, a_in);
+	if (inward > 0)
+		dx -= a_in * inward * (1 - kInward);
+	return a_o + dx;
+}
+
+// the body's other parts: each skin point is kept from coming nearer its partner (xPairs) than they touch, or than they sit at rest
+// where they already touch there (the cleavage, the breasts on the belly). Half the overlap each (the partner takes the other half),
+// the partner as it ended last frame, on its anchor now
+float3 Flesh(uint a_i, uint a_p, float3 a_o, float a_f, inout float3 a_n, inout float3 a_v)
+{
+	if (a_p == kNone || a_p >= coarse)
+		return a_o;
+	const float3 ai = AnchorAt(a_i, a_f), ap = AnchorAt(a_p, a_f);
+	const float3 d = (ai + a_o) - (ap + xState[a_p * 5].xyz);
+	const float l = length(d), rest = length(ai - ap);
+	const float touch = min((cPts[a_i].radius + cPts[a_p].radius) * scale, rest);
+	if (l >= touch || l < 1e-4)
+		return a_o;
+	const float3 nn = d / l;
+	const float w = touch - l;
+	a_n += nn * w;
+	a_v += (xState[a_p * 5 + 1].xyz + xState[a_p * 5 + 3].xyz) * w;  // the partner's velocity: its own on its anchor's
+	return a_o + nn * min(0.5 * w * kContactRelax, kMaxPush);
+}
+
+float4 ReduceSum(uint a_t, float4 a_v)
+{
+	gR[a_t] = a_v;
+	GroupMemoryBarrierWithGroupSync();
+	[unroll] for (uint s = kGroup / 2; s > 0; s >>= 1)
+	{
+		if (a_t < s)
+			gR[a_t] += gR[a_t + s];
+		GroupMemoryBarrierWithGroupSync();
+	}
+	const float4 r = gR[0];
+	GroupMemoryBarrierWithGroupSync();
+	return r;
+}
+
+// the rotation part of a_a (Mueller et al. 2016, "A Robust Method to Extract the Rotational Part of Deformations")
+float3x3 Rotation(float3x3 a_a)
+{
+	float4 q = float4(0, 0, 0, 1);  // xyz, w
+	float3x3 r = float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1);
+	const float3 ac0 = float3(a_a[0][0], a_a[1][0], a_a[2][0]), ac1 = float3(a_a[0][1], a_a[1][1], a_a[2][1]), ac2 = float3(a_a[0][2], a_a[1][2], a_a[2][2]);
+	[loop] for (uint it = 0; it < 24; ++it)
+	{
+		const float x = q.x, y = q.y, z = q.z, w = q.w;
+		r = float3x3(1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+			2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+			2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y));
+		const float3 rc0 = float3(r[0][0], r[1][0], r[2][0]), rc1 = float3(r[0][1], r[1][1], r[2][1]), rc2 = float3(r[0][2], r[1][2], r[2][2]);
+		const float3 om = (cross(rc0, ac0) + cross(rc1, ac1) + cross(rc2, ac2)) / (abs(dot(rc0, ac0) + dot(rc1, ac1) + dot(rc2, ac2)) + 1e-9);
+		const float wl = length(om);
+		if (wl < 1e-9)
+			break;
+		const float3 ax = om / wl;
+		const float4 dq = float4(ax * sin(0.5 * wl), cos(0.5 * wl));
+		q = normalize(float4(dq.w * q.xyz + q.w * dq.xyz + cross(dq.xyz, q.xyz), dq.w * q.w - dot(dq.xyz, q.xyz)));
+	}
+	return r;
+}
+
+// shape matching (Mueller et al. 2005) over the whole part, softly: its free points drawn toward the rest shape turned and moved as the
+// part has, so a push moves the part as a whole (it gives, turns and slides off the hand) instead of only denting it
+void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
+{
+	float4 sx = 0, sa = 0;
+	for (uint k = a_t; k < a_n; k += kGroup) {
+		const uint i = a_first + k;
+		const float m = cPts[i].restVol;
+		const float3 a = xState[i * 5 + 2].xyz;
+		sx += float4((a + gO[k]) * m, m);
+		sa += float4(a * m, 0);
+	}
+	const float4 tx = ReduceSum(a_t, sx), ta = ReduceSum(a_t, sa);
+	const float3 cx = tx.xyz / max(tx.w, 1e-12), ca0 = ta.xyz / max(tx.w, 1e-12);
+	float4 r0 = 0, r1 = 0, r2 = 0;
+	for (uint k2 = a_t; k2 < a_n; k2 += kGroup) {
+		const uint i = a_first + k2;
+		const float m = cPts[i].restVol;
+		const float3 a = xState[i * 5 + 2].xyz;
+		const float3 p = a + gO[k2] - cx, q = a - ca0;
+		r0.xyz += m * p.x * q;
+		r1.xyz += m * p.y * q;
+		r2.xyz += m * p.z * q;
+	}
+	const float3 A0 = ReduceSum(a_t, r0).xyz, A1 = ReduceSum(a_t, r1).xyz, A2 = ReduceSum(a_t, r2).xyz;
+	if (a_t == 0) {
+		const float3x3 R = Rotation(float3x3(A0, A1, A2));
+		gRot[0] = R[0];
+		gRot[1] = R[1];
+		gRot[2] = R[2];
+	}
+	GroupMemoryBarrierWithGroupSync();
+	const float3x3 R = float3x3(gRot[0], gRot[1], gRot[2]);
+	if (tx.w > 0)
+		for (uint k3 = a_t; k3 < a_n; k3 += kGroup) {
+			const uint i = a_first + k3;
+			if (!(xState[i * 5 + 1].w > 0))
+				continue;
+			const float3 a = xState[i * 5 + 2].xyz;
+			const float3 goal = mul(R, a - ca0) + cx;
+			gO[k3] += (goal - (a + gO[k3])) * a_alpha;
+		}
+	GroupMemoryBarrierWithGroupSync();
+}
+
 [numthreads(kGroup, 1, 1)] void xSolve(uint3 gid : SV_GroupID, uint t : SV_GroupIndex)
 {
 	const uint4 r0 = cRanges[gid.x * 2], r1 = cRanges[gid.x * 2 + 1];
 	const uint part = r0.x, first = r0.y, n = min(r0.z, kMaxCoarse), c0 = r0.w, nc = r1.x;
 	if (!PartOn(part))
 		return;  // the whole group: uniform
-	const float4 mat = xParts[part * 2], mat2 = xParts[part * 2 + 1];
+	const float4 mat = xParts[part * 3], mat2 = xParts[part * 3 + 1], mat3 = xParts[part * 3 + 2];
 	const float3 g = gravity.xyz * mat2.w;
-	const float damp = exp(-mat.w * h), h2 = h * h;
+	const float damp = exp(-max(mat.w, kMinDamp) * h), h2 = h * h, travel = mat3.y, firm = mat3.z, slideK = mat3.w;
 
-	for (uint k0 = t; k0 < n; k0 += kGroup) gO[k0] = xState[(first + k0) * 5].xyz;
+	float4 sc = 0;
+	for (uint k0 = t; k0 < n; k0 += kGroup) {
+		gO[k0] = xState[(first + k0) * 5].xyz;
+		sc += float4(xState[(first + k0) * 5 + 2].xyz, 1);
+	}
+	gR[t] = sc;
+	if (t == 0) {
+		gTouch[0] = 0;
+		gTouch[1] = 0;
+		gReach = clamp(xState[first * 5].w, 1.0, 1.5);
+	}
 	GroupMemoryBarrierWithGroupSync();
+	for (uint w0 = kGroup / 2; w0 > 0; w0 >>= 1) {
+		if (t < w0)
+			gR[t] += gR[t + w0];
+		GroupMemoryBarrierWithGroupSync();
+	}
+	if (t == 0)
+		gCentre = gR[0].xyz / max(gR[0].w, 1);
+	GroupMemoryBarrierWithGroupSync();
+	const float3 centre = gCentre;
+	const float  cell = kUnit * scale;
 
 	[loop] for (uint s = 0; s < substeps; ++s)
 	{
 		for (uint k1 = t; k1 < n; k1 += kGroup) {
 			const uint i = first + k1;
 			float4 u = xState[i * 5 + 1];
-			xState[i * 5 + 4] = float4(gO[k1], 0);
+			xState[i * 5 + 4] = float4(gO[k1], xState[i * 5 + 4].w);
 			if (u.w > 0) {
 				u.xyz += g * h;
 				xState[i * 5 + 1] = u;
@@ -215,19 +479,58 @@ void SolveTet(CoarseTet a_t, uint a_first, float4 a_mat, float4 a_mat2, float a_
 			}
 		}
 		GroupMemoryBarrierWithGroupSync();
+		if (t == 0) {
+			gTouch[(s + 1) & 1] = 0;
+			// up fast on a touch, back down over a fraction of a second after: letting go doesn't snap the flesh back
+			const float target = gTouch[s & 1] != 0 ? 1.5 : 1.0;
+			gReach = lerp(gReach, target, 1 - exp(-(target > gReach ? kReachUp : kReachDown) * h));
+		}
 		[loop] for (uint c = 0; c < nc; ++c)
 		{
 			const uint2 cr = cColours[c0 + c];
 			for (uint k2 = t; k2 < cr.y; k2 += kGroup) SolveTet(cTets[cr.x + k2], first, mat, mat2, h2);
 			GroupMemoryBarrierWithGroupSync();
 		}
+		if (firm > 0)
+			ShapeMatch(t, first, n, 1 - exp(-firm * h));
+		const float f1 = float(s + 1) / float(substeps), f0 = float(s) / float(substeps);
 		for (uint k3 = t; k3 < n; k3 += kGroup) {
 			const uint i = first + k3;
 			float4 u = xState[i * 5 + 1];
 			if (!(u.w > 0))
 				continue;
 			float3 o = gO[k3];
-			u.xyz = (o - xState[i * 5 + 4].xyz) / h * damp;
+			const float4 st4 = xState[i * 5 + 4];
+			const float3 start = st4.xyz;
+			const CoarsePoint cp = cPts[i];
+			if (cp.depth > kPinned) {
+				// the base slides on the chest wall: nothing into or off it, and along it the loose layer behind holds it as a spring
+				// of the wall's stiffness over the point's share of it (the modal solver's slide), one XPBD constraint
+				const float3 nw = normalize(xState[i * 5 + 2].xyz - centre + 1e-6);
+				o -= nw * dot(o, nw);
+				const float side = 2 * cp.radius * cell, at = 1.0 / (slideK * side * side * h2);
+				o -= o * (u.w / (u.w + at));
+				o = Travel(o, 0.3 * travel);  // the loose layer lets it slide only so far
+			}
+			// while it's being pressed the travel limit lets it go further: a hand moves the whole part, the limit only stops jolts
+			const float reach = gReach;
+			o = Travel(o, reach * travel * lerp(0.35, 1.0, saturate(1 - cp.depth / kPinned)));
+			// the velocity is taken before the contacts push (split impulse): a push-out moves the flesh but gives it no speed, so
+			// nothing is flung back out of a press to wobble
+			// toward the end of its travel the swing is damped ever more: it sinks into the limit and settles rather than rebounding
+			const float lim = reach * travel, endF = lim > 0 ? saturate((length(o) - 0.4 * lim) / (0.6 * lim)) : 0;
+			u.xyz = (o - start) / h * damp * exp(-kEndDamp * endF * endF * h) * (cp.depth > kPinned ? exp(-30 * h) : 1.0);  // the base's slide is heavily damped
+			float3 cn = 0, cv = 0;
+			if (capInfo.x > 0)
+				o = Contact(i, o, start, f0, f1, normalize(centre - xState[i * 5 + 2].xyz + 1e-6), cn, cv);
+			o = Flesh(i, asuint(st4.w), o, f1, cn, cv);
+			// against what it touches it keeps no speed into it (going away, it's free): it moves with the surface pushing it
+			const float ln = length(cn);
+			if (ln > 1e-6) {
+				const float3 nn = cn / ln, vs = cv / ln - xState[i * 5 + 3].xyz;  // the surface's velocity against the anchor
+				u.xyz -= nn * min(dot(u.xyz - vs, nn), 0);
+				InterlockedOr(gTouch[(s + 1) & 1], 1u);
+			}
 			if (Bad(o) || Bad(u.xyz) || length(o) > kMaxOffset) {
 				o = 0;
 				u.xyz = 0;
@@ -238,7 +541,7 @@ void SolveTet(CoarseTet a_t, uint a_first, float4 a_mat, float4 a_mat2, float a_
 		GroupMemoryBarrierWithGroupSync();
 	}
 
-	for (uint k4 = t; k4 < n; k4 += kGroup) xState[(first + k4) * 5] = float4(gO[k4], 1);
+	for (uint k4 = t; k4 < n; k4 += kGroup) xState[(first + k4) * 5] = float4(gO[k4], k4 == 0 ? max(gReach, 1.0) : 1.0);
 }
 
 [numthreads(64, 1, 1)] void xWrite(uint3 id : SV_DispatchThreadID)
@@ -251,9 +554,9 @@ void SolveTet(CoarseTet a_t, uint a_first, float4 a_mat, float4 a_mat2, float a_
 		return;
 	const float depth = cagePts[i].w;
 	float3 o = 0;
-	if (depth <= kPinned)
+	if (depth <= kPinned || xParts[cagePtPart[i] * 3 + 2].w > 0)
 		[unroll] for (uint k = 0; k < 4; ++k) o += e.b[k] * xState[e.c[k] * 5].xyz;
-	cageWorld[i] = float4(o, depth);
+	cageWorld[i] = float4(o, kOwned);
 	cageState[i * 4] = float4(o, 1);
 	cageState[i * 4 + 1] = 0;
 }
