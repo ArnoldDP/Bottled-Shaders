@@ -84,8 +84,10 @@ static const uint kGroup = 256;
 static const float kContactRelax = 0.25;  // the share of a penetration taken out per substep: soft, as a physics engine's error reduction (16 substeps still clear ~99% a frame)
 static const float kMargin = 1.0;         // game units: contact starts this far out, easing in, so its depth grows smoothly from nothing
 static const float kMaxPush = 2.0;       // game units per substep at most
-static const float kDent = 4.0;          // a capsule this deep inside the point's rest place has gone through the body there: it lets go...
-static const float kDentFade = 3.0;      // ...easing off over this much deeper (game units), so nothing flickers on and off at the edge
+static const float kDentFade = 3.0;      // game units: a collider this much deeper in the pose than the point is used to pushes in full
+static const float kSettle = 0.7;        // 1/s: how fast a point gets used to a collider resting in its pose (an arm at the side)
+static const float kUnsettle = 10.0;     // 1/s: and how fast it forgets one that has moved away
+static const float kSettleMax = 6.0;     // game units: at most this much is ever taken as resting there; deeper always pushes
 static const float kPinch = 0.5;         // pushes this much at odds (|sum of ways| / sum of weights) hold the point in a pinch: eased
 static const float kInward = 0.5;        // the share of a push into the part (toward its centre) that it takes: the rest of the body is behind
 static const float kMinDamp = 4.0;       // 1/s: the least damping of a part's motion (the tissue's own, the modal rate alone rings on)
@@ -106,6 +108,19 @@ bool Bad(float3 a_v)
 bool PartOn(uint a_part)
 {
 	return a_part < 16 && xParts[a_part * 3 + 1].y > 0;
+}
+
+// how deep the deepest collider lies inside a_x (the point's place in the pose) at the end of the frame, game units (0: none)
+float Inside(float3 a_x)
+{
+	float deepest = 0;
+	[loop] for (uint c = 0; c < capInfo.x; ++c)
+	{
+		const float3 a = ca[c].xyz, ab = cb[c].xyz - a;
+		const float  t = saturate(dot(a_x - a, ab) / max(dot(ab, ab), 1e-6));
+		deepest = max(deepest, lerp(abs(ca[c].w), abs(cb[c].w), t) - length(a_x - (a + ab * t)));
+	}
+	return deepest;
 }
 
 [numthreads(64, 1, 1)] void xBegin(uint3 id : SV_DispatchThreadID)
@@ -140,7 +155,15 @@ bool PartOn(uint a_part)
 	u.w = pinned || !(m > 0) ? 0 : 1.0 / m;
 	xState[i * 5] = o;
 	xState[i * 5 + 1] = u;
-	xState[i * 5 + 2] = float4(anchor, 1);
+	// what the point is used to having inside its pose (kept in the anchor's w, plus 1): a collider that rests there (an arm at the side,
+	// in the breast's side in the pose itself) is settled into over a second or two and pushes nothing; one that moves in faster (a
+	// squeeze, a push-up, a hand) is deeper than that and pushes. A fresh or reset point takes what's there as settled
+	const float inside = min(Inside(anchor), kSettleMax);
+	const float wasSettled = lastA.w - 1;
+	float settled = inside;
+	if (!(bad || teleport) && lastA.w >= 1 && !Bad(float3(wasSettled, 0, 0)))
+		settled = lerp(wasSettled, inside, 1 - exp(-(inside > wasSettled ? kSettle : kUnsettle) * frameDt));
+	xState[i * 5 + 2] = float4(anchor, 1 + clamp(settled, 0, kSettleMax));
 	xState[i * 5 + 3] = float4(teleport ? 0 : va, teleport ? 0 : 1);
 }
 
@@ -277,6 +300,7 @@ float3 Contact(uint a_i, float3 a_o, float3 a_start, float a_f0, float a_f1, flo
 {
 	const float3 anchor = AnchorAt(a_i, a_f1), anchorWas = AnchorAt(a_i, a_f0);
 	const float3 x = anchor + a_o;
+	const float  settled = xState[a_i * 5 + 2].w - 1;
 	// every capsule's push is weighed together and applied once (a Jacobi step): the result is the same in any order of the capsules,
 	// and fingers side by side add up rather than taking turns
 	float3 sumPush = 0, sumN = 0, sumHold = 0;
@@ -295,7 +319,9 @@ float3 Contact(uint a_i, float3 a_o, float3 a_start, float a_f0, float a_f1, flo
 		// rather than cut out
 		const float restGap = length(anchor - Closest(c, a_f1, anchor, rr, tr));
 		const float through = rr - restGap;
-		const float fade = 1 - saturate((through - (c >= capInfo.w ? 0.0 : kDent)) / kDentFade);
+		// a collider lying in the pose only as deep as the point is used to (resting there) pushes nothing; deeper, it has moved in
+		// and pushes, in full kDentFade past it. One clear of the pose always pushes
+		const float fade = through <= 0 ? 1.0 : saturate((through - settled) / kDentFade);
 		if (!(fade > 0))
 			continue;
 		const float3 nn = d / l;
