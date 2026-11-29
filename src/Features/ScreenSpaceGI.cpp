@@ -28,6 +28,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	EnableVanillaSSAO,
 	EnableSH,
 	NumSteps,
+	SliceCount,
 	HalfRes,
 	QuarterRes,
 	Thickness,
@@ -172,6 +173,15 @@ void ScreenSpaceGI::DrawSettings()
 			recompileFlag = true;
 			resetReblurHistory = true;
 			hasMultiBounceHistory = false;
+		}
+
+		if (ImGui::SliderInt(T(TKEY("slices_per_pixel"), "Slices Per Pixel"), (int*)&settings.SliceCount, 1, 4, "%d", ImGuiSliderFlags_AlwaysClamp)) {
+			recompileFlag = true;
+			resetReblurHistory = true;
+			hasMultiBounceHistory = false;
+		}
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("slices_per_pixel_tooltip"), "Directions traced per pixel each frame. 2 roughly halves the noise in indirect light and ambient occlusion at about twice the trace cost."));
 		}
 
 		if (showAdvanced) {
@@ -359,6 +369,7 @@ void ScreenSpaceGI::LoadSettings(json& o_json)
 	}
 
 	settings.NumSteps = std::clamp(settings.NumSteps, 1u, 32u);
+	settings.SliceCount = std::clamp(settings.SliceCount, 1u, 4u);
 	ResetIfOutOfRange(settings.Thickness, 0.0f, 0.2f, defaults.Thickness);
 	ResetIfOutOfRange(settings.AOPower, 0.0f, 6.0f, defaults.AOPower);
 	ResetIfOutOfRange(settings.GIStrength, 0.0f, 6.0f, defaults.GIStrength);
@@ -386,6 +397,7 @@ void ScreenSpaceGI::LoadSettings(json& o_json)
 	recompileFlag = recompileFlag ||
 	                settings.HalfRes != previous.HalfRes ||
 	                settings.QuarterRes != previous.QuarterRes ||
+	                settings.SliceCount != previous.SliceCount ||
 	                settings.EnableGI != previous.EnableGI ||
 	                settings.EnableSH != previous.EnableSH;
 	const bool historyInvalidated = recompileFlag ||
@@ -753,6 +765,7 @@ void ScreenSpaceGI::CompileComputeShaders()
 	const bool canDenoise = CanDenoise();
 	tracedHalfRes = settings.HalfRes && canDenoise;
 	tracedQuarterRes = settings.QuarterRes && canDenoise;
+	const std::string sliceDefine = std::to_string(std::clamp(settings.SliceCount, 1u, 4u));
 
 	for (auto& info : shaderInfos) {
 		if (info.programPtr == &compositeCompute) {
@@ -765,6 +778,8 @@ void ScreenSpaceGI::CompileComputeShaders()
 
 		if (settings.EnableGI)
 			info.defines.push_back({ "GI", "" });
+		if (info.programPtr == &giCompute)
+			info.defines.push_back({ "SSGI_SLICES", sliceDefine.c_str() });
 		if (settings.EnableSH && settings.EnableGI)
 			info.defines.push_back({ "SSGI_SH", "" });
 		if (tracedQuarterRes)
