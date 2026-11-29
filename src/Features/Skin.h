@@ -60,6 +60,31 @@ struct Skin : Feature
 	std::unordered_map<uint32_t, ExternalWetness> externalWetnessMap;
 	void SetExternalWetness(uint32_t a_formID, float a_sweat, float a_wet);
 	void ClearExternalWetness(uint32_t a_formID);
+
+	/// How an actor's skin is affected by exertion, blood loss or cold, each 0-1. Set by other mods.
+	struct SkinCondition
+	{
+		float flush = 0.0f;      ///< Blood in the skin: exertion, heat, embarrassment.
+		float pallor = 0.0f;     ///< Blood drained from the skin: injury, fear, illness.
+		float frostbite = 0.0f;  ///< Cold damage, starting at the thinnest skin.
+	};
+	struct ActorConditionCacheEntry
+	{
+		SkinCondition value;  ///< Eased towards what was set.
+		uint32_t frameCount = 0;
+	};
+	std::mutex externalConditionLock;
+	std::unordered_map<uint32_t, SkinCondition> externalConditionMap;  ///< By actor form ID; guarded by the lock.
+	std::unordered_map<uint32_t, ActorConditionCacheEntry> actorConditionMap;  ///< Render thread only.
+	/// Sets an actor's skin condition, each amount 0-1. All zero clears it. Any thread.
+	void SetExternalCondition(uint32_t a_formID, float a_flush, float a_pallor, float a_frostbite);
+	/// Returns an actor's skin to normal. Any thread.
+	void ClearExternalCondition(uint32_t a_formID);
+	/// The eased condition of the actor that owns a shape: x flush, y pallor, z frostbite. Render thread only.
+	float4 GetCondition(RE::BSGeometry* a_geometry);
+	/// Registers the BottledShaders script's native functions.
+	static bool RegisterPapyrus(RE::BSScript::IVirtualMachine* a_vm);
+	float debugCondition[3]{};  ///< Not saved: flush, pallor and frostbite applied to every actor, to preview them.
 	float4 currentWetness{ 0, 0, 0, 0 };
 
 	struct Settings
@@ -102,10 +127,11 @@ struct Skin : Feature
 		SkinData profile;
 		float4 faceWeights[7];  ///< Head only: `FaceWeights`, one value per wrinkle layer.
 		float4 debugParams;    ///< x: debug view (1 face weights, 2 wrinkle normal change, 3 crease amount, 4 mesh position, 5 shape correction); y: expression blood flow strength, heads only.
+		float4 condition;      ///< The actor's skin condition: x flush, y pallor, z frostbite, each 0-1.
 		float4 wrinkleParams;  ///< Heads: x wrinkle strength, 0 without a wrinkle map; y crease strength; z crease density. Bodies with a body map: x shape correction strength; w detail tiles per mesh unit and UV tile.
 	};
 	static_assert(sizeof(SkinData) == 144);
-	static_assert(sizeof(PerGeometryData) == 320);
+	static_assert(sizeof(PerGeometryData) == 336);
 
 	/// Facial animation reduced to one weight per wrinkle layer, each 0-1, in `SkinWrinkles` layer order.
 	struct FaceWeights
@@ -166,6 +192,7 @@ private:
 		uint64_t characterRevision = 0;
 		bool ready = false;
 		bool head = false;
+		float extremity = 0;  ///< How exposed the shape's skin is to cold when it has no subsurface map: hands and feet 1, body 0.2.
 		bool thickness = false;
 	};
 	struct ActorWetnessCacheEntry

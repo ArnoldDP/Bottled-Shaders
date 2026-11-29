@@ -1852,7 +1852,16 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	// Lids and lashes shade the eyeball: most under the upper lid, a little above the lower one.
 	// EyeNormal points out from the centre of the eye, so its height tells how close a pixel is to either lid.
 	const float3 eyeBallNormal = normalize(input.EyeNormal);
-	const float eyeLidShade = smoothstep(-0.05f, 0.5f, eyeBallNormal.z) + 0.35f * smoothstep(0.15f, 0.5f, -eyeBallNormal.z);
+	// A closing lid brings its shadow down with it; a squint raises the lower one as well.
+#		if defined(CS_SKIN)
+	const float eyeBlink = max(Skin::skinFaceWeights[1].z, Skin::skinFaceWeights[1].w);
+	const float eyeSquint = max(Skin::skinFaceWeights[1].x, Skin::skinFaceWeights[1].y);
+#		else
+	const float eyeBlink = 0, eyeSquint = 0;
+#		endif
+	const float eyeUpperLid = 0.5f * eyeBlink + 0.2f * eyeSquint;
+	const float eyeLowerLid = 0.3f * eyeSquint;
+	const float eyeLidShade = smoothstep(-0.05f - eyeUpperLid, 0.5f - eyeUpperLid, eyeBallNormal.z) + 0.35f * smoothstep(0.15f - eyeLowerLid, 0.5f - eyeLowerLid, -eyeBallNormal.z);
 	const float eyeOcclusion = 1.0f - SharedData::skinData.eyeParams.x * saturate(eyeLidShade);
 	baseColor.xyz *= eyeOcclusion;
 #	endif
@@ -2036,6 +2045,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	// The sculpted normal map stays the base, so scars and veins keep their detail.
 	float3 skinWrinkleDelta = 0;
 	float2 skinCompression = 0;
+	float skinCreaseCavity = 0;
 	[branch] if (skinEnabled && !skinBodyMap && Skin::skinWrinkleParams.x > 0.0f)
 	{
 		const Skin::Wrinkles skinWrinkles = Skin::SampleWrinkles(uv, SampNormalSampler);
@@ -2145,7 +2155,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		// Fine creases where the current expression squeezes the skin.
 		[branch] if (dot(skinCompression, skinCompression) > 0.0036f && Skin::skinWrinkleParams.y > 0.0f)
 		{
-			const float3 creaseNormal = Skin::CreaseNormal(uv, skinCompression, skinUVFootprint);
+			const float3 creaseNormal = Skin::CreaseNormal(uv, skinCompression, skinUVFootprint, skinCreaseCavity);
 			combinedTangentNormal = normalize(ReorientNormal(combinedTangentNormal, creaseNormal));
 			worldNormal.xyz = normalize(mul(tbn, combinedTangentNormal));
 		}
@@ -2505,6 +2515,22 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		material.Thickness = 1.0f - saturate(skinsk.x);
 		material.F0 = hasSkinExtra ? 0.08f * skinSpecular * skinData.physicalParams.z : skinData.skinParams2.zzz;
 		material.AO = saturate(skinAO);
+		[branch] if (dot(Skin::skinCondition.xyz, 1.0f) > 0.0f)
+		{
+#		if defined(FACEGEN)
+			const float skinIsFace = 1.0f;
+#		else
+			const float skinIsFace = 0.0f;
+#		endif
+			material.BaseColor = Skin::ApplyCondition(material.BaseColor, saturate(skinsk.x), skinIsFace);
+		}
+#		if defined(MODELSPACENORMALS) && defined(SKINNED)
+		// The bottom of a crease sees less light and holds no sheen.
+		material.AO *= 1.0f - 0.6f * skinCreaseCavity;
+		material.BaseColor *= 1.0f - 0.25f * skinCreaseCavity;
+		material.Roughness = saturate(material.Roughness + 0.3f * skinCreaseCavity);
+		material.RoughnessSecondary = saturate(material.RoughnessSecondary + 0.3f * skinCreaseCavity);
+#		endif
 		material.Curvature = Skin::CalculateCurvature(worldNormal.xyz);
 		material.FuzzWeight = skinData.fuzzParams.x * skinFuzzMask;
 		material.FuzzRoughness = skinData.fuzzParams.y;

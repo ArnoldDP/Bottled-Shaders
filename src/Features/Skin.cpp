@@ -184,6 +184,13 @@ void Skin::DrawDebugSection()
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T("feature.skin.debug_creases_tooltip", "Shows how strongly the current expression squeezes each head pixel, before the crease lines are drawn. Not saved."));
 	}
+	if (ImGui::TreeNode(T("feature.skin.debug_condition", "Preview skin condition"))) {
+		Util::Text::WrappedSecondary("%s", T("feature.skin.debug_condition_help", "Other mods set these per actor. The sliders apply them to everyone, to see what each looks like. Not saved."));
+		ImGui::SliderFloat(T("feature.skin.debug_condition_flush", "Flush"), &debugCondition[0], 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderFloat(T("feature.skin.debug_condition_pallor", "Pallor"), &debugCondition[1], 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderFloat(T("feature.skin.debug_condition_frostbite", "Frostbite"), &debugCondition[2], 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::TreePop();
+	}
 	ImGui::Checkbox(T("feature.skin.debug_shape_correction", "Show body shape correction"), &debugShapeCorrection);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T("feature.skin.debug_shape_correction_tooltip", "Colours bodies by how far their normal map is turned to fit the mesh. Black means no change, which is what a body with the shape its normal map was made for should show. Bright areas are where the shape differs. Not saved."));

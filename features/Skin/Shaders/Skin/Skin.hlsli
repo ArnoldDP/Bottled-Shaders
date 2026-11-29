@@ -28,6 +28,7 @@ namespace Skin
 		// [1] squint left, right, blink left, right; [2] smile, snarl, shout, sad; [3..6] the 16 lip-sync shapes
 		float4 skinFaceWeights[7];
 		float4 skinDebugParams;   // x: debug view (1 face weights, 2 wrinkle normal change, 3 crease amount, 4 mesh position, 5 shape correction); y: expression blood flow strength
+		float4 skinCondition;     // the actor's skin condition, set by other mods: x flush, y pallor, z frostbite, each 0-1; w how exposed the shape is (hands and feet 1, body 0.2), standing in for a missing subsurface map
 		float4 skinWrinkleParams; // x: wrinkle strength, 0 when the head has no wrinkle map; y: crease strength; z: crease density; w: detail tiles per mesh unit and UV tile when the slot holds a body's mesh position map, else 0
 	};
 
@@ -82,6 +83,27 @@ namespace Skin
 		return lerp(color, color * float3(0.94f, 1.06f, 1.09f) + 0.03f, drained * 0.8f);
 	}
 
+	// Tints skin by the actor's condition. `thin` is how thin the skin is, 0-1, from the subsurface map: ears, nose,
+	// lips and fingers, which is where blood shows most and frostbite starts. `face` is 1 on a head, 0 elsewhere.
+	float3 ApplyCondition(float3 color, float thin, float face)
+	{
+		// Hands and feet have no subsurface map but are where cold bites first.
+		thin = max(thin, skinCondition.w);
+		const float luminance = dot(color, float3(0.30f, 0.59f, 0.11f));
+		// Flush: strongest on the face and wherever skin is thin.
+		const float flushed = saturate(skinCondition.x * (lerp(0.25f, 0.6f, face) + 0.5f * thin));
+		color *= lerp(1.0f, float3(1.03f, 0.74f, 0.72f), flushed);
+		// Pallor: the red goes, leaving skin lighter and slightly sallow.
+		const float pale = saturate(skinCondition.y * lerp(0.35f, 0.6f, face));
+		color = lerp(color, luminance * float3(1.10f, 1.08f, 1.0f), pale);
+		// Frostbite: thin skin turns waxy blue-grey first and the area grows with the amount; skin around it
+		// reddens, as cold skin does before it is damaged.
+		const float bitten = smoothstep(0.0f, 0.35f, thin - (0.85f - 0.75f * skinCondition.z)) * saturate(skinCondition.z * 4.0f);
+		const float nipped = saturate(skinCondition.z * (0.35f + thin) * lerp(0.5f, 1.0f, face)) * (1.0f - bitten);
+		color *= lerp(1.0f, float3(1.04f, 0.78f, 0.78f), nipped * 0.6f);
+		return lerp(color, luminance * float3(0.70f, 0.76f, 0.90f) + float3(0.010f, 0.015f, 0.030f), bitten * 0.75f);
+	}
+
 	// How strongly the skin creases, 0-1, from the summed compression: nothing below 3%, full at 20%.
 	float CreaseAmount(float2 compression)
 	{
@@ -102,8 +124,10 @@ namespace Skin
 
 	// Tangent-space normal of fine creases running across the compression axis, which they follow from pixel
 	// to pixel, so they curve where it turns. `uvFootprint` is the UV length one pixel covers; lines finer than that fade out.
-	float3 CreaseNormal(float2 uv, float2 compression, float uvFootprint)
+	// `cavity` receives how deep in a groove the pixel sits, 0-1, for shading the groove.
+	float3 CreaseNormal(float2 uv, float2 compression, float uvFootprint, out float cavity)
 	{
+		cavity = 0;
 		const float density = skinWrinkleParams.z;
 		const float resolved = saturate(1.5f - uvFootprint * density * 3.0f);
 		const float amount = CreaseAmount(compression) * skinWrinkleParams.y * resolved;
@@ -137,7 +161,9 @@ namespace Skin
 
 		// Height is a row of rounded grooves, -(0.5 + 0.5 cos)^3; this is its slope across the lines.
 		const float ridge = 0.5f + 0.5f * cos(phase);
-		const float2 slope = across * (1.5f * ridge * ridge * sin(phase)) * amount * presence * joined.x * joined.y;
+		const float depth = amount * presence * joined.x * joined.y;
+		cavity = saturate(ridge * ridge * ridge * depth);
+		const float2 slope = across * (1.5f * ridge * ridge * sin(phase)) * depth;
 		return normalize(float3(-slope, 1.0f));
 	}
 

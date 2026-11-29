@@ -211,6 +211,11 @@ Skin::GeometryEntry& Skin::Observe(RE::BSGeometry* a_geometry, RE::BSShaderPrope
 		entry.normalKey = keys.normal;
 		entry.activeKey.clear();
 		entry.head = SkinSurfaces::IsHead(a_geometry);
+		entry.extremity = 0;
+		if (actor && !entry.head) {
+			const auto part = SkinSurfaces::Describe(a_geometry, actor).part;
+			entry.extremity = part == SkinSurfaces::Part::Hands || part == SkinSurfaces::Part::Feet ? 1.0f : part == SkinSurfaces::Part::Body ? 0.2f : 0.0f;
+		}
 		entry.thickness = SkinSurfaces::HasThickness(a_property);
 		entry.wrinkles = nullptr;
 		entry.frames = nullptr;
@@ -460,6 +465,12 @@ void Skin::BSLightingShader_SetupGeometry(RE::BSRenderPass* a_pass)
 	data.profile.skinParams.w = 0;
 	if (a_pass && a_pass->geometry && !SkinSurfaces::IsRaceMenuOverlay(a_pass->geometry, a_pass->shaderProperty)) {
 		data.skinPerGeometry = GetWetness(a_pass->geometry);
+		// Eyes read the blink and squint weights to move their eyelid shadow.
+		if (settings.EnableSkin && settings.EyelidShadow > 0 && a_pass->shaderProperty && a_pass->shaderProperty->material &&
+			a_pass->shaderProperty->material->GetFeature() == RE::BSShaderMaterial::Feature::kEye) {
+			const auto face = GetFaceWeights(a_pass->geometry);
+			std::memcpy(data.faceWeights, &face, sizeof(face));
+		}
 		if (SkinMaterials::IsCompatible(a_pass->shaderProperty)) {
 			auto* material = static_cast<const RE::BSLightingShaderMaterialBase*>(a_pass->shaderProperty->material);
 			const RE::NiSourceTexture* subsurface = nullptr;
@@ -472,6 +483,8 @@ void Skin::BSLightingShader_SetupGeometry(RE::BSRenderPass* a_pass)
 			else if (const auto black = globals::game::graphicsState->GetRuntimeData().defaultTextureBlack; black && black->rendererTexture)
 				pendingSubsurface = black->rendererTexture->resourceView;
 			auto& entry = Observe(a_pass->geometry, a_pass->shaderProperty);
+			data.condition = GetCondition(a_pass->geometry);
+			data.condition.w = entry.extremity;
 			data.profile = MakeData(Resolve({}, settings.DefaultProfile), entry.head);
 			data.profile.skinDetailParams.w = 0;
 			// Wrinkles fade out over the last quarter of their distance, creases over the last quarter of 40% of it.

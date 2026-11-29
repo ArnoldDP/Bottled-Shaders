@@ -1,4 +1,5 @@
 #include "Deferred.h"
+#include "Features/Skin.h"
 #include "Features/Upscaling.h"
 #include "FrameAnnotations.h"
 #include "Globals.h"
@@ -176,6 +177,8 @@ bool Load()
 
 	auto messaging = SKSE::GetMessagingInterface();
 	messaging->RegisterListener("SKSE", MessageHandler);
+	if (const auto papyrus = SKSE::GetPapyrusInterface(); !papyrus || !papyrus->Register(Skin::RegisterPapyrus))
+		logger::warn("Could not register the BottledShaders Papyrus functions");
 
 	globals::OnInit();
 	globals::ReInit();
