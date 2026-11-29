@@ -3511,20 +3511,11 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 	float characterLightFill = 0;
 #	if !defined(LANDSCAPE)
-	if ((Permutation::PixelShaderDescriptor & Permutation::LightingFlags::CharacterLight) && (CharacterLightParams.x + CharacterLightParams.y) > 0) {
-		characterLightFill = 0.5 * saturate(dot(viewDirection, worldNormal.xyz));
-#		if defined(DEFERRED)
-		if (SharedData::ssgiSettings.ReplaceAmbient == 0 || inReflection)
-#		else
-		if (!forwardSSGIAmbient)
-#		endif
-		{
-			float3 charLightAmbient = directionalAmbientColor;
-#		if defined(SKYLIGHTING)
-			charLightAmbient *= skylightingDiffuse;
-#		endif
-			diffuseColor += charLightAmbient * characterLightFill;
-		}
+	if ((Permutation::PixelShaderDescriptor & Permutation::LightingFlags::CharacterLight) && (CharacterLightParams.x + CharacterLightParams.y) > 0 && CharacterLightParams.z > 0) {
+		float secondaryWeight = saturate(CharacterLightParams.y / max(CharacterLightParams.x, EPSILON_DIVISION));
+		float groundFacing = saturate(dot(float2(0.164398998, -0.986393988), worldNormal.yz));
+		characterLightFill = 0.5 * min(CharacterLightParams.z, 3.0) * (saturate(dot(viewDirection, worldNormal.xyz)) + secondaryWeight * groundFacing);
+		directionalAmbientColor *= 1.0 + characterLightFill;
 	}
 #	endif
 
