@@ -2575,6 +2575,28 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 #	endif  // defined (ENVMAP) || defined (MULTI_LAYER_PARALLAX) || defined(EYE)
 
+	{
+		const float specularAAKernel = GetSpecularAAKernel(ddx(worldNormal.xyz), ddy(worldNormal.xyz));
+		bool specularAA = true;
+#	if defined(TRUE_PBR)
+		specularAA = !foliageNormals;
+#	endif
+#	if defined(CS_SKIN_SHADING)
+		specularAA = specularAA && !skinEnabled;
+#	endif
+#	if defined(CS_HAIR_SHADING)
+		specularAA = specularAA && !SharedData::hairSpecularSettings.Enabled;
+#	endif
+		if (specularAA) {
+			material.Roughness = FilterSpecularRoughness(material.Roughness, specularAAKernel);
+#	if defined(TRUE_PBR)
+			material.CoatRoughness = FilterSpecularRoughness(material.CoatRoughness, specularAAKernel);
+#	else
+			material.Shininess = FilterSpecularShininess(material.Shininess, specularAAKernel);
+#	endif
+		}
+	}
+
 	float porosity = 1.0;
 
 #	if defined(SKYLIGHTING)
