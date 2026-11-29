@@ -187,7 +187,10 @@ VolumetricLighting::TextureSize& VolumetricLighting::FetchCurrentSizeInUnits(con
 void VolumetricLighting::ApplyIfChanged(const Settings& previous)
 {
 	// Before the first EarlyPrepass the game addresses aren't ready; that pass applies the settings itself
-	if (initialised && settings != previous)
+	const auto setupFields = [](const Settings& s) {
+		return std::tie(s.ExteriorEnabled, s.ExteriorQuality, s.ExteriorCustomSize, s.InteriorEnabled, s.InteriorQuality, s.InteriorCustomSize);
+	};
+	if (initialised && setupFields(settings) != setupFields(previous))
 		SetupVL();
 }
 
