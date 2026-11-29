@@ -29,6 +29,11 @@
 
 #include "Hooks.h"
 
+namespace
+{
+	constexpr UINT FORWARD_SSGI_SLOT = 75;
+}
+
 struct DepthStates
 {
 	ID3D11DepthStencilState* a[6][40];
@@ -276,6 +281,10 @@ void Deferred::PrepassPasses()
 void Deferred::StartDeferred()
 {
 	sceneDepthFinal = false;
+	{
+		ID3D11ShaderResourceView* nullSRV = nullptr;
+		globals::d3d::context->PSSetShaderResources(FORWARD_SSGI_SLOT, 1, &nullSRV);
+	}
 	if (!globals::state->inWorld)
 		return;
 	globals::state->UpdateSharedData(true, false);
@@ -504,6 +513,11 @@ void Deferred::DeferredPasses()
 		context->CSSetSamplers(0, ARRAYSIZE(samplers), samplers);
 
 		context->CSSetShader(nullptr, nullptr, 0);
+	}
+
+	{
+		ID3D11ShaderResourceView* forwardSSGI = ssgi.loaded && ssgi.GetCommonBufferData().ReplaceAmbient ? ssgiOutput : nullptr;
+		context->PSSetShaderResources(FORWARD_SSGI_SLOT, 1, &forwardSSGI);
 	}
 
 	if (dynamicCubemaps.loaded)
