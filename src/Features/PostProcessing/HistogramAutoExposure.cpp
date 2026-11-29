@@ -317,6 +317,7 @@ void HistogramAutoExposure::LoadSettings(json& o_json)
 {
 	settings = o_json;
 	const Settings defaults{};
+	settings.InteriorBrightening = Util::ClampFinite(settings.InteriorBrightening, defaults.InteriorBrightening, 0.f, 5.f);
 	settings.BrightSceneCompression = Util::ClampFinite(settings.BrightSceneCompression, defaults.BrightSceneCompression, 0.f, 1.f);
 	settings.BrightSceneKneeEV = Util::ClampFinite(settings.BrightSceneKneeEV, defaults.BrightSceneKneeEV, kMinBrightSceneKneeEV, kMaxBrightSceneKneeEV);
 	settings.BrightSurfaceCompensation = Util::ClampFinite(settings.BrightSurfaceCompensation, defaults.BrightSurfaceCompensation, 0.f, 1.f);
