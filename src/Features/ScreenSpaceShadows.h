@@ -32,7 +32,7 @@ public:
 		uint Enable = 1;
 		uint SampleCount = 1;
 		float MaxRayLength = 24.0f;
-		uint FilterShadowMask = 0;
+		uint FilterShadowMask = 1;
 		uint Denoise = 1;
 	};
 

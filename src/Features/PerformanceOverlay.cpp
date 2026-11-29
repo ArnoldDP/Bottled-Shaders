@@ -315,10 +315,12 @@ void PerformanceOverlay::SaveSettings(json& j)
 {
 	// Persist all overlay settings to JSON
 	j = this->settings;  // uses NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT
+	j.erase("ShowInOverlay");
 }
 
 void PerformanceOverlay::LoadSettings(json& j)
 {
+	const bool shown = this->settings.ShowInOverlay;
 	try {
 		// Load all settings from JSON (missing fields use defaults)
 		this->settings = j.get<PerformanceOverlay::Settings>();
@@ -326,6 +328,7 @@ void PerformanceOverlay::LoadSettings(json& j)
 		// Fallback to defaults if JSON is invalid
 		this->settings = PerformanceOverlay::Settings{};
 	}
+	this->settings.ShowInOverlay = shown;
 	this->settings.FrameHistorySize = std::clamp(this->settings.FrameHistorySize, Settings::kMinFrameHistorySize, Settings::kMaxFrameHistorySize);
 	this->settings.UpdateInterval = std::isfinite(this->settings.UpdateInterval) ? std::clamp(this->settings.UpdateInterval, 0.001f, Settings::kMaxUpdateInterval) : Settings{}.UpdateInterval;
 	// Hand-edited configs: drop empty and repeated groups
