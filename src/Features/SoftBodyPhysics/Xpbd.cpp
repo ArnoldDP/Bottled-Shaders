@@ -35,8 +35,9 @@ namespace SOMBody::Xpbd
 			float         pad;
 			float         coreFrame[kMaxParts * 3][4];  // per part: its rigid core's frame (the chest's rotation, rows), pivot in w
 			float         core[kMaxParts][4];       // per part: its rigid core (PartMaterial::core)
+			float         core2[kMaxParts][4];      // per part: push share, cone (radians), unused, unused
 		};
-		static_assert(sizeof(FrameConstants) == 48 + kMaxParts * 4 * 16);
+		static_assert(sizeof(FrameConstants) == 48 + kMaxParts * 5 * 16);
 
 		struct CapsuleConstants
 		{
@@ -633,7 +634,7 @@ namespace SOMBody::Xpbd
 		if (FAILED(a_ctx->Map(frame, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
 			return false;
 		const float          scale = std::isfinite(a_scale) && a_scale > 0.05f ? a_scale : 1.0f;
-		FrameConstants fc{ h, dt, reset ? 1u : 0u, coarsePoints, { 0.0f, 0.0f, -kGravity, 0.0f }, scale, substeps, finePoints, 0.0f, {}, {} };
+		FrameConstants fc{ h, dt, reset ? 1u : 0u, coarsePoints, { 0.0f, 0.0f, -kGravity, 0.0f }, scale, substeps, finePoints, 0.0f, {}, {}, {} };
 		for (std::uint32_t k = 0; k < kMaxParts; ++k)
 			for (int r = 0; r < 3; ++r)
 				for (int j = 0; j < 4; ++j) {
@@ -642,6 +643,10 @@ namespace SOMBody::Xpbd
 				}
 		for (std::uint32_t k = 0; k < kMaxParts && k < a_parts.size(); ++k)
 			for (int j = 0; j < 4; ++j) fc.core[k][j] = std::isfinite(a_parts[k].core[j]) ? a_parts[k].core[j] : 0.0f;
+		for (std::uint32_t k = 0; k < kMaxParts && k < a_parts.size(); ++k) {
+			fc.core2[k][0] = std::isfinite(a_parts[k].corePush) ? std::clamp(a_parts[k].corePush, 0.0f, 3.0f) : 1.0f;
+			fc.core2[k][1] = std::isfinite(a_parts[k].coreCone) ? std::clamp(a_parts[k].coreCone, 0.1f, 3.0f) : 2.62f;
+		}
 		std::memcpy(m.pData, &fc, sizeof(fc));
 		a_ctx->Unmap(frame, 0);
 

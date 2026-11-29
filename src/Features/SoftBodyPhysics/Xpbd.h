@@ -33,6 +33,8 @@ namespace SOMBody::Xpbd
 		float firmness{ 0.0f };                    ///< how fast the part is drawn back to its own shape, turned and moved as it has (1/s)
 		float slideK{ 0.0f };                      ///< its base slides on the chest wall, held this stiffly (N/m per m^2 of wall; 0: pinned)
 		float coreFrame[3][4]{ { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } };  ///< its rigid core's frame: the chest's rotation (rows, world), pivot in w
+		float corePush{ 1.0f };   ///< how much of a push on its flesh goes on to its core
+		float coreCone{ 2.62f };  ///< the most its core swings when the part stands right out (radians; a flat one a tenth)
 		float core[4]{};  ///< its rigid core: on (1), spring back to the pose (w0^2, 1/s^2), damping (1/s), how firmly the flesh holds it (0-1)
 		bool  on{ false };                         ///< solved by XPBD
 	};

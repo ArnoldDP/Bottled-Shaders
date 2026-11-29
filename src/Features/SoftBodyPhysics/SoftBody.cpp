@@ -7,6 +7,7 @@
 #include "SoftBody.h"
 
 #include "Globals.h"
+#include "Utils/D3D.h"
 
 #include "Cage.h"
 #include "Modal.h"
@@ -140,6 +141,9 @@ namespace SoftBody
 			ID3D11Buffer*              vbase{ nullptr };     // each vertex's partition's start in the palette (several partitions)
 			ID3D11ShaderResourceView*  vbaseView{ nullptr };
 			ID3D11UnorderedAccessView* drawnView{ nullptr };
+			ID3D11Buffer*              prev{ nullptr };      // last update's drawn vertices behind a 16-byte header (stride, valid): the lit VS's previous position
+			ID3D11ShaderResourceView*  prevView{ nullptr };
+			bool                       prevValid{ false };
 			ID3D11Buffer*              skinD{ nullptr };      // per vertex: the cage's displacement as embedded, then smoothed over the skin (3 float4)
 			ID3D11UnorderedAccessView* skinDView{ nullptr };
 			ID3D11Buffer*              ring{ nullptr };      // each vertex's triangles (its two other corners, wound), behind count + 1 offsets
@@ -748,7 +752,7 @@ namespace SoftBody
 			"		else d = cageOff(e);\n"
 			"		if (nc.w & 16) d = 0;\n"
 			"		else if (e.blend > 0 && canal(cageParts[cagePtPart[e.idx[0]]].w) && tightAt() < nc.x) { if (!(nc.w & 0x100000)) { float3 side = float3(r0.x, r1.x, r2.x); float ls = length(side); float ax = abs(p.x); float f = clamp(p.x / 0.8, -1, 1) * (1 - smoothstep(2.0, 3.5, ax)); if (ls > 1e-4 && abs(f) > 1e-3) { float3 x = world + d; float gs = 1e9; [loop] for (uint k = tightAt(); k < nc.x; ++k) { float3 ab = cb[k].xyz - ca[k].xyz; float t = saturate(dot(x - ca[k].xyz, ab) / max(dot(ab, ab), 1e-6)); gs = min(gs, length(x - ca[k].xyz - ab * t) - lerp(abs(ca[k].w), abs(cb[k].w), t)); } float near_ = 1 - smoothstep(0.5, 3.5, gs); d += side / ls * (0.45 * f * near_ * e.blend); } } }\n"  // (smoothed: the parting went in before the smoothing)
-			"		else if (arm <= 0.05 && !(nc.w & 4)) { if (e.blend > 0 && !(nc.w & 64)) { uint bp = cageParts[cagePtPart[e.idx[0]]].w; if (!canal(bp)) { float3 wn = world - cageState[bp * 4 + 2].xyz; float lwn = length(wn); if (lwn > 1e-3) gN = wn / lwn; } } float3 pd = pushS(world + d), px = push(world + d); float3 ad = lerp(pd + bulge(world + d, pd), px, 0.35 * saturate(cov)); float la = length(ad), ld = length(d); if (la > 1e-4 && ld > 1e-4) ad *= lerp(1, saturate(4 * dot(ad, d) / (la * ld) + 1), saturate((ld - 0.3) / 0.5)); d += ad; if (nc.z > 0 && e.blend > 0) { float dent = dot(gN, gN) > 0.5 ? max(-dot(ad, gN), 0) + dot(lost, gN) : length(ad); if (abs(dent) > 1e-4) { uint part = cagePtPart[e.idx[0]]; InterlockedAdd(cageGas[part * 4], int(dent * e.blend / cov * asfloat(cageParts[part].z) * 4096)); if (e.blend2 > 0) { part = cagePtPart[e.idx2[0]]; InterlockedAdd(cageGas[part * 4], int(dent * e.blend2 / cov * asfloat(cageParts[part].z) * 4096)); } } } }\n"  // the skin itself kept out of the hand (finer than the cage)
+			"		else if (arm <= 0.05 && !(nc.w & 4)) { if (e.blend > 0 && !(nc.w & 64)) { uint bp = cageParts[cagePtPart[e.idx[0]]].w; if (!canal(bp)) { float3 wn = world - cageState[bp * 4 + 2].xyz; float lwn = length(wn); if (lwn > 1e-3) gN = wn / lwn; } } float3 pd = pushS(world + d), px = push(world + d); float3 ad = lerp(pd + bulge(world + d, pd), px, 0.35 * saturate(cov)); if (e.blend > 0 && cageWorld[e.idx[0]].w > 1.5) ad *= 0.35; float la = length(ad), ld = length(d); if (la > 1e-4 && ld > 1e-4) ad *= lerp(1, saturate(4 * dot(ad, d) / (la * ld) + 1), saturate((ld - 0.3) / 0.5)); d += ad; if (nc.z > 0 && e.blend > 0) { float dent = dot(gN, gN) > 0.5 ? max(-dot(ad, gN), 0) + dot(lost, gN) : length(ad); if (abs(dent) > 1e-4) { uint part = cagePtPart[e.idx[0]]; InterlockedAdd(cageGas[part * 4], int(dent * e.blend / cov * asfloat(cageParts[part].z) * 4096)); if (e.blend2 > 0) { part = cagePtPart[e.idx2[0]]; InterlockedAdd(cageGas[part * 4], int(dent * e.blend2 / cov * asfloat(cageParts[part].z) * 4096)); } } } }\n"  // the skin itself kept out of the hand (finer than the cage)
 			"	} else d = push(world);\n"
 			"	if (dot(d, d) < 1e-8) return;\n"
 			"	float3x3 m = float3x3(r0.xyz, r1.xyz, r2.xyz);\n"
@@ -924,7 +928,7 @@ namespace SoftBody
 			s.xpbd.Release();
 			Drop(s.cageModalView), Drop(s.cageModal), Drop(s.modalQView), Drop(s.modalQ), s.modal.clear(), s.modalState.clear(), s.modalFrame.clear();
 			if (s.buildStop) s.buildStop->store(true), s.buildStop.reset();  // a build still running for it is no use now
-			Drop(s.cagePtPartView), Drop(s.cagePtPart), Drop(s.cagePartsView), Drop(s.cageParts), Drop(s.cageSumsView), Drop(s.cageSums), Drop(s.cageGasView), Drop(s.cageGas), Drop(s.tetCorrView), Drop(s.tetCorr), Drop(s.cageTetView), Drop(s.cageTet), Drop(s.cagePtTetView), Drop(s.cagePtTet), Drop(s.vbaseView), Drop(s.vbase), Drop(s.drawnView), Drop(s.skinDView), Drop(s.skinD), Drop(s.baseView), Drop(s.bonesView), Drop(s.ringView), Drop(s.staging), Drop(s.cagePtsView), Drop(s.cageEmbedView), Drop(s.cageGridView), Drop(s.cageGrid), Drop(s.cageGridPtsView), Drop(s.cageGridPts), Drop(s.cageSkinView), Drop(s.cageWorldView), Drop(s.cageSkin), Drop(s.cageWorld), Drop(s.cageStateView), Drop(s.cageState), Drop(s.cageNbrView), Drop(s.cageNbr), Drop(s.dbg), Drop(s.cagePts), Drop(s.cageEmbed), Drop(s.drawn), Drop(s.base), Drop(s.bones), Drop(s.ring), Drop(s.original);
+			Drop(s.cagePtPartView), Drop(s.cagePtPart), Drop(s.cagePartsView), Drop(s.cageParts), Drop(s.cageSumsView), Drop(s.cageSums), Drop(s.cageGasView), Drop(s.cageGas), Drop(s.tetCorrView), Drop(s.tetCorr), Drop(s.cageTetView), Drop(s.cageTet), Drop(s.cagePtTetView), Drop(s.cagePtTet), Drop(s.vbaseView), Drop(s.vbase), Drop(s.drawnView), Drop(s.prevView), Drop(s.prev), Drop(s.skinDView), Drop(s.skinD), Drop(s.baseView), Drop(s.bonesView), Drop(s.ringView), Drop(s.staging), Drop(s.cagePtsView), Drop(s.cageEmbedView), Drop(s.cageGridView), Drop(s.cageGrid), Drop(s.cageGridPtsView), Drop(s.cageGridPts), Drop(s.cageSkinView), Drop(s.cageWorldView), Drop(s.cageSkin), Drop(s.cageWorld), Drop(s.cageStateView), Drop(s.cageState), Drop(s.cageNbrView), Drop(s.cageNbr), Drop(s.dbg), Drop(s.cagePts), Drop(s.cageEmbed), Drop(s.drawn), Drop(s.base), Drop(s.bones), Drop(s.ring), Drop(s.original);
 		}
 
 		void Restore(SwapState& a_sw, bool a_live)
@@ -1221,6 +1225,18 @@ namespace SoftBody
 				s.slot = nullptr;
 				Release(s, false);
 				return false;
+			}
+			{  // last frame's vertices for motion vectors (Lighting.hlsl SKINNED): the deformation moves the skin, not only the bones
+				D3D11_BUFFER_DESC pd{ od.ByteWidth + 16, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
+				dev->CreateBuffer(&pd, nullptr, &s.prev);
+				if (s.prev) {
+					Util::SetResourceName(s.prev, "SoftBodyPhysics::Previous Vertices");
+					D3D11_SHADER_RESOURCE_VIEW_DESC v{};
+					v.Format = DXGI_FORMAT_R32_TYPELESS, v.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+					v.BufferEx = { 0, (od.ByteWidth + 16) / 4, D3D11_BUFFEREX_SRV_FLAG_RAW };
+					dev->CreateShaderResourceView(s.prev, &v, &s.prevView);
+				}
+				s.prevValid = false;
 			}
 			// filled before the shape draws from it
 			Context()->CopyResource(s.base, orig);
@@ -1909,9 +1925,9 @@ namespace SoftBody
 				// 1/sqrt(w) as fast, and sags w times as far (its static correction too); exact for a linear part
 				const auto& bone = s.partBone[mp.part];
 				const auto& cfg = SOMBody::Config::Get();
-				const bool  butt = bone.find("Butt") != std::string::npos, belly = bone == "NPC Belly";
-				const float weight = mp.nonlinear ? 1.0f : std::max(butt ? cfg.buttWeight : belly ? cfg.bellyWeight : 1.0f, 0.05f);
-				const float damp = butt ? cfg.buttDamping : belly ? cfg.bellyDamping : 1.0f;
+				const bool  butt = bone.find("Butt") != std::string::npos, belly = bone == "NPC Belly", breast = bone.find("Breast") != std::string::npos;
+				const float weight = mp.nonlinear ? 1.0f : std::max(butt ? cfg.buttWeight : belly ? cfg.bellyWeight : breast ? cfg.breastWeight : 1.0f, 0.05f);
+				const float damp = butt ? cfg.buttDamping : belly ? cfg.bellyDamping : breast ? cfg.breastDamping : 1.0f;
 				// a hyper part's shape with the pose's gravity: the pose's gravity in the skin's axes, eased over 0.1 s (the shapes are where
 				// the flesh settles; the modes carry the swing on the way), then each axis's shape by its share squared (the shares sum to 1;
 				// standing, -z, is the mesh itself)
@@ -3221,6 +3237,16 @@ namespace SoftBody
 				std::memcpy(m.pData, &p, sizeof(p));
 				ctx->Unmap(g_params, 0);
 			}
+			if (s.prev && s.drawn) {  // what was drawn last, kept before it's rewritten (the header marks it filled after the first copy)
+				const D3D11_BOX all{ 0, 0, 0, s.count * s.stride, 1, 1 };
+				ctx->CopySubresourceRegion(s.prev, 0, 16, 0, 0, s.drawn, 0, &all);
+				if (!s.prevValid) {
+					const std::uint32_t head[4]{ s.stride, 1, s.count, 0 };
+					const D3D11_BOX     hb{ 0, 0, 0, 16, 1, 1 };
+					ctx->UpdateSubresource(s.prev, 0, &hb, head, 0, 0);
+					s.prevValid = true;
+				}
+			}
 			ID3D11ShaderResourceView*  srv[16]{ s.baseView, s.bonesView, s.ringView, s.cagePtsView, s.cageEmbedView, s.cageSkinView, s.cageNbrView, s.vbaseView, s.cageTetView, s.cagePtTetView, s.cagePtPartView, s.cagePartsView, s.cageGridView, s.cageGridPtsView, s.cageModalView, s.modalQView };
 			ID3D11UnorderedAccessView* uav[7]{ s.drawnView, s.cageWorldView, s.cageStateView, s.cageSumsView, s.cageGasView, s.skinDView, s.tetCorrView };
 			ctx->CSSetConstantBuffers(0, 1, &g_params);
@@ -3258,11 +3284,11 @@ namespace SoftBody
 					std::vector<SOMBody::Xpbd::PartMaterial> mats(s.partName.size());
 					for (std::size_t k = 0; k < mats.size(); ++k) {
 						const auto& nm = s.partName[k];
-						const bool  butt = nm == "L butt" || nm == "R butt", belly = nm == "belly";
+						const bool  butt = nm == "L butt" || nm == "R butt", belly = nm == "belly", breast = nm == "L breast" || nm == "R breast";
 						float       omega = 0.0f;
 						for (const auto& mp : s.modal)
 							if (mp.part == k && !mp.w.empty()) omega = mp.w[0];
-						mats[k] = SOMBody::Xpbd::MaterialFor(nm, butt ? cfgNow.buttWeight : belly ? cfgNow.bellyWeight : 1.0f, butt ? cfgNow.buttDamping : belly ? cfgNow.bellyDamping : 1.0f, omega, cfgNow.jolt, cfgNow.travel, cfgNow.firmness);
+						mats[k] = SOMBody::Xpbd::MaterialFor(nm, butt ? cfgNow.buttWeight : belly ? cfgNow.bellyWeight : breast ? cfgNow.breastWeight : 1.0f, butt ? cfgNow.buttDamping : belly ? cfgNow.bellyDamping : breast ? cfgNow.breastDamping : 1.0f, omega, cfgNow.jolt, cfgNow.travel, cfgNow.firmness);
 					}
 					// the colliders: everyone's hands, limbs and heads as the main shader has them, the body's own arms, then its chest (a
 					// breast rolled up lands on it)
@@ -3283,9 +3309,11 @@ namespace SoftBody
 							for (int j = 0; j < 3; ++j) mats[pi].coreFrame[r][j] = s.swing[side].world[r][j];
 							mats[pi].coreFrame[r][3] = s.swing[side].pivot[r];
 						}
-						// the core swings back to the pose at 1.3 Hz, 0.6 of critical; the deep flesh holds it at 0.01 a substep
-						constexpr float kCoreHz = 1.3f, kCoreZeta = 0.6f, kCoreHold = 0.01f;
-						const float     w0 = 2.0f * std::numbers::pi_v<float> * kCoreHz;
+						// the core swings back to the pose as the menu says, 0.6 of critical; the deep flesh holds it at 0.01 a substep
+						constexpr float kCoreZeta = 0.6f, kCoreHold = 0.01f;
+						const float     w0 = 2.0f * std::numbers::pi_v<float> * std::clamp(cfgNow.coreReturn, 0.5f, 4.0f);
+						mats[pi].corePush = cfgNow.corePush;
+						mats[pi].coreCone = std::clamp(cfgNow.coreSwing, 30.0f, 170.0f) * std::numbers::pi_v<float> / 180.0f;
 						mats[pi].core[0] = 1.0f, mats[pi].core[1] = w0 * w0, mats[pi].core[2] = 2.0f * kCoreZeta * w0, mats[pi].core[3] = kCoreHold;
 					}
 					xpbdRan = s.xpbd.Run(ctx, rawDt, mats, a_actor ? a_actor->GetScale() : 1.0f, ca, cb, capN, chestAt, std::min<std::uint32_t>(a_set.thinAt, a_caps.n), std::min<std::uint32_t>(a_set.tightAt, a_caps.n), cfgNow.grip);
@@ -3482,9 +3510,22 @@ namespace SoftBody
 		StartShaders();  // compiled now, in the background, so they are ready long before a body is taken up
 	}
 
+	// the lit VS's previous vertices (Lighting.hlsl, t121): a held shape's own for its draws, none for everyone else's
+	static constexpr UINT kPrevSlot = 121;
+	static bool          g_prevBound = false;  // render thread only
+	static void          BindPrev(ID3D11ShaderResourceView* a_view)
+	{
+		if (!a_view && !g_prevBound) return;
+		Context()->VSSetShaderResources(kPrevSlot, 1, &a_view);
+		g_prevBound = a_view != nullptr;
+	}
+
 	void BeforeDraw(RE::BSGeometry* a_geom)
 	{
-		if (!g_active) return;  // the common case, without the lock
+		if (!g_active) {  // the common case, without the lock
+			BindPrev(nullptr);
+			return;
+		}
 		std::scoped_lock l(g_lock);
 		for (auto& h : g_held)
 			for (auto& s : h->sw.shapes) {
@@ -3512,8 +3553,10 @@ namespace SoftBody
 				}
 				// this body's own copy, for this draw (see SlotUse)
 				if (s.slot && s.drawn) Point(s.slot, s.drawn);
+				BindPrev(s.prevValid ? s.prevView : nullptr);
 				return;
 			}
+		BindPrev(nullptr);
 		// not a held shape. If it draws through a slot a held body uses (another actor on the same mesh), it gets the game's buffer
 		if (g_slots.empty()) return;
 		auto* skin = a_geom->GetGeometryRuntimeData().skinInstance.get();

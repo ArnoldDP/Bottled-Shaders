@@ -29,6 +29,7 @@ cbuffer XFrame : register(b2)
 	float pad;
 	float4 coreFrame[48];  // per part, 3 rows: its rigid core's frame (the chest's rotation, world), pivot in w
 	float4 core[16];   // per part: its rigid core: x on, y spring back to the pose (w0^2), z damping (1/s), w how firmly the flesh holds it
+	float4 core2[16];  // and: x how much of a push on the flesh goes on to it, y its cone for a part that stands right out (radians)
 };
 
 // the colliders (hands, limbs, heads, shafts near the body), now and last frame: the substeps sweep from one to the other
@@ -67,6 +68,7 @@ struct FineEmbed
 
 StructuredBuffer<float4> cagePts : register(t3);  // rest position (skin space), w = depth
 StructuredBuffer<uint> cagePtPart : register(t10);
+StructuredBuffer<uint> cageNbr : register(t6);     // the fine cage's lattice neighbours, 20 per point (0xFFFFFFFF: none)
 StructuredBuffer<CoarsePoint> cPts : register(t16);
 StructuredBuffer<float4> xParts : register(t17);  // per part: (mu, lambda, skin mu, damping), (density, on, skin lambda, gravity scale), (jolt threshold units/s^2, travel units, firmness 1/s, 0)
 StructuredBuffer<CoarseTet> cTets : register(t18);
@@ -94,6 +96,8 @@ static const float kUnsettle = 10.0;     // 1/s: and how fast it forgets one tha
 static const float kChestSkin = 0.5;      // the body's own chest pushes only points nearer the skin than this (the rest lies on it)
 static const float kHandWide = 0.75;      // game units: hands and fingers push the core this much wider than they are (the lattice
                                          // can't miss them, and a hand carries the breast as a palm would)
+static const float kSpread = 0.5;         // the share of a contact's push evened out over the point's neighbours each substep: a
+                                         // finger presses a soft dimple, not a crater of single points
 static const float kSettleMax = 6.0;     // game units: at most this much is ever taken as resting there; deeper always pushes
 static const float kPinch = 0.5;         // pushes this much at odds (|sum of ways| / sum of weights) hold the point in a pinch: eased
 static const float kInward = 0.5;        // the share of a push into the part (toward its centre) that it takes: the rest of the body is behind
@@ -563,7 +567,8 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 	const bool     hasCore = part < 16 && coreP.x > 0 && turns;
 	const float3x3 chest = float3x3(coreFrame[part * 3].xyz, coreFrame[part * 3 + 1].xyz, coreFrame[part * 3 + 2].xyz);
 	const float3   pivot = float3(coreFrame[part * 3].w, coreFrame[part * 3 + 1].w, coreFrame[part * 3 + 2].w);
-	const float    cone = lerp(0.26, 2.62, saturate((standOut - 0.12) / 0.3));  // 15 deg flat to 150 deg full (radians)
+	const float4   coreQ = core2[min(part, 15u)];
+	const float    cone = lerp(0.1, 1.0, saturate((standOut - 0.12) / 0.3)) * coreQ.y;  // a tenth of it flat, all of it full
 	float4 q = float4(0, 0, 0, 1);
 	float3 spin = 0;
 	float3x3 inertiaInv = 0;
@@ -634,8 +639,10 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 		for (uint k3 = t; k3 < n; k3 += kGroup) {
 			const uint i = first + k3;
 			float4 u = xState[i * 5 + 1];
-			if (!(u.w > 0))
+			if (!(u.w > 0)) {
+				xState[i * 5 + 4].xyz = 0;  // this substep's push (for the spreading below): none
 				continue;
+			}
 			float3 o = gO[k3];
 			const float4 st4 = xState[i * 5 + 4];
 			const float3 start = st4.xyz;
@@ -689,15 +696,16 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 			// toward the end of its travel the swing is damped ever more: it sinks into the limit and settles rather than rebounding
 			const float lim = reach * travel, endF = lim > 0 ? saturate((stray - 0.4 * lim) / (0.6 * lim)) : 0;
 			u.xyz = (o - start) / h * damp * exp(-kEndDamp * endF * endF * h) * (cp.depth > kPinned ? exp(-30 * h) : 1.0);  // the base's slide is heavily damped
-			float3 cn = 0, cv = 0;
+			float3 cn = 0, cv = 0, pushed = 0;
 			if (capInfo.x > 0) {
 				const float3 pre = o;
 				float3       wide = 0;
 				o = Contact(i, o, start, f0, f1, normalize(centre - xState[i * 5 + 2].xyz + 1e-6), cn, cv, wide);
+				pushed = o - pre;
 				// flesh pressed is backed by the breast behind it (tissue gives little under compression, much to a shake): the push
 				// goes on to the core as the momentum it gave the point, so a hand carries the whole breast
 				if (share > 0)
-					coreTurn += mul(coreInvW, cross(a + o - pivot, (o - pre + wide) / u.w)) * share;
+					coreTurn += mul(coreInvW, cross(a + o - pivot, (o - pre + wide) / u.w)) * share * coreQ.x;
 			}
 			o = Flesh(i, asuint(st4.w), o, f1, cn, cv);
 			// against what it touches it keeps no speed into it (going away, it's free): it moves with the surface pushing it
@@ -713,8 +721,34 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 			}
 			gO[k3] = o;
 			xState[i * 5 + 1] = u;
+			xState[i * 5 + 4].xyz = pushed;  // the substep's start isn't needed past here: it holds the push for the spreading
 		}
 		GroupMemoryBarrierWithGroupSync();
+		// the pushes spread: each point moves toward its neighbours' mean push by kSpread (one Jacobi sweep over the lattice). Only where
+		// the part is simulated on its own fine cage (a coarse point that is a fine one), whose neighbours the main shader lists
+		{
+			for (uint k6 = t; k6 < n; k6 += kGroup) {
+				const uint        i = first + k6;
+				const CoarsePoint cp = cPts[i];
+				if (!(xState[i * 5 + 1].w > 0) || cp.w.x < 0.999)
+					continue;
+				float3 sum = 0;
+				float  cnt = 0;
+				[loop] for (uint kn = 0; kn < 20; ++kn) {
+					const uint j = cageNbr[cp.fine.x * 20 + kn];
+					if (j == 0xFFFFFFFF || j >= fine)
+						break;
+					const uint ci = fEmbed[j].c.x;
+					if (ci < first || ci >= first + n)
+						continue;
+					sum += xState[ci * 5 + 4].xyz;
+					cnt += 1;
+				}
+				if (cnt > 0)
+					gO[k6] += kSpread * (sum / cnt - xState[i * 5 + 4].xyz);
+			}
+			GroupMemoryBarrierWithGroupSync();
+		}
 		if (hasCore) {
 			const float3 dTurn = ReduceSum(t, float4(coreTurn, 0)).xyz;
 			if (!Bad(dTurn))

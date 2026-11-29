@@ -126,6 +126,12 @@ cbuffer PerTechnique : register(b0)
 	float4 FogFarColor : packoffset(c3);
 };
 
+#	if defined(SKINNED)
+// Soft Body Physics: a deformed shape's vertices as drawn last frame, behind a header (stride, valid). Bound only for those
+// shapes' draws; unbound reads as size 0, so every other skinned draw keeps its own previous position
+ByteAddressBuffer SoftBodyPrevVertices : register(t121);
+#	endif
+
 cbuffer PerMaterial : register(b1)
 {
 	float4 LeftEyeCenter : packoffset(c0);
@@ -169,9 +175,9 @@ float2 GetTreeShiftVector(float4 position, float4 color)
 #	endif  // TREE_ANIM
 
 #	if defined(FUR_SHELLS)
-VS_OUTPUT main(VS_INPUT input, uint instanceID : SV_InstanceID)
+VS_OUTPUT main(VS_INPUT input, uint instanceID : SV_InstanceID, uint vertexID : SV_VertexID)
 #	else
-VS_OUTPUT main(VS_INPUT input)
+VS_OUTPUT main(VS_INPUT input, uint vertexID : SV_VertexID)
 #	endif
 {
 	VS_OUTPUT vsout;
@@ -210,8 +216,19 @@ VS_OUTPUT main(VS_INPUT input)
 
 	float3x4 previousWorldMatrix =
 		Skinned::GetBoneTransformMatrix(PreviousBones, actualIndices, PreviousBonesPivot, input.BoneWeights);
+	precise float4 previousSkinPosition = inputPosition;
+	{
+		uint prevSize;
+		SoftBodyPrevVertices.GetDimensions(prevSize);
+		if (prevSize >= 16) {
+			const uint2 prevHead = SoftBodyPrevVertices.Load2(0);
+			const uint  prevAt = 16 + vertexID * prevHead.x;
+			if (prevHead.y == 1 && prevAt + 12 <= prevSize)
+				previousSkinPosition.xyz = asfloat(SoftBodyPrevVertices.Load3(prevAt)) + (inputPosition.xyz - input.Position.xyz);  // with what was added to this frame's (fur)
+		}
+	}
 	precise float4 previousWorldPosition =
-		float4(mul(inputPosition, transpose(previousWorldMatrix)), 1);
+		float4(mul(previousSkinPosition, transpose(previousWorldMatrix)), 1);
 
 	float3x4 worldMatrix = Skinned::GetBoneTransformMatrix(Bones, actualIndices, BonesPivot, input.BoneWeights);
 	precise float4 worldPosition = float4(mul(inputPosition, transpose(worldMatrix)), 1);

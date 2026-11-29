@@ -40,10 +40,15 @@ struct SoftBodyPhysics : public Feature
 		int Solver = 0;              ///< 0: the modal solver; 1: XPBD (experimental, for comparison).
 		float Jolt = 1.5f;           ///< XPBD: body acceleration (m/s^2) the flesh ignores, so walking stays calm.
 		float Travel = 8.0f;         ///< XPBD: how far the flesh may move from its pose (cm, soft limit).
+		float CorePush = 1.0f;       ///< XPBD: how much of a push on a breast's flesh carries the whole breast (x).
+		float CoreSwing = 150.0f;    ///< XPBD: the most a full breast swings from its pose when pushed (degrees).
+		float CoreReturn = 1.3f;     ///< XPBD: how fast a pushed breast swings back to its pose (Hz).
 		float Firmness = 15.0f;      ///< XPBD: how much a part keeps its shape as a whole, so a push moves it rather than dents it (1/s).
 		float Grip = 0.1f;           ///< XPBD contact friction: how much the flesh is carried along by what presses it.
 		int MaxBodies = 4;           ///< Bodies simulated at once: the player first, then nearest.
 		float Range = 1500.0f;       ///< Game units from the camera within which a body is taken up.
+		float BreastWeight = 1.0f;   ///< Against the breasts' measured tissue.
+		float BreastDamping = 1.0f;
 		float ButtWeight = 1.0f;     ///< Against the measured tissue; heavier swings slower and further.
 		float ButtDamping = 1.0f;
 		float BellyWeight = 1.0f;

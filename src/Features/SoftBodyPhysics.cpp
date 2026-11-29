@@ -16,8 +16,13 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	Jolt,
 	Travel,
 	Firmness,
+	CorePush,
+	CoreSwing,
+	CoreReturn,
 	MaxBodies,
 	Range,
+	BreastWeight,
+	BreastDamping,
 	ButtWeight,
 	ButtDamping,
 	BellyWeight,
@@ -38,7 +43,12 @@ void SoftBodyPhysics::Apply()
 	settings.Jolt = std::clamp(finite(settings.Jolt, 1.5f), 0.0f, 10.0f);
 	settings.Travel = std::clamp(finite(settings.Travel, 8.0f), 2.0f, 20.0f);
 	settings.Firmness = std::clamp(finite(settings.Firmness, 15.0f), 0.0f, 60.0f);
+	settings.CorePush = std::clamp(finite(settings.CorePush, 1.0f), 0.0f, 3.0f);
+	settings.CoreSwing = std::clamp(finite(settings.CoreSwing, 150.0f), 30.0f, 170.0f);
+	settings.CoreReturn = std::clamp(finite(settings.CoreReturn, 1.3f), 0.5f, 4.0f);
 	settings.Range = std::clamp(finite(settings.Range, 1500.0f), 300.0f, 5000.0f);
+	settings.BreastWeight = std::clamp(finite(settings.BreastWeight, 1.0f), 0.25f, 4.0f);
+	settings.BreastDamping = std::clamp(finite(settings.BreastDamping, 1.0f), 0.25f, 4.0f);
 	settings.ButtWeight = std::clamp(finite(settings.ButtWeight, 1.0f), 0.25f, 4.0f);
 	settings.ButtDamping = std::clamp(finite(settings.ButtDamping, 1.0f), 0.25f, 4.0f);
 	settings.BellyWeight = std::clamp(finite(settings.BellyWeight, 1.0f), 0.25f, 4.0f);
@@ -52,8 +62,13 @@ void SoftBodyPhysics::Apply()
 	config.jolt = settings.Jolt;
 	config.travel = settings.Travel / 100.0f;
 	config.firmness = settings.Firmness;
+	config.corePush = settings.CorePush;
+	config.coreSwing = settings.CoreSwing;
+	config.coreReturn = settings.CoreReturn;
 	config.maxBodies = static_cast<float>(settings.MaxBodies);
 	config.range = settings.Range;
+	config.breastWeight = settings.BreastWeight;
+	config.breastDamping = settings.BreastDamping;
 	config.buttWeight = settings.ButtWeight;
 	config.buttDamping = settings.ButtDamping;
 	config.bellyWeight = settings.BellyWeight;
@@ -134,6 +149,11 @@ void SoftBodyPhysics::DrawSettings()
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("range_tooltip"), "Game units from the camera within which a body is taken up. A body is let go a quarter further out, so it does not flicker at the edge."));
 		}
+		ImGui::SeparatorText(T(TKEY("breasts"), "Breasts"));
+		ImGui::PushID("breasts");
+		changed |= ImGui::SliderFloat(T(TKEY("weight"), "Weight"), &settings.BreastWeight, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		changed |= ImGui::SliderFloat(T(TKEY("damping"), "Damping"), &settings.BreastDamping, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::PopID();
 		ImGui::SeparatorText(T(TKEY("butt"), "Butt"));
 		ImGui::PushID("butt");
 		changed |= ImGui::SliderFloat(T(TKEY("weight"), "Weight"), &settings.ButtWeight, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
@@ -144,7 +164,7 @@ void SoftBodyPhysics::DrawSettings()
 		changed |= ImGui::SliderFloat(T(TKEY("weight"), "Weight"), &settings.BellyWeight, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		changed |= ImGui::SliderFloat(T(TKEY("damping"), "Damping"), &settings.BellyDamping, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		ImGui::PopID();
-		Util::Text::WrappedSecondary("%s", T(TKEY("weight_help"), "Weight and damping are against measured tissue: 1 is as measured. Heavier flesh swings slower and further and sags more. Breasts take theirs from the mesh alone."));
+		Util::Text::WrappedSecondary("%s", T(TKEY("weight_help"), "Weight and damping are against measured tissue: 1 is as measured. Heavier flesh swings slower and further and sags more."));
 
 		ImGui::SeparatorText(T(TKEY("experimental"), "Experimental"));
 		changed |= ImGui::Checkbox(T(TKEY("contact"), "Hands and bodies press the flesh"), &settings.Contact);
@@ -172,6 +192,21 @@ void SoftBodyPhysics::DrawSettings()
 			changed |= ImGui::SliderFloat(T(TKEY("firmness"), "Firmness"), &settings.Firmness, 0.0f, 60.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
 			if (auto _tt = Util::HoverTooltipWrapper()) {
 				ImGui::Text("%s", T(TKEY("firmness_tooltip"), "XPBD only: how much each part keeps its own shape as a whole. Higher: a hand pushes the whole breast or cheek aside, and it jiggles less; lower: it dents and ripples more. 0 turns it off."));
+			}
+		}
+		{
+			auto xpbdCore = Util::DisableGuard(settings.Solver != 1 || !settings.Contact);
+			changed |= ImGui::SliderFloat(T(TKEY("core_push"), "Push strength"), &settings.CorePush, 0.0f, 3.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("core_push_tooltip"), "XPBD only: how much a hand or body pushing a breast carries the whole breast with it, rather than only denting it. 0: it only dents."));
+			}
+			changed |= ImGui::SliderFloat(T(TKEY("core_swing"), "Max swing"), &settings.CoreSwing, 30.0f, 170.0f, "%.0f deg", ImGuiSliderFlags_AlwaysClamp);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("core_swing_tooltip"), "XPBD only: how far a full breast can be swung from its pose by a push, up to nearly flipping over. Flatter breasts get less, down to a tenth of it."));
+			}
+			changed |= ImGui::SliderFloat(T(TKEY("core_return"), "Swing back"), &settings.CoreReturn, 0.5f, 4.0f, "%.1f Hz", ImGuiSliderFlags_AlwaysClamp);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("core_return_tooltip"), "XPBD only: how quickly a pushed breast swings back to its pose. Lower: it stays where it was pushed longer and swings back slowly."));
 			}
 		}
 		{
