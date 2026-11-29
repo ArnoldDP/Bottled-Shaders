@@ -652,6 +652,7 @@ namespace SOMBody::Xpbd
 			for (int j = 0; j < 4; ++j) fc.core[k][j] = std::isfinite(a_parts[k].core[j]) ? a_parts[k].core[j] : 0.0f;
 		for (std::uint32_t k = 0; k < kMaxParts && k < a_parts.size(); ++k) {
 			fc.core2[k][0] = std::isfinite(a_parts[k].corePush) ? std::clamp(a_parts[k].corePush, 0.0f, 3.0f) : 1.0f;
+			fc.core2[k][2] = a_parts[k].coreBase > 0.5f ? 1.0f : 0.0f;
 			fc.core2[k][1] = std::isfinite(a_parts[k].coreCone) ? std::clamp(a_parts[k].coreCone, 0.1f, 3.0f) : 2.62f;
 			for (int j = 0; j < 3; ++j) fc.pull[k][j] = std::isfinite(a_parts[k].pull[j]) ? std::clamp(a_parts[k].pull[j], -3.0f * kGravity, 3.0f * kGravity) : 0.0f;
 		}

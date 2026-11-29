@@ -115,9 +115,12 @@ namespace SoftBody
 	{
 		// the shapes drawn from our copy (the body and its vagina): each partition's buffer slot, the game's buffer,
 		// and ours, with the bones its vertices are skinned to
-		// SOMBody (taken as "3BA": one shape, its genitals and canal in it, on 3BA's bones), or a body that's its skin. 3BA's separate
-		// genital shapes (3BA_Vagina, 3BA_Anus) are left alone: drawn as the game draws them, no soft body run on them
+		// SOMBody (taken as "3BA": one shape, its genitals and canal in it, on 3BA's bones), or a body that's its skin. 3BA's and BHUNP's
+		// separate genital shapes ride the body's pelvis cage (ShareCage): drawn from our copy, moved by the body's solved flesh
 		constexpr const char* kShapes[] = { "3BA", "HIMBO - Body HP" };
+		// (the anus shapes not yet: they need a way in of their own first, and riding the vagina's canal tore them)
+		constexpr const char* kRiders[] = { "3BA_Vagina", "BaseShapeVagina", "BaseShapeCanal" };
+		inline bool           IsRider(std::string_view a_name) { return std::ranges::find(kRiders, a_name) != std::end(kRiders); }
 
 		struct Shape
 		{
@@ -184,13 +187,14 @@ namespace SoftBody
 			std::vector<std::string>   partName;  // per cage part: its name in the cage
 			SOMBody::Xpbd::Body        xpbd;      // the XPBD solver's state (Xpbd.h), used when the setting picks it
 			bool                       xpbdWas{ false };  // it ran last frame (a switch starts it from rest)
-			// XPBD's breast rigid cores, left and right: where each pivots (Breast01) and the frame it's kept in (the chest)
+			// XPBD's rigid cores (kCoreParts): the frame each is kept in (the chest for breasts, the pelvis below) and, for the breasts, where
+			// it pivots (Breast01; the others pivot on their base, found by the solver)
 			struct Swing
 			{
 				bool  on{ false };
 				float world[3][3]{ { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };  // the chest's rotation this frame (the core's frame)
 				float pivot[3]{};
-			} swing[2];
+			} swing[5];
 			std::uint64_t              popAt{ 0 };
 			std::uint64_t              popLogged{ 0 };
 			ID3D11Buffer*              cageSums{ nullptr };     // per part, fixed point, summed each frame: volume lost, centre (x, y, z)
@@ -463,8 +467,11 @@ namespace SoftBody
 			// dense middle within a hair of the shaft (the sheet), which only drawing it deep into the canal hid; the walls further in, and the
 			// vagina, keep the tight map (their walls on the shaft)
 			"	float op = cageGrid[bestL].z == 1 ? 1 - smoothstep(0.75, 2.0, entr) : 0;\n"
+			// the vulva at the vagina's entrance: its outer skin (the outer lips) parted by about the shaft's width, the inner (the inner lips, the walls)
+			// kept on the shaft by the tight map, the two joined smoothly between (one to one: the part fades slower than the distance grows, so nothing passes)
+			"	float opV = cageGrid[bestL].z == 1 ? 0 : (1 - smoothstep(0.75, 3.0, entr)) * smoothstep(R + 0.25, R + 1.75, l), partV = R * (1 - smoothstep(R + 1.0, R + 5.0, l));\n"
 			"	float tight = max(sqrt(l * l * l * l / (l * l + r0 * r0) + R * R) - l, 0) * (1 - smoothstep(R + 1.5, R + 3.5, l)), spread = R * (1 - smoothstep(0.0, R + 3.5, l));\n"
-			"	float3 ld = l > 1e-4 ? v / l * lerp(tight, spread, op) : 0;\n"
+			"	float3 ld = l > 1e-4 ? v / l * (cageGrid[bestL].z == 1 ? lerp(tight, spread, op) : lerp(tight, max(tight, partV), opV)) : 0;\n"
 			"	float3 tr_ = (qs - c) * (1 - smoothstep(R + 0.5, R + 3.5, l)) * (R / max(R0, 1e-3));\n"  // the canal carried onto the shaft
 			// the skin closest round the opening drawn in along the shaft, so it rolls in as the way in's first wall; only near the entrance (deeper,
 			// the walls would be shoved in on the way out too). Less at a sphincter, whose skin is spread out instead
@@ -480,7 +487,7 @@ namespace SoftBody
 			"	float3 ab = cb[k].xyz - ca[k].xyz; float L2 = max(dot(ab, ab), 1e-6), La = sqrt(L2); float tr = dot(x + hp - ca[k].xyz, ab) / L2, t = saturate(tr); float3 dv = x + hp - ca[k].xyz - ab * t; float ld = length(dv);\n"
 			"	float g = ld - lerp(abs(ca[k].w), abs(cb[k].w), t); if (ld < 1e-4 || g <= 0 || g >= 3.5) continue;\n"
 			"	float ins = (ca[k].w < 0 || k != k0 ? 1 : smoothstep(-0.75, 0.5, tr * La)) * (cb[k].w < 0 || k != ke - 1 ? 1 : smoothstep(-0.75, 0.5, (1 - tr) * La));\n"
-			"	hp -= dv / ld * (g * 0.85 * (1 - smoothstep(0.0, 3.5, g)) * ins * in_); } return hp; }\n"
+			"	hp -= dv / ld * (g * 0.85 * (1 - smoothstep(0.0, 1.5, g)) * ins * in_); } return hp; }\n"
 			"float3 expandTo(float3 x, float3 rest, float e) { float3 g = expandL(rest, e); float lg = length(g); if (lg < 1e-4) return 0; float3 nn = g / lg; float need = dot(rest + g - x, nn); return need > 0 ? nn * need : 0; }\n"  // as far out as its rest point's ring would go
 			// the tent: past a way in's deep end a shaft runs through flesh with no canal, which it pushes aside as an incompressible tube does (a point
 			// at rest distance l from its middle goes to sqrt(l^2 + R^2)), fading out 6-12 units off it. Close in the canal map's own push has it (the
@@ -753,7 +760,9 @@ namespace SoftBody
 			"		if (nc.w & 16) d = 0;\n"
 			"		else if (e.blend > 0 && canal(cageParts[cagePtPart[e.idx[0]]].w) && tightAt() < nc.x) { if (!(nc.w & 0x100000)) { float3 side = float3(r0.x, r1.x, r2.x); float ls = length(side); float ax = abs(p.x); float f = clamp(p.x / 0.8, -1, 1) * (1 - smoothstep(2.0, 3.5, ax)); if (ls > 1e-4 && abs(f) > 1e-3) { float3 x = world + d; float gs = 1e9; [loop] for (uint k = tightAt(); k < nc.x; ++k) { float3 ab = cb[k].xyz - ca[k].xyz; float t = saturate(dot(x - ca[k].xyz, ab) / max(dot(ab, ab), 1e-6)); gs = min(gs, length(x - ca[k].xyz - ab * t) - lerp(abs(ca[k].w), abs(cb[k].w), t)); } float near_ = 1 - smoothstep(0.5, 3.5, gs); d += side / ls * (0.45 * f * near_ * e.blend); } } }\n"  // (smoothed: the parting went in before the smoothing)
 			"		else if (arm <= 0.05 && !(nc.w & 4)) { if (e.blend > 0 && !(nc.w & 64)) { uint bp = cageParts[cagePtPart[e.idx[0]]].w; if (!canal(bp)) { float3 wn = world - cageState[bp * 4 + 2].xyz; float lwn = length(wn); if (lwn > 1e-3) gN = wn / lwn; } } float3 pd = pushS(world + d), px = push(world + d); float3 ad = lerp(pd + bulge(world + d, pd), px, 0.35 * saturate(cov)); if (e.blend > 0 && cageWorld[e.idx[0]].w > 1.5) ad *= 0.35; float la = length(ad), ld = length(d); if (la > 1e-4 && ld > 1e-4) ad *= lerp(1, saturate(4 * dot(ad, d) / (la * ld) + 1), saturate((ld - 0.3) / 0.5)); d += ad; if (nc.z > 0 && e.blend > 0) { float dent = dot(gN, gN) > 0.5 ? max(-dot(ad, gN), 0) + dot(lost, gN) : length(ad); if (abs(dent) > 1e-4) { uint part = cagePtPart[e.idx[0]]; InterlockedAdd(cageGas[part * 4], int(dent * e.blend / cov * asfloat(cageParts[part].z) * 4096)); if (e.blend2 > 0) { part = cagePtPart[e.idx2[0]]; InterlockedAdd(cageGas[part * 4], int(dent * e.blend2 / cov * asfloat(cageParts[part].z) * 4096)); } } } }\n"  // the skin itself kept out of the hand (finer than the cage)
-			"	} else d = push(world);\n"
+			// a vertex no flesh holds (a genital shape's pocket deep in the canal's air): the canal's own map, a smooth field round its middle line,
+			// so neighbours part together; only with no shaft in a way in, the plain push. Pushed one by one they tore into spikes
+			"	} else { float3 mp = expandL(world, 1.0); if (dot(mp, mp) > 1e-8) d = mp + hugOf(world + mp); else d = push(world); }\n"
 			"	if (dot(d, d) < 1e-8) return;\n"
 			"	float3x3 m = float3x3(r0.xyz, r1.xyz, r2.xyz);\n"
 			"	float det = determinant(m);\n"
@@ -1083,8 +1092,13 @@ namespace SoftBody
 					auto*            skin = g->GetGeometryRuntimeData().skinInstance.get();
 					auto*            part = skin ? skin->skinPartition.get() : nullptr;
 					if (n == "SOMBody") n = "3BA";  // Shape of Maiden: one shape, its genitals and canal in it, on 3BA's bones
-					if (skin && std::ranges::find(kShapes, n) == std::end(kShapes) && IsSkinBody(a_actor, n, skin)) n = "3BA";
-					if (std::ranges::find(kShapes, n) == std::end(kShapes) || !part || part->numPartitions == 0 || !part->partitions[0].buffData || !skin->skinData)
+					// BHUNP's body is BaseShape, a name outfits use too: taken only with nothing worn on the body slot, and with breasts on its rig
+					if (n == "BaseShape" && skin && skin->skinData && skin->bones && !a_actor->GetWornArmor(RE::BGSBipedObjectForm::BipedObjectSlot::kBody)) {
+						for (std::uint32_t b = 0; b < skin->skinData->GetBoneCount(); ++b)
+							if (skin->bones[b] && std::string_view(skin->bones[b]->name.c_str()) == "L Breast01") { n = "3BA"; break; }
+					}
+					if (skin && std::ranges::find(kShapes, n) == std::end(kShapes) && !IsRider(n) && IsSkinBody(a_actor, n, skin)) n = "3BA";
+					if ((std::ranges::find(kShapes, n) == std::end(kShapes) && !IsRider(n)) || !part || part->numPartitions == 0 || !part->partitions[0].buffData || !skin->skinData)
 						return RE::BSVisit::BSVisitControl::kContinue;
 					// a body split into partitions either shares one vertex buffer (each partition only bringing its own
 					// triangles and bone palette: one shape) or gives each partition its own (HIMBO's 3: a shape each)
@@ -1103,6 +1117,8 @@ namespace SoftBody
 								out.push_back({ std::string(n), g, pk.buffData, skin, &pk, pk.vertices, k, 1 });
 					return RE::BSVisit::BSVisitControl::kContinue;
 				});
+			// the genital shapes only ride a body: none without one
+			if (std::ranges::none_of(out, [](const Found& f) { return !IsRider(f.name); })) out.clear();
 			return out;
 		}
 
@@ -1195,7 +1211,8 @@ namespace SoftBody
 					dev->CreateShaderResourceView(s.ring, &v, &s.ringView);
 				}
 			}
-			if (s.name == "3BA" && f.num == 1 && sp->numPartitions == 1) {
+			if (IsRider(s.name) && f.part->triList) s.tris.assign(f.part->triList, f.part->triList + f.part->triangles * 3);  // the canal's pocket
+			if ((s.name == "3BA" || IsRider(s.name)) && f.num == 1 && sp->numPartitions == 1) {
 				D3D11_BUFFER_DESC sd{ od.ByteWidth, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
 				dev->CreateBuffer(&sd, nullptr, &s.staging);
 				if (s.staging) Context()->CopyResource(s.staging, orig);  // the morphed shape, read back a frame or two later
@@ -2186,6 +2203,13 @@ namespace SoftBody
 					MakeStructured(em, s.cageEmbed, s.cageEmbedView);
 					s.cageWorldView = body->cageWorldView;
 					s.cageWorldView->AddRef();
+					// the body's cage as the per-vertex pass reads it (parts, canal lines, neighbours): read only here. Its state and its passes stay
+					// the body's (a rider has no cageState, which keeps the cage's own passes off it)
+					const auto share = [](ID3D11ShaderResourceView*& a_to, ID3D11ShaderResourceView* a_from) { if (!a_to && a_from) a_to = a_from, a_from->AddRef(); };
+					share(s.cagePtsView, body->cagePtsView), share(s.cageSkinView, body->cageSkinView), share(s.cageNbrView, body->cageNbrView);
+					share(s.cageTetView, body->cageTetView), share(s.cagePtTetView, body->cagePtTetView), share(s.cagePtPartView, body->cagePtPartView);
+					share(s.cagePartsView, body->cagePartsView), share(s.cageGridView, body->cageGridView), share(s.cageGridPtsView, body->cageGridPtsView);
+					s.cagePoints = 0;  // the cage passes are the body's
 					logger::info("softbody: {} shares the body's pelvis cage", s.name);
 				}
 			}
@@ -2240,6 +2264,19 @@ namespace SoftBody
 		// the breasts' rigid cores (XPBD only): each breast's core is a rigid body solved with its flesh (XPBD.hlsl), on a ball joint at
 		// its Breast01, its turn kept in the chest's frame (Spine2). Here: that frame and the pivot for the solver, and the core's state
 		// as read back for the statistics
+		// the parts with a rigid core: its cage name, its frame's bone, its pivot bone (none: its base), its cone cap (degrees), its spring (x the menu's)
+		struct CorePart
+		{
+			const char* part;
+			const char* frame;
+			const char* pivot;
+			float       maxSwing;
+			float       springX;
+		};
+		// the butt and belly roll less and come back quicker than a breast: they sit on the body rather than hang from it
+		constexpr CorePart kCoreParts[5]{ { "L breast", "NPC Spine2 [Spn2]", "L Breast01", 170.0f, 1.0f }, { "R breast", "NPC Spine2 [Spn2]", "R Breast01", 170.0f, 1.0f },
+			{ "L butt", "NPC Pelvis [Pelv]", nullptr, 40.0f, 1.5f }, { "R butt", "NPC Pelvis [Pelv]", nullptr, 40.0f, 1.5f }, { "belly", "NPC Pelvis [Pelv]", nullptr, 30.0f, 1.5f } };
+
 		void StepSwing(Shape& s)
 		{
 			auto*      data = s.skin ? s.skin->skinData.get() : nullptr;
@@ -2248,11 +2285,12 @@ namespace SoftBody
 					if (s.skin->bones[i] && s.skin->bones[i]->name == a_name) return s.skin->bones[i];
 				return nullptr;
 			};
-			auto* chest = bone("NPC Spine2 [Spn2]");
-			for (int side = 0; side < 2; ++side) {
+			for (int side = 0; side < 5; ++side) {
+				const auto& cp = kCoreParts[side];
 				auto&      w = s.swing[side];
-				const auto pi = std::find(s.partName.begin(), s.partName.end(), side ? "R breast" : "L breast") - s.partName.begin();
-				auto*      b01 = bone(side ? "R Breast01" : "L Breast01");
+				const auto pi = std::find(s.partName.begin(), s.partName.end(), cp.part) - s.partName.begin();
+				auto*      chest = bone(cp.frame);
+				auto*      b01 = cp.pivot ? bone(cp.pivot) : chest;
 				if (!(SOMBody::Config::Get().xpbd && chest && b01 && pi < static_cast<std::ptrdiff_t>(SOMBody::Xpbd::kMaxParts) && pi < static_cast<std::ptrdiff_t>(s.partName.size()))) {
 					w = Shape::Swing{};
 					continue;
@@ -2262,7 +2300,7 @@ namespace SoftBody
 				const auto& p = b01->world.translate;
 				w.pivot[0] = p.x, w.pivot[1] = p.y, w.pivot[2] = p.z;
 				w.on = true;
-				if (const auto& cs = s.xpbd.Cores()[pi]; s.xpbdWas && cs.valid)
+				if (const auto& cs = s.xpbd.Cores()[pi]; side < 2 && s.xpbdWas && cs.valid)
 					SOMBody::Xpbd::NoteSwing(side, cs.angle, cs.cone, cs.touched);
 			}
 		}
@@ -3320,8 +3358,9 @@ namespace SoftBody
 					append(a_set.own);
 					const std::uint32_t chestAt = capN;
 					append(a_set.trunk);
-					for (int side = 0; side < 2; ++side) {
-						const auto pi = std::find(s.partName.begin(), s.partName.end(), side ? "R breast" : "L breast") - s.partName.begin();
+					for (int side = 0; side < 5; ++side) {
+						const auto& cp = kCoreParts[side];
+						const auto  pi = std::find(s.partName.begin(), s.partName.end(), cp.part) - s.partName.begin();
 						if (!s.swing[side].on || pi >= static_cast<std::ptrdiff_t>(mats.size())) continue;
 						for (int r = 0; r < 3; ++r) {
 							for (int j = 0; j < 3; ++j) mats[pi].coreFrame[r][j] = s.swing[side].world[r][j];
@@ -3329,9 +3368,10 @@ namespace SoftBody
 						}
 						// the core swings back to the pose as the menu says, 0.6 of critical; the deep flesh holds it at 0.01 a substep
 						constexpr float kCoreZeta = 0.6f, kCoreHold = 0.01f;
-						const float     w0 = 2.0f * std::numbers::pi_v<float> * std::clamp(cfgNow.coreReturn, 0.5f, 4.0f);
+						const float     w0 = 2.0f * std::numbers::pi_v<float> * std::clamp(cfgNow.coreReturn, 0.5f, 4.0f) * cp.springX;
 						mats[pi].corePush = cfgNow.corePush;
-						mats[pi].coreCone = std::clamp(cfgNow.coreSwing, 30.0f, 170.0f) * std::numbers::pi_v<float> / 180.0f;
+						mats[pi].coreCone = std::min(std::clamp(cfgNow.coreSwing, 30.0f, 170.0f), cp.maxSwing) * std::numbers::pi_v<float> / 180.0f;
+						mats[pi].coreBase = cp.pivot ? 0.0f : 1.0f;
 						mats[pi].core[0] = 1.0f, mats[pi].core[1] = w0 * w0, mats[pi].core[2] = 2.0f * kCoreZeta * w0, mats[pi].core[3] = kCoreHold;
 					}
 					xpbdRan = s.xpbd.Run(ctx, rawDt, mats, a_actor ? a_actor->GetScale() : 1.0f, ca, cb, capN, chestAt, std::min<std::uint32_t>(a_set.thinAt, a_caps.n), std::min<std::uint32_t>(a_set.tightAt, a_caps.n), cfgNow.grip);
@@ -3548,8 +3588,16 @@ namespace SoftBody
 		for (auto& h : g_held)
 			for (auto& s : h->sw.shapes) {
 				if (s.geom != a_geom) continue;
-				if (s.frame != g_frame) {
-					s.frame = g_frame;
+				// a genital shape reads the body's solved cage: the body steps first this frame, whichever of them is drawn first
+				std::vector<Shape*> order;
+				if (IsRider(s.name))
+					for (auto& o : h->sw.shapes)
+						if (o.cagePoints && o.frame != g_frame) order.push_back(&o);
+				order.push_back(&s);
+				for (Shape* sp : order) {
+				Shape& x = *sp;
+				if (x.frame != g_frame) {
+					x.frame = g_frame;
 					auto                 actor = h->sw.actor.get();
 					SOMBody::Perf::Scope z(SOMBody::Perf::Zone::SoftDraw);
 					// gathered once a frame per body (its shapes all collide with the same capsules)
@@ -3567,7 +3615,8 @@ namespace SoftBody
 						sets[k] = SOMBody::Config::Get().contact ? CapsulesFor(actor.get()) : CapsuleSet{};
 						at[k].second = g_frame;
 					}
-					Update(s, sets[k], actor.get());
+					Update(x, sets[k], actor.get());
+				}
 				}
 				// this body's own copy, for this draw (see SlotUse)
 				if (s.slot && s.drawn) Point(s.slot, s.drawn);

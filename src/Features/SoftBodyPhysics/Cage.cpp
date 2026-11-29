@@ -49,6 +49,13 @@ namespace Cage
 			{ "L butt", { { "NPC L Butt" } }, Kind::Mass, 1.0f, 3.0f, 10.0f },  // 3BA paints the cheek only: on up over the hip and lower back, down past the fold
 			{ "R butt", { { "NPC R Butt" } }, Kind::Mass, 1.0f, 3.0f, 10.0f },
 			{ "belly", { { "NPC Belly" } }, Kind::Layer, 1.3f, 3.0f, 10.0f },
+			{ "pelvis", { { "NPC L Pussy02", "NPC R Pussy02", "Clitoral1", "VaginaB1" }, { "Anus2" }, { "Anus Deep2" } }, Kind::Surround, 0.85f, 0.0f, 5.5f },
+			// a canal in the body's own skin (one-shape bodies): a finer lattice of its own, its walls a few cells apart so each rides real flesh on
+			// its own side (in the pelvis's, a cell across, they rode it by extrapolation and crumpled). fat: how deep its tissue goes
+			{ "canal", { { "VaginaDeep1" } }, Kind::Surround, 0.3f, 1.5f, 3.5f },
+			// the anus the same way (SOMBody: its ring painted to the four Anus2 bones, the short way in behind it to the pelvis bone, so its marks
+			// are the ring and the way in found from the mesh; see anusTube), out a little across the skin round it
+			{ "anus", { { "Anus2" } }, Kind::Surround, 0.3f, 1.5f, 2.0f },
 		};
 		// the parts that are a way in: their own fine lattice and middle line, the pelvis yielding to them
 		bool IsLumen(const PartDef& a_def) { return std::string_view(a_def.name) == "canal" || std::string_view(a_def.name) == "anus"; }
@@ -421,7 +428,7 @@ namespace Cage
 		{
 			std::uint32_t at0 = 0;
 			for (const auto& x : a_in.extras) {
-				if (x.name.find("Vagina") != std::string::npos && !x.tris.empty()) {
+				if ((x.name.find("Vagina") != std::string::npos || x.name.find("Canal") != std::string::npos) && !x.tris.empty()) {  // 3BA_Vagina's pocket; BHUNP's own BaseShapeCanal
 					std::vector<std::uint32_t> up(x.count);
 					std::iota(up.begin(), up.end(), 0u);
 					auto root = [&](std::uint32_t a) { while (up[a] != a) a = up[a] = up[up[a]]; return a; };
@@ -1108,11 +1115,13 @@ namespace Cage
 				pr.points = static_cast<std::uint32_t>(out.points.size()) - pr.firstPoint;
 			}
 			// the tetrahedron that holds a point best: its cell's, or where the air took the cell's, its neighbours' too (a wall rides its own flesh)
-			auto holder = [&](V3 a_q, std::array<int, 3> a_c, Embed& a_e) {
+			// a_reach: how many cells out to look past a cut cell (the canal's air). A genital shape's pocket wall lies inside the air, up to a few
+			// cells from flesh: left unheld it stayed put while the walls round it moved, and tore
+			auto holder = [&](V3 a_q, std::array<int, 3> a_c, Embed& a_e, int a_reach = 1) {
 				float bestMin = -1e30f;
 				bool  cutHere = false;
-				for (int r = 0; r <= 1; ++r) {
-					if (r == 1 && (bestMin >= -1e-3f || !cutHere)) break;
+				for (int r = 0; r <= a_reach; ++r) {
+					if (r >= 1 && (bestMin >= -1e-3f || (!cutHere && (a_reach <= 1 || bestMin > -1e29f)))) break;  // held, or near flesh with no cut: done; nothing yet: look further
 					for (int dz = -r; dz <= r; ++dz)
 						for (int dy = -r; dy <= r; ++dy)
 							for (int dx = -r; dx <= r; ++dx) {
@@ -1161,7 +1170,7 @@ namespace Cage
 					for (std::uint32_t i = 0; i < x.count; ++i) {
 						const V3 q = extraPos[at0 + i];
 						em[i].blend = 1.0f;
-						if (holder(q, cellOf(q), em[i]) < -1e29f) {
+						if (holder(q, cellOf(q), em[i], 4) < -1e29f) {
 							em[i].blend = 0.0f;
 							continue;
 						}
@@ -1196,7 +1205,7 @@ namespace Cage
 
 		// the cache: a build keyed on everything it comes from (the drawn shape, its triangles and bones, the extras, and
 		// this file's own build: changed code builds afresh)
-		constexpr std::uint32_t kCacheVersion = 2;  // raise when the build changes: the only thing that makes a cached cage stale
+		constexpr std::uint32_t kCacheVersion = 3;  // raise when the build changes: the only thing that makes a cached cage stale
 
 		std::uint64_t InputKey(const Input& a_in)
 		{

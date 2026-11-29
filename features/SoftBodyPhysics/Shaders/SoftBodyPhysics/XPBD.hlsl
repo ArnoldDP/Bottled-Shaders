@@ -545,13 +545,14 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 	const float  cell = kUnit * scale;
 	// the base in the pose (the points on the chest wall): what a breast turns on, and how far it stands out from it against how wide
 	// it is there. A flat one can only be pressed and slid; one that stands out can be rolled right over on its base
+	const bool coreOn = part < 16 && core[min(part, 15u)].x > 0;
 	float4 sb = 0;
-	if (slideK > 0)
+	if (slideK > 0 || coreOn)
 		for (uint kb = t; kb < n; kb += kGroup)
 			if (cPts[first + kb].depth > kPinned)
 				sb += float4(xState[(first + kb) * 5 + 2].xyz, 1);
 	const float4 tb = ReduceSum(t, sb);
-	const bool   turns = slideK > 0 && tb.w >= 3;
+	const bool   turns = (slideK > 0 || coreOn) && tb.w >= 3;
 	const float3 baseRest = tb.xyz / max(tb.w, 1);
 	float4 sr = 0;
 	if (turns)
@@ -569,8 +570,9 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 	const float4   coreP = core[min(part, 15u)];
 	const bool     hasCore = part < 16 && coreP.x > 0 && turns;
 	const float3x3 chest = float3x3(coreFrame[part * 3].xyz, coreFrame[part * 3 + 1].xyz, coreFrame[part * 3 + 2].xyz);
-	const float3   pivot = float3(coreFrame[part * 3].w, coreFrame[part * 3 + 1].w, coreFrame[part * 3 + 2].w);
 	const float4   coreQ = core2[min(part, 15u)];
+	// its pivot: the bone's (a breast's Breast01), or, with no such bone (butt, belly: z set), the part's base, where it sits on the body
+	const float3   pivot = coreQ.z > 0 ? baseRest : float3(coreFrame[part * 3].w, coreFrame[part * 3 + 1].w, coreFrame[part * 3 + 2].w);
 	const float    cone = lerp(0.1, 1.0, saturate((standOut - 0.12) / 0.3)) * coreQ.y;  // a tenth of it flat, all of it full
 	float4 q = float4(0, 0, 0, 1);
 	float3 spin = 0;
