@@ -5014,6 +5014,8 @@
     "feature.soft_body.max_bodies_tooltip": "How many bodies are simulated at the same time: the player first, then whoever is nearest the camera. Each costs GPU time every frame.",
     "feature.soft_body.range": "Range",
     "feature.soft_body.range_tooltip": "Game units from the camera within which a body is taken up. A body is let go a quarter further out, so it does not flicker at the edge.",
+    "feature.soft_body.sag": "Sag in mesh",
+    "feature.soft_body.sag_tooltip": "XPBD only: how much of gravity's sag the body's mesh already shows standing. 1: it was sculpted hanging, so standing looks exactly like the mesh and only a change of pose (lying down, bending over) pulls it. 0: a perky, weightless shape that gravity pulls all the time.",
     "feature.soft_body.solver": "Solver",
     "feature.soft_body.solver_modal": "Modal",
     "feature.soft_body.solver_tooltip": "Modal moves each soft part by its lowest natural modes, solved once per body shape. XPBD solves the flesh's tetrahedra directly every frame, in small substeps: more GPU time, and the base for proper contact later. Switch between them to compare on the same body.",

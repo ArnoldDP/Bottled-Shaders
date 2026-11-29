@@ -19,6 +19,7 @@ namespace SOMBody::Xpbd
 		constexpr std::uint32_t kStateStride = 5;  // float4 per coarse point in the state buffer
 		constexpr float         kUnit = 0.014286f;  // metres per game unit
 		constexpr float         kGravity = 9.81f / kUnit;
+		constexpr float         kVolumeNu = 0.49f;  // the flesh's Poisson ratio for its volume term (see MaterialFor)
 		constexpr float         kSkinUnits = 0.002f / kUnit;  // the skin membrane's thickness, in skin units
 		constexpr std::uint32_t kNone = 0xFFFFFFFFu;
 
@@ -36,8 +37,9 @@ namespace SOMBody::Xpbd
 			float         coreFrame[kMaxParts * 3][4];  // per part: its rigid core's frame (the chest's rotation, rows), pivot in w
 			float         core[kMaxParts][4];       // per part: its rigid core (PartMaterial::core)
 			float         core2[kMaxParts][4];      // per part: push share, cone (radians), unused, unused
+			float         pull[kMaxParts][4];       // per part: gravity's pull (PartMaterial::pull)
 		};
-		static_assert(sizeof(FrameConstants) == 48 + kMaxParts * 5 * 16);
+		static_assert(sizeof(FrameConstants) == 48 + kMaxParts * 6 * 16);
 
 		struct CapsuleConstants
 		{
@@ -465,12 +467,17 @@ namespace SOMBody::Xpbd
 			return m;
 		const Modal::Tissue t = Modal::ForPart(a_part, Modal::Tissue{});
 		const float         nu = std::clamp(t.nu, 0.0f, 0.49f);
-		const auto          lame = [nu](float a_e, float& a_mu, float& a_lambda) {
-            a_mu = a_e / (2.0f * (1.0f + nu));
-            a_lambda = a_e * nu / ((1.0f + nu) * (1.0f - 2.0f * nu));
+		const auto          lame = [](float a_e, float a_nu, float& a_mu, float& a_lambda) {
+            a_mu = a_e / (2.0f * (1.0f + a_nu));
+            a_lambda = a_e * a_nu / ((1.0f + a_nu) * (1.0f - 2.0f * a_nu));
 		};
-		lame(t.E, m.mu, m.lambda);
-		lame(t.skinE, m.skinMu, m.skinLambda);
+		// the flesh's volume held as near incompressible tissue (0.49: lambda 49 mu), not the modal solver's 0.45 (lambda 4.5 mu): one
+		// Gauss-Seidel sweep a substep against the pose's gravity squeezed a breast lying down flat instead of spreading it aside. The
+		// shear (mu) is the tissue's own either way
+		float lambdaOnly = 0.0f;
+		lame(t.E, nu, m.mu, m.lambda);
+		lame(t.E, kVolumeNu, lambdaOnly, m.lambda);
+		lame(t.skinE, nu, m.skinMu, m.skinLambda);
 		const float weight = std::max(a_weight, 0.05f);
 		m.rho = t.rho * weight;
 		// the modal solver damps its lowest mode at zeta of critical: the same rate here, on all of the part's motion. A heavier
@@ -634,7 +641,7 @@ namespace SOMBody::Xpbd
 		if (FAILED(a_ctx->Map(frame, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
 			return false;
 		const float          scale = std::isfinite(a_scale) && a_scale > 0.05f ? a_scale : 1.0f;
-		FrameConstants fc{ h, dt, reset ? 1u : 0u, coarsePoints, { 0.0f, 0.0f, -kGravity, 0.0f }, scale, substeps, finePoints, 0.0f, {}, {}, {} };
+		FrameConstants fc{ h, dt, reset ? 1u : 0u, coarsePoints, { 0.0f, 0.0f, -kGravity, 0.0f }, scale, substeps, finePoints, 0.0f, {}, {}, {}, {} };
 		for (std::uint32_t k = 0; k < kMaxParts; ++k)
 			for (int r = 0; r < 3; ++r)
 				for (int j = 0; j < 4; ++j) {
@@ -646,6 +653,7 @@ namespace SOMBody::Xpbd
 		for (std::uint32_t k = 0; k < kMaxParts && k < a_parts.size(); ++k) {
 			fc.core2[k][0] = std::isfinite(a_parts[k].corePush) ? std::clamp(a_parts[k].corePush, 0.0f, 3.0f) : 1.0f;
 			fc.core2[k][1] = std::isfinite(a_parts[k].coreCone) ? std::clamp(a_parts[k].coreCone, 0.1f, 3.0f) : 2.62f;
+			for (int j = 0; j < 3; ++j) fc.pull[k][j] = std::isfinite(a_parts[k].pull[j]) ? std::clamp(a_parts[k].pull[j], -3.0f * kGravity, 3.0f * kGravity) : 0.0f;
 		}
 		std::memcpy(m.pData, &fc, sizeof(fc));
 		a_ctx->Unmap(frame, 0);

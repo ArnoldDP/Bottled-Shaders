@@ -16,7 +16,7 @@ namespace SOMBody
 		float grip{ 0.1f };          // XPBD contact friction: sideways slip up to this times the push is held         // the soft parts are solved by XPBD (Xpbd.h) in place of their modes
 		bool  modal{ true };         // the held bodies' soft parts move by their tissue's own modes (Modal.h); off: they hold the pose
 		// the butt's and belly's weight and damping, against the measured tissue (1: as measured)
-		float breastWeight{ 1.0f }, breastDamping{ 1.0f }, buttWeight{ 1.0f }, buttDamping{ 1.0f }, bellyWeight{ 1.0f }, bellyDamping{ 1.0f };
+		float breastWeight{ 1.0f }, breastDamping{ 1.0f }, breastSag{ 0.7f }, buttSag{ 1.0f }, bellySag{ 1.0f }, buttWeight{ 1.0f }, buttDamping{ 1.0f }, bellyWeight{ 1.0f }, bellyDamping{ 1.0f };
 		bool  contact{ false };      // hands, limbs and other bodies are gathered as capsules at all
 		bool  contactModes{ false }; // and what touches a soft part pushes its modes (it moves whole), not only dents it
 		bool  nearby{ false };       // nude actors near the camera get a soft body by themselves

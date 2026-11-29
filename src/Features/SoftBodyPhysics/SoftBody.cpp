@@ -3289,6 +3289,24 @@ namespace SoftBody
 						for (const auto& mp : s.modal)
 							if (mp.part == k && !mp.w.empty()) omega = mp.w[0];
 						mats[k] = SOMBody::Xpbd::MaterialFor(nm, butt ? cfgNow.buttWeight : belly ? cfgNow.bellyWeight : breast ? cfgNow.breastWeight : 1.0f, butt ? cfgNow.buttDamping : belly ? cfgNow.bellyDamping : breast ? cfgNow.breastDamping : 1.0f, omega, cfgNow.jolt, cfgNow.travel, cfgNow.firmness);
+						// gravity: the world's pull less the share the mesh already shows, which is standing gravity in the part's frame (the chest for
+						// breasts, the pelvis below): skin space is the body standing, so its down, turned by the frame's bone, is where that sag points now
+						if (mats[k].on) {
+							constexpr float kG = 9.81f / 0.014286f;
+							const float     sag = std::clamp(butt ? cfgNow.buttSag : belly ? cfgNow.bellySag : cfgNow.breastSag, 0.0f, 1.0f);
+							RE::NiPoint3    down{ 0.0f, 0.0f, -1.0f };
+							if (auto* data = s.skin ? s.skin->skinData.get() : nullptr; data && s.skin->bones) {
+								const char* frameBone = breast ? "NPC Spine2 [Spn2]" : "NPC Pelvis [Pelv]";
+								for (std::uint32_t i = 0; i < data->GetBoneCount(); ++i)
+									if (s.skin->bones[i] && s.skin->bones[i]->name == frameBone) {
+										const RE::NiPoint3 d = (s.skin->bones[i]->world.rotate * data->GetBoneDataSkinToBone(i).rotate) * RE::NiPoint3{ 0.0f, 0.0f, -1.0f };
+										if (const float l = d.Length(); l > 1e-4f && std::isfinite(l)) down = d / l;
+										break;
+									}
+							}
+							const RE::NiPoint3 pull = RE::NiPoint3{ 0.0f, 0.0f, -kG } - down * (kG * sag);
+							mats[k].pull[0] = pull.x, mats[k].pull[1] = pull.y, mats[k].pull[2] = pull.z;
+						}
 					}
 					// the colliders: everyone's hands, limbs and heads as the main shader has them, the body's own arms, then its chest (a
 					// breast rolled up lands on it)

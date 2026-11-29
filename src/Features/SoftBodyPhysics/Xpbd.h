@@ -35,6 +35,7 @@ namespace SOMBody::Xpbd
 		float coreFrame[3][4]{ { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } };  ///< its rigid core's frame: the chest's rotation (rows, world), pivot in w
 		float corePush{ 1.0f };   ///< how much of a push on its flesh goes on to its core
 		float coreCone{ 2.62f };  ///< the most its core swings when the part stands right out (radians; a flat one a tenth)
+		float pull[3]{};  ///< gravity as it pulls the part this frame (world, game units/s^2): what the pose adds to the mesh's own sag
 		float core[4]{};  ///< its rigid core: on (1), spring back to the pose (w0^2, 1/s^2), damping (1/s), how firmly the flesh holds it (0-1)
 		bool  on{ false };                         ///< solved by XPBD
 	};

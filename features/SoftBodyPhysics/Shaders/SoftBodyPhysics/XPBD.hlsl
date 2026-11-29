@@ -30,6 +30,7 @@ cbuffer XFrame : register(b2)
 	float4 coreFrame[48];  // per part, 3 rows: its rigid core's frame (the chest's rotation, world), pivot in w
 	float4 core[16];   // per part: its rigid core: x on, y spring back to the pose (w0^2), z damping (1/s), w how firmly the flesh holds it
 	float4 core2[16];  // and: x how much of a push on the flesh goes on to it, y its cone for a part that stands right out (radians)
+	float4 pull[16];   // per part: gravity's pull this frame (world, units/s^2): the world's less the sag the mesh already shows
 };
 
 // the colliders (hands, limbs, heads, shafts near the body), now and last frame: the substeps sweep from one to the other
@@ -96,6 +97,8 @@ static const float kUnsettle = 10.0;     // 1/s: and how fast it forgets one tha
 static const float kChestSkin = 0.5;      // the body's own chest pushes only points nearer the skin than this (the rest lies on it)
 static const float kHandWide = 0.75;      // game units: hands and fingers push the core this much wider than they are (the lattice
                                          // can't miss them, and a hand carries the breast as a palm would)
+static const float kCoreGravity = 0.35;  // the share of gravity's full turn on a breast's core: the full one, against its spring, swung it
+                                         // nearly 90 degrees lying down; real breasts fall aside some 30-45
 static const float kSpread = 0.5;         // the share of a contact's push evened out over the point's neighbours each substep: a
                                          // finger presses a soft dimple, not a crater of single points
 static const float kSettleMax = 6.0;     // game units: at most this much is ever taken as resting there; deeper always pushes
@@ -515,7 +518,7 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 	if (!PartOn(part))
 		return;  // the whole group: uniform
 	const float4 mat = xParts[part * 3], mat2 = xParts[part * 3 + 1], mat3 = xParts[part * 3 + 2];
-	const float3 g = gravity.xyz * mat2.w;
+	const float3 g = pull[min(part, 15u)].xyz;
 	const float damp = exp(-max(mat.w, kMinDamp) * h), h2 = h * h, travel = mat3.y, firm = mat3.z, slideK = mat3.w;
 
 	float4 sc = 0;
@@ -572,12 +575,13 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 	float4 q = float4(0, 0, 0, 1);
 	float3 spin = 0;
 	float3x3 inertiaInv = 0;
+	float3   coreMoment = 0;  // the carried flesh's mass times its reach from the pivot, in the pose: gravity's lever on the core
 	if (hasCore) {
 		q = xOut[part * 3], spin = xOut[part * 3 + 1].xyz;
 		if (reset != 0 || !(abs(length(q) - 1) < 0.1) || Bad(q.xyz) || Bad(spin))
 			q = float4(0, 0, 0, 1), spin = 0;
 		// its inertia about the pivot, in the pose, from the flesh it carries
-		float4 i0 = 0, i1 = 0;
+		float4 i0 = 0, i1 = 0, i2 = 0;
 		for (uint ki = t; ki < n; ki += kGroup) {
 			const float w = xState[(first + ki) * 5 + 1].w;
 			const float sh = CoreShare(cPts[first + ki].depth);
@@ -586,9 +590,11 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 				const float  m = sh / w;
 				i0 += m * float4(r.x * r.x, r.y * r.y, r.z * r.z, r.x * r.y);
 				i1 += m * float4(r.x * r.z, r.y * r.z, 0, 0);
+				i2 += float4(m * r, m);
 			}
 		}
 		const float4 I0 = ReduceSum(t, i0), I1 = ReduceSum(t, i1);
+		coreMoment = ReduceSum(t, i2).xyz;
 		float3x3     I = float3x3(I0.y + I0.z, -I0.w, -I1.x, -I0.w, I0.x + I0.z, -I1.y, -I1.x, -I1.y, I0.x + I0.y);
 		const float  tr = I[0][0] + I[1][1] + I[2][2];
 		I += float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1) * max(1e-3 * tr, 1e-6);
@@ -596,7 +602,7 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 		const float  det = dot(I[0], c0);
 		inertiaInv = abs(det) > 1e-12 ? transpose(float3x3(c0, c1, c2)) / det : 0;
 	}
-	float3x3 coreR = float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1);
+	float3x3 coreR = hasCore ? mul(chest, mul(QMat(q), transpose(chest))) : float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1);
 	[loop] for (uint s = 0; s < substeps; ++s)
 	{
 		for (uint k1 = t; k1 < n; k1 += kGroup) {
@@ -612,6 +618,14 @@ void ShapeMatch(uint a_t, uint a_first, uint a_n, float a_alpha)
 		GroupMemoryBarrierWithGroupSync();
 		float4 qWas = q;
 		if (hasCore) {
+			// gravity's turn on it: the pose's pull (what the mesh's sag doesn't already show) on the carried flesh's weight, as it hangs now
+			{
+				const float3   rW = mul(coreR, coreMoment);
+				const float3x3 invW = mul(coreR, mul(inertiaInv, transpose(coreR)));
+				const float3   dw = mul(transpose(chest), mul(invW, cross(rW, g))) * (kCoreGravity * h);
+				if (!Bad(dw))
+					spin += dw;
+			}
 			// the core moves on by its spin, then its spring back to the pose (softer while it's held) as one XPBD step
 			q = normalize(QMul(QExp(spin * h), q));
 			const float soft = lerp(1.0, 0.1, saturate((gReach - 1) * 2));

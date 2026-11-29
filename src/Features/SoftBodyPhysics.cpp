@@ -23,6 +23,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	Range,
 	BreastWeight,
 	BreastDamping,
+	BreastSag,
+	ButtSag,
+	BellySag,
 	ButtWeight,
 	ButtDamping,
 	BellyWeight,
@@ -49,6 +52,9 @@ void SoftBodyPhysics::Apply()
 	settings.Range = std::clamp(finite(settings.Range, 1500.0f), 300.0f, 5000.0f);
 	settings.BreastWeight = std::clamp(finite(settings.BreastWeight, 1.0f), 0.25f, 4.0f);
 	settings.BreastDamping = std::clamp(finite(settings.BreastDamping, 1.0f), 0.25f, 4.0f);
+	settings.BreastSag = std::clamp(finite(settings.BreastSag, 0.7f), 0.0f, 1.0f);
+	settings.ButtSag = std::clamp(finite(settings.ButtSag, 1.0f), 0.0f, 1.0f);
+	settings.BellySag = std::clamp(finite(settings.BellySag, 1.0f), 0.0f, 1.0f);
 	settings.ButtWeight = std::clamp(finite(settings.ButtWeight, 1.0f), 0.25f, 4.0f);
 	settings.ButtDamping = std::clamp(finite(settings.ButtDamping, 1.0f), 0.25f, 4.0f);
 	settings.BellyWeight = std::clamp(finite(settings.BellyWeight, 1.0f), 0.25f, 4.0f);
@@ -69,6 +75,9 @@ void SoftBodyPhysics::Apply()
 	config.range = settings.Range;
 	config.breastWeight = settings.BreastWeight;
 	config.breastDamping = settings.BreastDamping;
+	config.breastSag = settings.BreastSag;
+	config.buttSag = settings.ButtSag;
+	config.bellySag = settings.BellySag;
 	config.buttWeight = settings.ButtWeight;
 	config.buttDamping = settings.ButtDamping;
 	config.bellyWeight = settings.BellyWeight;
@@ -149,20 +158,30 @@ void SoftBodyPhysics::DrawSettings()
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("range_tooltip"), "Game units from the camera within which a body is taken up. A body is let go a quarter further out, so it does not flicker at the edge."));
 		}
+		const auto SagSlider = [](float& a_sag) {
+			const bool c = ImGui::SliderFloat(T(TKEY("sag"), "Sag in mesh"), &a_sag, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("sag_tooltip"), "XPBD only: how much of gravity's sag the body's mesh already shows standing. 1: it was sculpted hanging, so standing looks exactly like the mesh and only a change of pose (lying down, bending over) pulls it. 0: a perky, weightless shape that gravity pulls all the time."));
+			}
+			return c;
+		};
 		ImGui::SeparatorText(T(TKEY("breasts"), "Breasts"));
 		ImGui::PushID("breasts");
 		changed |= ImGui::SliderFloat(T(TKEY("weight"), "Weight"), &settings.BreastWeight, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		changed |= ImGui::SliderFloat(T(TKEY("damping"), "Damping"), &settings.BreastDamping, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		changed |= SagSlider(settings.BreastSag);
 		ImGui::PopID();
 		ImGui::SeparatorText(T(TKEY("butt"), "Butt"));
 		ImGui::PushID("butt");
 		changed |= ImGui::SliderFloat(T(TKEY("weight"), "Weight"), &settings.ButtWeight, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		changed |= ImGui::SliderFloat(T(TKEY("damping"), "Damping"), &settings.ButtDamping, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		changed |= SagSlider(settings.ButtSag);
 		ImGui::PopID();
 		ImGui::SeparatorText(T(TKEY("belly"), "Belly"));
 		ImGui::PushID("belly");
 		changed |= ImGui::SliderFloat(T(TKEY("weight"), "Weight"), &settings.BellyWeight, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		changed |= ImGui::SliderFloat(T(TKEY("damping"), "Damping"), &settings.BellyDamping, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		changed |= SagSlider(settings.BellySag);
 		ImGui::PopID();
 		Util::Text::WrappedSecondary("%s", T(TKEY("weight_help"), "Weight and damping are against measured tissue: 1 is as measured. Heavier flesh swings slower and further and sags more."));
 
