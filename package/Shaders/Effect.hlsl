@@ -507,9 +507,7 @@ float GetAuthoredColorScale(float3 light)
 float3 GetLightingColor(float3 msPosition, float3 worldPosition, float2 screenPosition, inout float shadowVariance)
 {
 	const float3 sceneAmbientColor = ShadowSampling::GetAmbientLighting(worldPosition);
-	bool suppressExternalEmittance = SharedData::InInterior && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::SuppressExternalEmittance);
-
-	const float sceneLightingScale = suppressExternalEmittance ? 1.0 : Color::EffectLightingScale;
+	const float sceneLightingScale = Color::EffectLightingScale;
 	float3 dirColor = ShadowSampling::GetDirectionalLighting() * sceneLightingScale;
 	float3 ambientColor = sceneAmbientColor * sceneLightingScale;
 
