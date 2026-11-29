@@ -6,6 +6,7 @@
 #include "EngineFixes/EmptyOverlayCullFix.h"
 #include "EngineFixes/LODBlendRingFix.h"
 #include "EngineFixes/LightListSearchFix.h"
+#include "EngineFixes/RegionLightEmittanceFix.h"
 #include "EngineFixes/ShadowmapCascadeCullingFix.h"
 #include "EngineFixes/ShadowmapCascadeRasterizerFix.h"
 #include "EngineFixes/SunOcclusionPollFix.h"
@@ -19,6 +20,7 @@ const std::vector<EngineFix*>& EngineFix::GetOnPostPostLoadFixesList()
 	static EffectShaderNoDecalsFix effectShaderNoDecalsFix;
 	static EmptyOverlayCullFix emptyOverlayCullFix;
 	static LightListSearchFix lightListSearchFix;
+	static RegionLightEmittanceFix regionLightEmittanceFix;
 	static ShadowmapCascadeCullingFix shadowmapCascadeCullingFix;
 	static ShadowmapRasterizerFix shadowmapRasterizerFix;
 	static SunShadowMaskFix sunShadowMaskFix;
@@ -32,6 +34,7 @@ const std::vector<EngineFix*>& EngineFix::GetOnPostPostLoadFixesList()
 		&emptyOverlayCullFix,
 		&LODBlendRingFix::GetInstance(),
 		&lightListSearchFix,
+		&regionLightEmittanceFix,
 		&shadowmapCascadeCullingFix,
 		&shadowmapRasterizerFix,
 		&sunShadowMaskFix,
