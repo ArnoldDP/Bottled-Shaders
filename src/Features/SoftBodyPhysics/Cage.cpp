@@ -911,10 +911,11 @@ namespace Cage
 							}
 					if (dropped) collect();
 				}
-				if (corner.size() < kMaxPoints) break;  // one more for its base
+				const std::uint32_t limit = surround ? kMaxPoints : std::min(kMaxPoints, std::max(a_in.softMaxPoints, 256u));
+				if (corner.size() < limit) break;  // one more for its base
 				// too many: skip the steps it can't fit in. Points go at most as 1/h^3, so this shouldn't jump past a spacing that would
 				// have fitted, and it stays on the same steps of 1.12 (a left part still mirrors its right)
-				for (float need = std::cbrt(static_cast<float>(corner.size()) / kMaxPoints); need > 1.12f * 1.0001f && tries + 1 < 16; need /= 1.12f) h *= 1.12f, ++tries;
+				for (float need = std::cbrt(static_cast<float>(corner.size()) / limit); need > 1.12f * 1.0001f && tries + 1 < 16; need /= 1.12f) h *= 1.12f, ++tries;
 			}
 			mark_(fmt::format("| {}: lattice ({} tries, {}x{}x{} cells)", def.name, latticeTries, nx, ny, nz));
 			if (corner.size() >= kMaxPoints) {
@@ -1204,7 +1205,7 @@ namespace Cage
 				const auto* b = static_cast<const std::uint8_t*>(a_p);
 				for (std::size_t i = 0; i < a_n; ++i) h = (h ^ b[i]) * 1099511628211ull;
 			};
-			add(&kCacheVersion, 4), add(&a_in.count, 4);
+			add(&kCacheVersion, 4), add(&a_in.count, 4), add(&a_in.softMaxPoints, 4);
 			// what the cage is built from, and no more: each vertex's position (to a 200th of a unit, so float noise between two
 			// loads of one shape isn't another shape) and its skin weights and bones. Normals, colours and the rest of the vertex
 			// don't reach the cage, and hashing them made every body miss

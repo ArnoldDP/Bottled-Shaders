@@ -37,6 +37,7 @@ struct SoftBodyPhysics : public Feature
 	{
 		bool Enabled = false;        ///< Nude bodies near the camera are taken up. Off by default while the feature is in alpha.
 		bool Contact = false;        ///< Hands, limbs and other bodies press the flesh. Unfinished: off by default.
+		int Solver = 0;              ///< 0: the modal solver; 1: XPBD (experimental, for comparison).
 		int MaxBodies = 4;           ///< Bodies simulated at once: the player first, then nearest.
 		float Range = 1500.0f;       ///< Game units from the camera within which a body is taken up.
 		float ButtWeight = 1.0f;     ///< Against the measured tissue; heavier swings slower and further.

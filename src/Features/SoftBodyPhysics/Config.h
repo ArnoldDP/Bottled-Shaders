@@ -6,6 +6,7 @@ namespace SOMBody
 {
 	struct Config
 	{
+		bool  xpbd{ false };         // the soft parts are solved by XPBD (Xpbd.h) in place of their modes
 		bool  modal{ true };         // the held bodies' soft parts move by their tissue's own modes (Modal.h); off: they hold the pose
 		// the butt's and belly's weight and damping, against the measured tissue (1: as measured)
 		float buttWeight{ 1.0f }, buttDamping{ 1.0f }, bellyWeight{ 1.0f }, bellyDamping{ 1.0f };

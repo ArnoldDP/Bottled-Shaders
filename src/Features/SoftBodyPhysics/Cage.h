@@ -21,6 +21,9 @@ namespace Cage
 			std::vector<std::uint16_t> tris;  // 3 per triangle: a canal's walls, which the pelvis cage is carved along
 		};
 		std::vector<Extra> extras;
+		// the most points a soft (non-canal) part may have: past it its lattice coarsens. The XPBD solver simulates the cage
+		// directly at about 2000, which builds in a fraction of the time of the modal solver's finer cage
+		std::uint32_t softMaxPoints{ 16000 };
 	};
 
 	// one per render vertex: the four cage points of its tetrahedron (global indices), the first three barycentric

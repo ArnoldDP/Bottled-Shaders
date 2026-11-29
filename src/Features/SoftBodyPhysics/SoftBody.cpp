@@ -11,6 +11,7 @@
 #include "Modal.h"
 #include "Config.h"
 #include "Perf.h"
+#include "Xpbd.h"
 
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -175,6 +176,9 @@ namespace SoftBody
 			std::vector<float>         popPrev;   // diagnostics: the last offsets read back
 			std::vector<std::string>   popPart;   // per point: its part's name
 			std::vector<std::string>   partBone;  // per cage part: the spring bone whose swing it carries ("": none)
+			std::vector<std::string>   partName;  // per cage part: its name in the cage
+			SOMBody::Xpbd::Body        xpbd;      // the XPBD solver's state (Xpbd.h), used when the setting picks it
+			bool                       xpbdWas{ false };  // it ran last frame (a switch starts it from rest)
 			std::uint64_t              popAt{ 0 };
 			std::uint64_t              popLogged{ 0 };
 			ID3D11Buffer*              cageSums{ nullptr };     // per part, fixed point, summed each frame: volume lost, centre (x, y, z)
@@ -909,6 +913,7 @@ namespace SoftBody
 		void Release(Shape& s, bool a_live)
 		{
 			Detach(s, a_live);
+			s.xpbd.Release();
 			Drop(s.cageModalView), Drop(s.cageModal), Drop(s.modalQView), Drop(s.modalQ), s.modal.clear(), s.modalState.clear(), s.modalFrame.clear();
 			if (s.buildStop) s.buildStop->store(true), s.buildStop.reset();  // a build still running for it is no use now
 			Drop(s.cagePtPartView), Drop(s.cagePtPart), Drop(s.cagePartsView), Drop(s.cageParts), Drop(s.cageSumsView), Drop(s.cageSums), Drop(s.cageGasView), Drop(s.cageGas), Drop(s.tetCorrView), Drop(s.tetCorr), Drop(s.cageTetView), Drop(s.cageTet), Drop(s.cagePtTetView), Drop(s.cagePtTet), Drop(s.vbaseView), Drop(s.vbase), Drop(s.drawnView), Drop(s.skinDView), Drop(s.skinD), Drop(s.baseView), Drop(s.bonesView), Drop(s.ringView), Drop(s.staging), Drop(s.cagePtsView), Drop(s.cageEmbedView), Drop(s.cageGridView), Drop(s.cageGrid), Drop(s.cageGridPtsView), Drop(s.cageGridPts), Drop(s.cageSkinView), Drop(s.cageWorldView), Drop(s.cageSkin), Drop(s.cageWorld), Drop(s.cageStateView), Drop(s.cageState), Drop(s.cageNbrView), Drop(s.cageNbr), Drop(s.dbg), Drop(s.cagePts), Drop(s.cageEmbed), Drop(s.drawn), Drop(s.base), Drop(s.bones), Drop(s.ring), Drop(s.original);
@@ -1185,6 +1190,7 @@ namespace SoftBody
 				if (s.staging && s.name == "3BA") {
 					auto in = std::make_shared<Cage::Input>();
 					in->stride = s.stride, in->skinAt = s.skinAt, in->count = s.count;
+					if (SOMBody::Config::Get().xpbd) in->softMaxPoints = SOMBody::Xpbd::kSimPoints;  // simulated as built: a far quicker build
 					if (f.part->triList) in->tris.assign(f.part->triList, f.part->triList + f.part->triangles * 3);
 					for (auto b : s.palette) in->boneNames.emplace_back(b < f.skin->skinData->GetBoneCount() && f.skin->bones && f.skin->bones[b] ? f.skin->bones[b]->name.c_str() : "");
 					s.cageIn = std::move(in);
@@ -2117,6 +2123,9 @@ namespace SoftBody
 				for (std::uint32_t k = 0; k < np; ++k) s.popPart[k] = r.parts[ptPart[k]].name;
 				MakeStructured(table, s.cageParts, s.cagePartsView);
 				s.partBone.clear();
+				s.partName.clear();
+				for (const auto& pt : r.parts) s.partName.push_back(pt.name);
+				s.xpbd.Build(r, ptPart);
 				for (const auto& pt : r.parts)
 					s.partBone.push_back(pt.name == "L breast" ? "L Breast01" : pt.name == "R breast" ? "R Breast01" : pt.name == "L butt" ? "NPC L Butt" : pt.name == "R butt" ? "NPC R Butt" : pt.name == "belly" ? "NPC Belly" : "");
 				if (!table.empty()) {
@@ -3201,7 +3210,23 @@ namespace SoftBody
 						ctx->CSSetShader(g_volB, nullptr, 0);
 						ctx->Dispatch(groups, 1, 1);
 					}
-				if (g_modal && SOMBody::Config::Get().modal && !s.modal.empty() && s.cageModalView && s.modalQView) {
+				const auto& cfgNow = SOMBody::Config::Get();
+				bool        xpbdRan = false;
+				if (cfgNow.xpbd && cfgNow.modal && s.xpbd.Ready()) {  // the soft parts by XPBD (Xpbd.h), over what the springs' points did
+					if (!s.xpbdWas) s.xpbd.Reset();
+					std::vector<SOMBody::Xpbd::PartMaterial> mats(s.partName.size());
+					for (std::size_t k = 0; k < mats.size(); ++k) {
+						const auto& nm = s.partName[k];
+						const bool  butt = nm == "L butt" || nm == "R butt", belly = nm == "belly";
+						float       omega = 0.0f;
+						for (const auto& mp : s.modal)
+							if (mp.part == k && !mp.w.empty()) omega = mp.w[0];
+						mats[k] = SOMBody::Xpbd::MaterialFor(nm, butt ? cfgNow.buttWeight : belly ? cfgNow.bellyWeight : 1.0f, butt ? cfgNow.buttDamping : belly ? cfgNow.bellyDamping : 1.0f, omega);
+					}
+					xpbdRan = s.xpbd.Run(ctx, rawDt, mats, a_actor ? a_actor->GetScale() : 1.0f);
+				}
+				s.xpbdWas = xpbdRan;
+				if (!xpbdRan && g_modal && cfgNow.modal && !s.modal.empty() && s.cageModalView && s.modalQView) {
 					ctx->CSSetShader(g_modal, nullptr, 0);  // the soft parts by their modes, over what the springs' points did
 					ctx->Dispatch(groups, 1, 1);
 				}
@@ -3526,13 +3551,22 @@ namespace SoftBody
 					if (stop->load()) return;
 					auto r = std::make_shared<const Cage::Result>(Cage::Build(*in));
 					if (stop->load()) return;
+					// the XPBD solver needs only the cage: the body is taken up now, and its modes (for the modal solver) follow
+					const bool early = SOMBody::Config::Get().xpbd;
+					if (early) {
+						std::scoped_lock l(g_lock);
+						g_built.push_back({ gen, r, {} });
+					}
 					g_buildStage.store(1);
 					bool pending = false;
 					auto modes = Modal::Solve(*r, unit, Modal::Tissue{}, stop.get(), &pending);
 					if (stop->load()) return;
 					{
 						std::scoped_lock l(g_lock);
-						g_built.push_back({ gen, r, std::move(modes) });
+						// the early cage not taken up yet (the modes were in the cache): they go with it
+						auto it = early ? std::ranges::find_if(g_built, [&](const Built& b) { return b.gen == gen && b.cage == r && !b.upgrade; }) : g_built.end();
+						if (it != g_built.end()) it->modes = std::move(modes);
+						else g_built.push_back({ gen, r, std::move(modes), early });
 					}
 				}).detach();
 			}
@@ -3543,8 +3577,8 @@ namespace SoftBody
 				// the breasts' hyperelastic modes in place of their quick ones, on the cage they were solved for (if the shape
 				// still has it: rebuilt or gone since, they're dropped)
 				for (auto& h : g_held) for (auto& s : h->sw.shapes) {
-					if (s.gen != gen || h->cage != kept || !h->modes) continue;
-					auto merged = *h->modes;
+					if (s.gen != gen || h->cage != kept) continue;
+					auto merged = h->modes ? *h->modes : std::vector<Modal::Part>{};
 					for (auto& nm : modes) {
 						auto it = std::ranges::find_if(merged, [&](const Modal::Part& p) { return p.part == nm.part; });
 						if (it != merged.end()) *it = std::move(nm);
@@ -3553,7 +3587,7 @@ namespace SoftBody
 					auto keptModes = std::make_shared<const std::vector<Modal::Part>>(std::move(merged));
 					h->modes = keptModes;
 					MakeModes(s, *kept, *keptModes);
-					logger::info("modal: {}: the breasts' hyperelastic modes swapped in", s.name);
+					logger::info("modal: {}: {} parts' modes added to the cage already in use", s.name, h->modes->size());
 					return;
 				}
 				return;

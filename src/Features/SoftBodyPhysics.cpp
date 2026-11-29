@@ -3,6 +3,7 @@
 #include "Globals.h"
 #include "SoftBodyPhysics/Config.h"
 #include "SoftBodyPhysics/SoftBody.h"
+#include "SoftBodyPhysics/Xpbd.h"
 #include "Utils/DebugSection.h"
 #include "Utils/UI.h"
 
@@ -10,6 +11,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	SoftBodyPhysics::Settings,
 	Enabled,
 	Contact,
+	Solver,
 	MaxBodies,
 	Range,
 	ButtWeight,
@@ -27,6 +29,7 @@ void SoftBodyPhysics::Apply()
 {
 	const auto finite = [](float a_value, float a_fallback) { return std::isfinite(a_value) ? a_value : a_fallback; };
 	settings.MaxBodies = std::clamp(settings.MaxBodies, 1, 8);
+	settings.Solver = std::clamp(settings.Solver, 0, 1);
 	settings.Range = std::clamp(finite(settings.Range, 1500.0f), 300.0f, 5000.0f);
 	settings.ButtWeight = std::clamp(finite(settings.ButtWeight, 1.0f), 0.25f, 4.0f);
 	settings.ButtDamping = std::clamp(finite(settings.ButtDamping, 1.0f), 0.25f, 4.0f);
@@ -36,6 +39,7 @@ void SoftBodyPhysics::Apply()
 	auto& config = SOMBody::Config::Get();
 	config.nearby = settings.Enabled && !standalone;
 	config.contact = config.contactModes = settings.Contact;
+	config.xpbd = settings.Solver == 1;
 	config.maxBodies = static_cast<float>(settings.MaxBodies);
 	config.range = settings.Range;
 	config.buttWeight = settings.ButtWeight;
@@ -88,8 +92,10 @@ void SoftBodyPhysics::GameReset()
 
 void SoftBodyPhysics::Reset()
 {
-	if (installed)
+	if (installed) {
+		SOMBody::Xpbd::NewFrame();
 		SoftBody::OnPresent();
+	}
 }
 
 #define I18N_KEY_PREFIX "feature.soft_body."
@@ -133,6 +139,11 @@ void SoftBodyPhysics::DrawSettings()
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("contact_tooltip"), "Hands, limbs and nearby actors push and dent the soft parts. Unfinished: it can jitter where something rests against the body."));
 		}
+		const char* solvers[] = { T(TKEY("solver_modal"), "Modal"), T(TKEY("solver_xpbd"), "XPBD") };
+		changed |= ImGui::Combo(T(TKEY("solver"), "Solver"), &settings.Solver, solvers, IM_ARRAYSIZE(solvers));
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("solver_tooltip"), "Modal moves each soft part by its lowest natural modes, solved once per body shape. XPBD solves the flesh's tetrahedra directly every frame, in small substeps: more GPU time, and the base for proper contact later. Switch between them to compare on the same body."));
+		}
 	}
 	if (changed)
 		Apply();
@@ -153,6 +164,11 @@ void SoftBodyPhysics::DrawDebugSection()
 		ImGui::Text(T(TKEY("debug_building"), "Preparing %d: %s, %.0f s"), building.count, stage, building.seconds);
 	} else {
 		ImGui::Text("%s", T(TKEY("debug_idle"), "Nothing being prepared."));
+	}
+	if (const auto xs = SOMBody::Xpbd::LastStats(); xs.shaderFailed) {
+		ImGui::Text("%s", T(TKEY("debug_xpbd_failed"), "XPBD shaders failed to compile: the modal solver is used."));
+	} else if (xs.bodies > 0) {
+		ImGui::Text(T(TKEY("debug_xpbd"), "XPBD: %u shapes, %u coarse points, %u tetrahedra, %u colours, %u substeps"), xs.bodies, xs.coarsePoints, xs.tets, xs.colours, xs.substeps);
 	}
 }
 
