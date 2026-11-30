@@ -420,6 +420,8 @@ namespace Cage
 		// how much each genital vertex is the way in: its weight to the canal's bone and the slit's (the inner lips and hood, VaginaB1 and
 		// Clitoral1). The body's skin carries none of these on 3BA, so without them the slit rode the pelvis's coarse cells shut
 		std::vector<float> slitW(extraPos.size(), 0.0f);
+		std::vector<std::uint32_t> weldOf(extraPos.size(), ~0u);  // a genital shape's open edge: the body vertex it is stitched to
+		std::vector<std::uint8_t> rideOf(extraPos.size(), 0);  // diagnostics: 0 nothing, 1 the pelvis, 2 the canal, 3 the body's skin (the seam)
 		{
 			std::uint32_t at0 = 0;
 			for (const auto& x : a_in.extras) {
@@ -437,6 +439,12 @@ namespace Cage
 							if (b[k] < in.size() && in[b[k]]) s += DirectX::PackedVector::XMConvertHalfToFloat(h[k]);
 						slitW[at0 + i] = std::min(s, 1.0f);
 					}
+				// painted faintly (3BA's slit is blue in Outfit Studio): by the strongest, as the body's parts are
+				float strongest = 0;
+				for (std::uint32_t i = 0; i < x.count; ++i) strongest = std::max(strongest, slitW[at0 + i]);
+				logger::info("cage: {}: strongest slit weight {:.3f}", x.name, strongest);
+				if (strongest > 0.02f)
+					for (std::uint32_t i = 0; i < x.count; ++i) slitW[at0 + i] /= strongest;
 				at0 += x.count;
 			}
 		}
@@ -458,16 +466,17 @@ namespace Cage
 					auto valid = [&](std::size_t t) { return x.tris[t] < x.count && x.tris[t + 1] < x.count && x.tris[t + 2] < x.count; };
 					for (std::size_t t = 0; t + 2 < x.tris.size(); t += 3)
 						if (valid(t)) up[root(x.tris[t])] = root(x.tris[t + 1]), up[root(x.tris[t + 1])] = root(x.tris[t + 2]);
-					// a piece is the pocket when most of it lies half a unit or more behind the body's skin
+					// a piece is the pocket when most of it lies over a unit from the body's skin (the vulva's piece lies on it, a fifth of a unit
+					// off). Not which side: two units in, the nearest skin can be a thigh's or the perineum's, facing any way (a body's pocket failed that)
 					std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> deep;  // piece -> (vertices deep in, all)
 					for (std::uint32_t i = 0; i < x.count; ++i) {
 						const V3   q = extraPos[at0 + i];
 						float      d = 0;
 						const auto v = body.Nearest(q, 8.0f, d);
 						auto&      c = deep[root(i)];
-						c.first += v != ~0u && (q - pos[v]).dot(nrm[v]) < 0 && d > 0.5f ? 1 : 0, ++c.second;
+						c.first += v == ~0u || d > 1.0f ? 1 : 0, ++c.second;
 					}
-					auto pocket = [&](std::uint32_t i) { const auto& c = deep[root(i)]; return 2 * c.first >= c.second || slitW[at0 + i] > 0.3f; };
+					auto pocket = [&](std::uint32_t i) { const auto& c = deep[root(i)]; return 2 * c.first >= c.second; };
 					for (std::size_t t = 0; t + 2 < x.tris.size(); t += 3) {
 						if (!valid(t) || !pocket(x.tris[t])) continue;
 						auto& tri = canal.emplace_back(std::array<V3, 3>{ extraPos[at0 + x.tris[t]], extraPos[at0 + x.tris[t + 1]], extraPos[at0 + x.tris[t + 2]] });
@@ -1213,7 +1222,7 @@ namespace Cage
 						for (std::uint32_t i = 0; i < x.count; ++i) {
 							const V3 q = extraPos[at0 + i];
 							Embed    e{ { 0, 0, 0, 0 }, { 0, 0, 0 }, 1.0f };
-							if (holder(q, cellOf(q), e) >= -0.15f) it->second[i] = e;
+							if (holder(q, cellOf(q), e) >= -0.15f) it->second[i] = e, rideOf[at0 + i] = 2;
 						}
 					at0 += x.count;
 				}
@@ -1231,6 +1240,7 @@ namespace Cage
 						// at the seam it moves exactly as the body's skin it touches; away from the seam, fully
 						float d = 0;
 						if (auto v = body.Nearest(q, 2.0f, d); v != ~0u) em[i].blend = std::max(weightOf(v, pi), d / 2.0f);
+						if (em[i].blend > 0.0f) rideOf[at0 + i] = 1;
 					}
 					at0 += x.count;
 					out.extraEmbed.emplace_back(x.name, std::move(em));
@@ -1262,15 +1272,151 @@ namespace Cage
 				auto it = std::ranges::find_if(out.extraEmbed, [&](const auto& a_e) { return a_e.first == x.name && a_e.second.size() == x.count; });
 				if (it == out.extraEmbed.end()) it = out.extraEmbed.insert(out.extraEmbed.end(), { x.name, std::vector<Embed>(x.count, Embed{ { 0, 0, 0, 0 }, { 0, 0, 0 }, 0.0f }) });
 				auto& em = it->second;
+				// its open edge, where it is stitched to the body (an edge one triangle uses), and the ring next to it: lying on the skin
+				// isn't enough, the whole vulva piece does (1649 of 3BA_Vagina's 1905 vertices took the body's coarse ride that way)
+				std::vector<char> edge(x.count, 0);
+				{
+					std::unordered_map<std::uint64_t, int> uses;
+					auto key = [](std::uint32_t a, std::uint32_t b) { return a < b ? (std::uint64_t(a) << 32 | b) : (std::uint64_t(b) << 32 | a); };
+					for (std::size_t t = 0; t + 2 < x.tris.size(); t += 3)
+						for (int k = 0; k < 3; ++k) ++uses[key(x.tris[t + k], x.tris[t + (k + 1) % 3])];
+					for (auto [k, u] : uses)
+						if (u == 1 && (k >> 32) < x.count && std::uint32_t(k) < x.count) edge[k >> 32] = edge[std::uint32_t(k)] = 2;
+					for (std::size_t t = 0; t + 2 < x.tris.size(); t += 3) {
+						const std::uint32_t a = x.tris[t], b = x.tris[t + 1], c = x.tris[t + 2];
+						if (a >= x.count || b >= x.count || c >= x.count) continue;
+						if (edge[a] == 2 || edge[b] == 2 || edge[c] == 2)
+							for (auto q : { a, b, c }) edge[q] = std::max<char>(edge[q], 1);
+					}
+				}
 				for (std::uint32_t i = 0; i < x.count; ++i) {
 					float      d = 0;
 					const auto v = body.Nearest(extraPos[at0 + i], kDeep, d);
-					if (v != ~0u && d <= kSeam && slitW[at0 + i] <= 0.3f) {
-						em[i] = out.embed[v];
+					if (v != ~0u && d <= kSeam && edge[i]) {
+						em[i] = out.embed[v], rideOf[at0 + i] = 3;
+						if (edge[i] == 2) weldOf[at0 + i] = v;
 						continue;
 					}
 				}
 				at0 += x.count;
+			}
+		}
+		{
+			std::uint32_t at0 = 0;
+			for (const auto& x : a_in.extras) {
+				std::uint32_t all[4]{}, slit[4]{}, slitN = 0;
+				for (std::uint32_t i = 0; i < x.count; ++i) {
+					++all[rideOf[at0 + i]];
+					if (slitW[at0 + i] > 0.3f) ++slit[rideOf[at0 + i]], ++slitN;
+				}
+				{
+					std::string names;
+					for (const auto& b : x.boneNames) names += b + ",";
+					logger::info("cage: {}: stride {}, skin at {}, {} bones: {}", x.name, x.stride, x.skinAt, x.boneNames.size(), names);
+				}
+				logger::info("cage: {} rides: canal {}, pelvis {}, body skin {}, nothing {}; its slit/pocket ({} weighted to VaginaB1/Clitoral1/VaginaDeep1): canal {}, pelvis {}, body skin {}, nothing {}",
+					x.name, all[2], all[1], all[3], all[0], slitN, slit[2], slit[1], slit[3], slit[0]);
+				at0 += x.count;
+			}
+		}
+		// the opening's coordinates (see Result::opening): every vertex near the canal, of the body and of the genital shapes, placed round
+		// the canal's middle line by how far in it is, where along the slit and how far across it. A shaft unzips the slit from these (the
+		// shader's openOf), the same map for both shapes, so where they meet they move as one
+		{
+			int pc = -1;
+			for (std::size_t k = 0; k < out.parts.size(); ++k)
+				if (out.parts[k].name == "canal") pc = static_cast<int>(k);
+			bool anySlit = false;
+			for (float s_ : slitW) anySlit = anySlit || s_ > 0.3f;
+			if (pc >= 0 && out.grids[pc][1] > 1 && anySlit) {
+				const std::uint32_t first = out.grids[pc][0], cnt = out.grids[pc][1];
+				std::vector<V3>     P(cnt);
+				std::vector<float>  arc(cnt, 0.0f);
+				for (std::uint32_t j = 0; j < cnt; ++j) P[j] = { out.points[first + j][0], out.points[first + j][1], out.points[first + j][2] };
+				for (std::uint32_t j = 1; j < cnt; ++j) arc[j] = arc[j - 1] + (P[j] - P[j - 1]).len();
+				// the nearest place on the middle line: its point, the line's way there, how far along, and how far past an end
+				auto onLine = [&](V3 a_q, V3& a_c, V3& a_dir, float& a_s, float& a_past) {
+					float best = 1e30f;
+					for (std::uint32_t j = 1; j < cnt; ++j) {
+						const V3    sg = P[j] - P[j - 1];
+						const float ls = std::max(sg.dot(sg), 1e-8f), tr = (a_q - P[j - 1]).dot(sg) / ls, t = std::clamp(tr, 0.0f, 1.0f);
+						const V3    c = P[j - 1] + sg * t;
+						const float d = (a_q - c).len();
+						if (d < best) {
+							best = d, a_c = c, a_dir = sg * (1.0f / std::sqrt(ls)), a_s = arc[j - 1] + std::sqrt(ls) * t;
+							a_past = j == 1 && tr < 0 ? -tr * std::sqrt(ls) : j == cnt - 1 && tr > 1 ? (tr - 1) * std::sqrt(ls) : 0.0f;
+						}
+					}
+				};
+				auto perp = [](V3 a_v, V3 a_dir) { return a_v - a_dir * a_v.dot(a_dir); };
+				auto unit = [](V3 a_v) { const float l = a_v.len(); return l > 1e-8f ? a_v * (1.0f / l) : V3{ 0, 0, 1 }; };
+				// the slit's way across the canal: the main direction its vertices spread from the middle line in
+				double cv[3][3]{};
+				for (std::size_t i = 0; i < extraPos.size(); ++i) {
+					if (slitW[i] <= 0.3f) continue;
+					V3    c, dir;
+					float s_, past;
+					onLine(extraPos[i], c, dir, s_, past);
+					const V3    v = perp(extraPos[i] - c, dir);
+					const float a3[3]{ v.x, v.y, v.z };
+					for (int r = 0; r < 3; ++r)
+						for (int k = 0; k < 3; ++k) cv[r][k] += double(a3[r]) * a3[k];
+				}
+				V3 axis = unit(P[cnt - 1] - P[0]), sa = unit(perp(std::abs(axis.z) < 0.9f ? V3{ 0, 0, 1 } : V3{ 1, 0, 0 }, axis));
+				for (int it = 0; it < 40; ++it) {
+					const V3 m{ float(cv[0][0] * sa.x + cv[0][1] * sa.y + cv[0][2] * sa.z), float(cv[1][0] * sa.x + cv[1][1] * sa.y + cv[1][2] * sa.z),
+						float(cv[2][0] * sa.x + cv[2][1] * sa.y + cv[2][2] * sa.z) };
+					sa = unit(m);
+				}
+				// how far the slit reaches along that way, either side of the middle line, at each depth (half a unit apart)
+				constexpr float kBin = 0.5f;
+				const int       bins = static_cast<int>(arc[cnt - 1] / kBin) + 1;
+				std::vector<float> aHi(bins, -1e30f), aLo(bins, 1e30f);
+				auto binOf = [&](float a_s) { return std::clamp(static_cast<int>(a_s / kBin), 0, bins - 1); };
+				for (std::size_t i = 0; i < extraPos.size(); ++i) {
+					if (slitW[i] <= 0.3f) continue;
+					V3    c, dir;
+					float s_, past;
+					onLine(extraPos[i], c, dir, s_, past);
+					const float a = perp(extraPos[i] - c, dir).dot(unit(perp(sa, dir)));
+					const int   b = binOf(s_);
+					aHi[b] = std::max(aHi[b], a), aLo[b] = std::min(aLo[b], a);
+				}
+				for (int b = 0; b < bins; ++b)  // a depth with none: the nearest that has some
+					if (aHi[b] < -1e29f)
+						for (int k = 1; k < bins; ++k) {
+							if (b - k >= 0 && aHi[b - k] > -1e29f) { aHi[b] = aHi[b - k], aLo[b] = aLo[b - k]; break; }
+							if (b + k < bins && aHi[b + k] > -1e29f) { aHi[b] = aHi[b + k], aLo[b] = aLo[b + k]; break; }
+						}
+				auto ss = [](float a_e0, float a_e1, float a_x) { const float t = std::clamp((a_x - a_e0) / (a_e1 - a_e0), 0.0f, 1.0f); return t * t * (3 - 2 * t); };
+				std::uint32_t moved = 0;
+				auto coords = [&](V3 a_q, std::array<float, 4>* a_o) {
+					V3    c, dir;
+					float s_, past;
+					onLine(a_q, c, dir, s_, past);
+					const V3    v = perp(a_q - c, dir), x = unit(perp(sa, dir)), y = dir.cross(x);
+					const float a = v.dot(x), b = v.dot(y), w = (1 - ss(4.0f, 6.0f, v.len())) * (1 - ss(0.0f, 2.5f, past));
+					const int   bn = binOf(s_);
+					a_o[0] = { x.x, x.y, x.z, a }, a_o[1] = { y.x, y.y, y.z, b }, a_o[2] = { std::max(aHi[bn], 0.3f), std::max(-aLo[bn], 0.3f), w, 0.0f };  // w: a weld (set after)
+					moved += w > 0 ? 1 : 0;
+				};
+				auto& body = out.opening.emplace_back(std::string{}, std::vector<std::array<float, 4>>(std::size_t(n) * 3, { 0, 0, 0, 0 })).second;
+				for (std::uint32_t i = 0; i < n; ++i) coords(pos[i], &body[std::size_t(i) * 3]);
+				const std::uint32_t bodyMoved = moved;
+				std::uint32_t       at0 = 0;
+				for (const auto& x : a_in.extras) {
+					moved = 0;
+					auto& em = out.opening.emplace_back(x.name, std::vector<std::array<float, 4>>(std::size_t(x.count) * 3, { 0, 0, 0, 0 })).second;
+					for (std::uint32_t i = 0; i < x.count; ++i) {
+						coords(extraPos[at0 + i], &em[std::size_t(i) * 3]);
+						// its open edge welded: moved exactly as the body vertex it is stitched to is drawn (index + 1, and the body's stride above bit 20)
+						const std::uint32_t wv = weldOf[at0 + i] != ~0u ? (a_in.stride << 20) | (weldOf[at0 + i] + 1) : 0u;
+						std::memcpy(&em[std::size_t(i) * 3 + 2][3], &wv, 4);
+					}
+					logger::info("cage: opening: {} vertices of {} near the canal", moved, x.name);
+					at0 += x.count;
+				}
+				logger::info("cage: opening: the slit runs ({:.2f} {:.2f} {:.2f}); {} body vertices near the canal, which is {:.1f} long", sa.x, sa.y, sa.z, bodyMoved, arc[cnt - 1]);
 			}
 		}
 		out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -1280,7 +1426,7 @@ namespace Cage
 
 		// the cache: a build keyed on everything it comes from (the drawn shape, its triangles and bones, the extras, and
 		// this file's own build: changed code builds afresh)
-		constexpr std::uint32_t kCacheVersion = 7;  // raise when the build changes: the only thing that makes a cached cage stale
+		constexpr std::uint32_t kCacheVersion = 14;  // raise when the build changes: the only thing that makes a cached cage stale
 
 		std::uint64_t InputKey(const Input& a_in)
 		{
@@ -1348,6 +1494,8 @@ namespace Cage
 				for (auto& [name, em] : r.extraEmbed) o.Str(name), o.Vec(em);
 				o.Vec(r.pointBones), o.Vec(r.pointWeights), o.Vec(r.nbrs), o.Vec(r.grids), o.Vec(r.gridPts);
 				o.Pod(r.unplaced), o.Pod(r.carved), o.Pod(r.split);
+				o.Pod(std::uint32_t(r.opening.size()));
+				for (auto& [name, op] : r.opening) o.Str(name), o.Vec(op);
 				if (!o.f) return;
 			}
 			std::filesystem::rename(tmp, path, ec);  // whole or not at all
@@ -1370,7 +1518,13 @@ namespace Cage
 			r.extraEmbed.resize(extras);
 			for (auto& [name, em] : r.extraEmbed)
 				if (!i.Str(name) || !i.Vec(em)) return false;
-			return i.Vec(r.pointBones) && i.Vec(r.pointWeights) && i.Vec(r.nbrs) && i.Vec(r.grids) && i.Vec(r.gridPts) && i.Pod(r.unplaced) && i.Pod(r.carved) && i.Pod(r.split);
+			if (!(i.Vec(r.pointBones) && i.Vec(r.pointWeights) && i.Vec(r.nbrs) && i.Vec(r.grids) && i.Vec(r.gridPts) && i.Pod(r.unplaced) && i.Pod(r.carved) && i.Pod(r.split))) return false;
+			std::uint32_t openings = 0;
+			if (!i.Pod(openings) || openings > 64) return false;
+			r.opening.resize(openings);
+			for (auto& [name, op] : r.opening)
+				if (!i.Str(name) || !i.Vec(op)) return false;
+			return true;
 		}
 	}
 

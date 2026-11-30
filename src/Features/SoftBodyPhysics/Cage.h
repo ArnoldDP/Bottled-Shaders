@@ -71,6 +71,11 @@ namespace Cage
 		std::vector<std::array<std::uint32_t, 4>>  grids;    // per part: where its lattice starts in gridPts, its corners along x, y, z (0: its vertices ride tetrahedra); a canal part: its middle line instead, { first point, points, 1 if a sphincter (the anus), 0 } (in no tetrahedron)
 		std::vector<std::uint32_t>                 gridPts;  // each lattice corner's point (~0: none), x fastest
 		std::uint32_t                           unplaced{ 0 };  // part vertices that fell in no tetrahedron (should be 0)
+		// the vagina's opening, where it is its own shape (3BA, BHUNP): per vertex near the canal, 3 float4 in skin space: the slit's axis
+		// (xyz) and the vertex along it (w), the axis across (xyz) and the vertex across (w), then the slit's reach either way along it at
+		// the vertex's depth, how much the opening moves it (0: not at all) and its depth. Per shape: the body's under "", a genital shape's
+		// under its name. Empty on a body of one shape (SOMBody), whose own canal opens as it always has
+		std::vector<std::pair<std::string, std::vector<std::array<float, 4>>>> opening;
 		std::uint32_t                           carved{ 0 }, split{ 0 };  // the canal: cells taken out of it (air), points given a copy per wall
 		double                                  ms{ 0 };
 	};
