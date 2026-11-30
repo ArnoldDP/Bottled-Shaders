@@ -19,6 +19,8 @@ namespace Cage
 			std::vector<std::uint8_t> verts;
 			std::uint32_t             stride{ 0 }, count{ 0 };
 			std::vector<std::uint16_t> tris;  // 3 per triangle: a canal's walls, which the pelvis cage is carved along
+			std::uint32_t              skinAt{ 0 };
+			std::vector<std::string>   boneNames;  // by palette index: its slit (VaginaB1, Clitoral1) is part of the way in
 		};
 		std::vector<Extra> extras;
 		// the most points a soft (non-canal) part may have: past it its lattice coarsens. The XPBD solver simulates the cage

@@ -417,6 +417,29 @@ namespace Cage
 				extraPos.push_back({ f[0], f[1], f[2] });
 			}
 		const Grid extraGrid(extraPos, extraAll, 3.0f);
+		// how much each genital vertex is the way in: its weight to the canal's bone and the slit's (the inner lips and hood, VaginaB1 and
+		// Clitoral1). The body's skin carries none of these on 3BA, so without them the slit rode the pelvis's coarse cells shut
+		std::vector<float> slitW(extraPos.size(), 0.0f);
+		{
+			std::uint32_t at0 = 0;
+			for (const auto& x : a_in.extras) {
+				std::vector<bool> in(x.boneNames.size());
+				for (std::size_t b = 0; b < in.size(); ++b)
+					for (const char* m : { "VaginaB1", "Clitoral1", "VaginaDeep1" }) in[b] = in[b] || x.boneNames[b].find(m) != std::string::npos;
+				if (x.skinAt + 12 <= x.stride && !x.boneNames.empty())
+					for (std::uint32_t i = 0; i < x.count; ++i) {
+						const std::uint8_t* v = x.verts.data() + std::size_t(i) * x.stride;
+						std::uint16_t       h[4];
+						std::uint8_t        b[4];
+						std::memcpy(h, v + x.skinAt, 8), std::memcpy(b, v + x.skinAt + 8, 4);
+						float s = 0;
+						for (int k = 0; k < 4; ++k)
+							if (b[k] < in.size() && in[b[k]]) s += DirectX::PackedVector::XMConvertHalfToFloat(h[k]);
+						slitW[at0 + i] = std::min(s, 1.0f);
+					}
+				at0 += x.count;
+			}
+		}
 
 		// the canal the pelvis cage is carved along: on 3BA the vagina shape's pocket, the piece of its mesh that goes into the body (the vulva's piece
 		// lies on the skin); on a body of one shape (SOMBody) its own skin painted to VaginaDeep1, the canal's bone. Its inside is air, not flesh, so a
@@ -444,7 +467,7 @@ namespace Cage
 						auto&      c = deep[root(i)];
 						c.first += v != ~0u && (q - pos[v]).dot(nrm[v]) < 0 && d > 0.5f ? 1 : 0, ++c.second;
 					}
-					auto pocket = [&](std::uint32_t i) { const auto& c = deep[root(i)]; return 2 * c.first >= c.second; };
+					auto pocket = [&](std::uint32_t i) { const auto& c = deep[root(i)]; return 2 * c.first >= c.second || slitW[at0 + i] > 0.3f; };
 					for (std::size_t t = 0; t + 2 < x.tris.size(); t += 3) {
 						if (!valid(t) || !pocket(x.tris[t])) continue;
 						auto& tri = canal.emplace_back(std::array<V3, 3>{ extraPos[at0 + x.tris[t]], extraPos[at0 + x.tris[t + 1]], extraPos[at0 + x.tris[t + 2]] });
@@ -624,6 +647,22 @@ namespace Cage
 			if (std::string_view(def.name) == "anus")
 				for (std::uint32_t i = 0; i < n; ++i)
 					if (anusTube[i]) mark[i] = 1.0f;
+			// the canal on a body whose vagina is its own shape (3BA_Vagina, BHUNP's BaseShapeCanal): the body paints nothing to VaginaDeep1, so
+			// its canal part is the body's skin along that shape's pocket (the entrance's rim, where the pocket meets it). Without it there was no
+			// canal part, so no middle line, and nothing for the vagina shape to open round or close onto
+			if (std::string_view(def.name) == "canal" && std::ranges::all_of(mark, [](float m) { return m <= 0.0f; }) && !vaginaWall.empty()) {
+				constexpr float kRim = 1.5f;
+				V3              wlo{ 1e30f, 1e30f, 1e30f }, whi{ -1e30f, -1e30f, -1e30f };
+				for (const auto& q : vaginaWall)
+					wlo = { std::min(wlo.x, q.x), std::min(wlo.y, q.y), std::min(wlo.z, q.z) }, whi = { std::max(whi.x, q.x), std::max(whi.y, q.y), std::max(whi.z, q.z) };
+				ParallelFor(static_cast<int>(n), [&](int a_i) {
+					const V3& q = pos[a_i];
+					if (q.x < wlo.x - kRim || q.y < wlo.y - kRim || q.z < wlo.z - kRim || q.x > whi.x + kRim || q.y > whi.y + kRim || q.z > whi.z + kRim) return;
+					float best = 1e30f;
+					for (const auto& wv : vaginaWall) best = std::min(best, (wv - q).len());
+					if (best < kRim) mark[a_i] = 1.0f - best / kRim;
+				});
+			}
 			if (std::ranges::all_of(mark, [](float m) { return m <= 0.0f; })) mark.clear();
 		}
 		for (std::size_t pi = 0; pi < kPartCount; ++pi) {
@@ -740,7 +779,9 @@ namespace Cage
 			middle = middle * (1.0f / std::max(middleW, 1e-6f));
 			const Grid part(pos, sel, 3.0f);
 			const bool surround = def.kind == Kind::Surround;
-			const bool  useExtras = surround && !IsLumen(def);  // the genital shapes ride the pelvis
+			// the genital shapes ride the pelvis, and the vagina's pocket the canal's fine lattice where that holds it (as a one-shape body's own
+			// canal walls do): it opens round a shaft with the lattice, smoothly, not vertex by vertex
+			const bool  useExtras = surround && (!IsLumen(def) || std::string_view(def.name) == "canal");
 			const float reachS = def.fat > 0.0f ? def.fat : kSurroundReach;           // how deep a surround part's tissue goes
 			if (useExtras)
 				for (auto& q : extraPos) {
@@ -1163,7 +1204,20 @@ namespace Cage
 				if (owner[i] == static_cast<int>(pi)) std::copy_n(e.idx, 4, slot.idx), std::copy_n(e.bary, 3, slot.bary), slot.blend = e.blend;
 				else std::copy_n(e.idx, 4, slot.idx2), std::copy_n(e.bary, 3, slot.bary2), slot.blend2 = e.blend;
 			}
-			if (useExtras) {
+			if (useExtras && IsLumen(def)) {
+				// the canal: over the pelvis's ride, each genital vertex a canal tetrahedron holds (all but a sliver outside it)
+				std::uint32_t at0 = 0;
+				for (const auto& x : a_in.extras) {
+					auto it = std::ranges::find_if(out.extraEmbed, [&](const auto& a_e) { return a_e.first == x.name && a_e.second.size() == x.count; });
+					if (it != out.extraEmbed.end())
+						for (std::uint32_t i = 0; i < x.count; ++i) {
+							const V3 q = extraPos[at0 + i];
+							Embed    e{ { 0, 0, 0, 0 }, { 0, 0, 0 }, 1.0f };
+							if (holder(q, cellOf(q), e) >= -0.15f) it->second[i] = e;
+						}
+					at0 += x.count;
+				}
+			} else if (useExtras) {
 				std::uint32_t at0 = 0;
 				for (const auto& x : a_in.extras) {
 					std::vector<Embed> em(x.count, Embed{ { 0, 0, 0, 0 }, { 0, 0, 0 }, 0.0f });
@@ -1198,6 +1252,27 @@ namespace Cage
 			mark_("rest");
 		}
 		for (auto [c, t] : out.twins) out.embed[t] = out.embed[c];
+		// a genital shape where it meets the body moves exactly as the body's skin there: each of its vertices within kSeam of the body's skin
+		// takes that skin vertex's own ride. Riding the pelvis's coarse cells on its own, the seam opened as the body's skin moved round a shaft.
+		// Deeper in (its pocket, its inner lips) it keeps its own ride: the canal's lattice where that holds it, else the pelvis's
+		{
+			constexpr float kSeam = 0.6f, kDeep = 2.0f;
+			std::uint32_t   at0 = 0;
+			for (const auto& x : a_in.extras) {
+				auto it = std::ranges::find_if(out.extraEmbed, [&](const auto& a_e) { return a_e.first == x.name && a_e.second.size() == x.count; });
+				if (it == out.extraEmbed.end()) it = out.extraEmbed.insert(out.extraEmbed.end(), { x.name, std::vector<Embed>(x.count, Embed{ { 0, 0, 0, 0 }, { 0, 0, 0 }, 0.0f }) });
+				auto& em = it->second;
+				for (std::uint32_t i = 0; i < x.count; ++i) {
+					float      d = 0;
+					const auto v = body.Nearest(extraPos[at0 + i], kDeep, d);
+					if (v != ~0u && d <= kSeam && slitW[at0 + i] <= 0.3f) {
+						em[i] = out.embed[v];
+						continue;
+					}
+				}
+				at0 += x.count;
+			}
+		}
 		out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 		logger::info("cage: build time (ms):{}", timing);
 		return out;
@@ -1205,7 +1280,7 @@ namespace Cage
 
 		// the cache: a build keyed on everything it comes from (the drawn shape, its triangles and bones, the extras, and
 		// this file's own build: changed code builds afresh)
-		constexpr std::uint32_t kCacheVersion = 3;  // raise when the build changes: the only thing that makes a cached cage stale
+		constexpr std::uint32_t kCacheVersion = 7;  // raise when the build changes: the only thing that makes a cached cage stale
 
 		std::uint64_t InputKey(const Input& a_in)
 		{

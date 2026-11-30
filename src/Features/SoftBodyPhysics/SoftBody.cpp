@@ -209,7 +209,9 @@ namespace SoftBody
 			std::uint32_t              dbgFrame{ 0 };
 			bool                       dbgPending{ false };
 			std::uint32_t              cagePoints{ 0 };
+			bool                       split{ false };  // a body whose vagina is its own shape riding its cage: its canal's rim is the outer lips (they part, not hug)
 			std::uint32_t              stride{ 0 }, count{ 0 }, skinAt{ 0 };
+			std::vector<std::string>   boneNames;  // a rider's, by palette index (for the cage: which of it is the slit)
 			// the soft parts' modes (Modal.h): per point kModes + 3 float4 of mode shapes and static correction, and per part
 			// this frame (8 float4 each, 16 parts): its frame's rows (skin to world, w: the forcing along that skin axis), then
 			// its modes' amplitudes
@@ -448,6 +450,9 @@ namespace SoftBody
 			// where a point's rest place goes with a shaft in: in the canal, opened round the canal's own middle (its two walls each go their own way,
 			// however far off the middle the shaft runs) and the middle carried onto the shaft, fading a few units out; past the canal's ends (the
 			// lips, the deep end), opened round the shaft as before
+			// set while a genital shape's own pocket is mapped (its rider pass): it wraps the shaft (the tight map), where the body's skin round
+			// the entrance, the outer lips, only parts
+			"static bool gWrap = false;\n"
 			"float3 expandL(float3 w, float e) {\n"
 			"	float3 sd = 0; [loop] for (uint k = tightAt(), ke; k < nc.x; k = ke) { ke = chainEnd(k); uint j = nearSeg(w + sd, k, ke); sd += expandOf(w + sd, ca[j], cb[j], e, bool2(j == k, j == ke - 1)); }\n"
 			"	float best = 1e9, past = 0, arcC = 0, arcN = 0; float3 c = 0, dir = float3(0, 0, 1), endA = 0, endB = 0; uint bestL = 0xFFFF;\n"
@@ -469,7 +474,7 @@ namespace SoftBody
 			"	float op = cageGrid[bestL].z == 1 ? 1 - smoothstep(0.75, 2.0, entr) : 0;\n"
 			// the vulva at the vagina's entrance: its outer skin (the outer lips) parted by about the shaft's width, the inner (the inner lips, the walls)
 			// kept on the shaft by the tight map, the two joined smoothly between (one to one: the part fades slower than the distance grows, so nothing passes)
-			"	float opV = cageGrid[bestL].z == 1 ? 0 : (1 - smoothstep(0.75, 3.0, entr)) * smoothstep(R + 0.25, R + 1.75, l), partV = R * (1 - smoothstep(R + 1.0, R + 5.0, l));\n"
+			"	float opV = cageGrid[bestL].z == 1 || gWrap ? 0 : (1 - smoothstep(0.75, 3.0, entr)) * smoothstep(R + 0.25, R + 1.75, l), partV = R * (1 - smoothstep(R + 1.0, R + 5.0, l));\n"
 			"	float tight = max(sqrt(l * l * l * l / (l * l + r0 * r0) + R * R) - l, 0) * (1 - smoothstep(R + 1.5, R + 3.5, l)), spread = R * (1 - smoothstep(0.0, R + 3.5, l));\n"
 			"	float3 ld = l > 1e-4 ? v / l * (cageGrid[bestL].z == 1 ? lerp(tight, spread, op) : lerp(tight, max(tight, partV), opV)) : 0;\n"
 			"	float3 tr_ = (qs - c) * (1 - smoothstep(R + 0.5, R + 3.5, l)) * (R / max(R0, 1e-3));\n"  // the canal carried onto the shaft
@@ -843,7 +848,7 @@ namespace SoftBody
 			"		if (canalV) { float3 nr = ringN(id.x); float3 nw = float3(dot(r0.xyz, nr), dot(r1.xyz, nr), dot(r2.xyz, nr));\n"
 			"			{ float3 rest = world0(id.x, r0, r1, r2); float3 g = expandL(rest, 0); float lg = length(g); if (lg > 1e-4 && dot(nw, g) <= 0) { float3 nn = g / lg; float need = dot(rest + g - (x + pw), nn); if (need > 0) pw += nn * need; } }\n"
 			// the lips drawn in onto a shaft in the canal, before the smoothing (the floor above keeps them off it)
-			"			if (tightAt() < nc.x && e.blend > 0) { float3 hp = hugOf(x) * e.blend; if (abs(det) >= 1e-8) l += mul(hp, float3x3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]))) / det; }\n"
+			"			if (tightAt() < nc.x && e.blend > 0 && !(nc.w & 0x80000000)) { float3 hp = hugOf(x) * e.blend; if (abs(det) >= 1e-8) l += mul(hp, float3x3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]))) / det; }\n"
 			"		} else pw = pushE(x, 0);\n"
 			"		float gap = 1e9; [loop] for (uint k = 0; k < nc.x; ++k) { float3 ab = cb[k].xyz - ca[k].xyz; float t = saturate(dot(x - ca[k].xyz, ab) / max(dot(ab, ab), 1e-6)); gap = min(gap, length(x - ca[k].xyz - ab * t) - lerp(abs(ca[k].w), abs(cb[k].w), t)); }\n"
 			"		near_ = dot(pw, pw) > 0 || gap < 3.0;\n"
@@ -1212,6 +1217,10 @@ namespace SoftBody
 				}
 			}
 			if (IsRider(s.name) && f.part->triList) s.tris.assign(f.part->triList, f.part->triList + f.part->triangles * 3);  // the canal's pocket
+			if (IsRider(s.name)) {
+				s.boneNames.clear();
+				for (auto b : s.palette) s.boneNames.emplace_back(b < f.skin->skinData->GetBoneCount() && f.skin->bones && f.skin->bones[b] ? f.skin->bones[b]->name.c_str() : "");
+			}
 			if ((s.name == "3BA" || IsRider(s.name)) && f.num == 1 && sp->numPartitions == 1) {
 				D3D11_BUFFER_DESC sd{ od.ByteWidth, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
 				dev->CreateBuffer(&sd, nullptr, &s.staging);
@@ -2210,6 +2219,7 @@ namespace SoftBody
 					share(s.cageTetView, body->cageTetView), share(s.cagePtTetView, body->cagePtTetView), share(s.cagePtPartView, body->cagePtPartView);
 					share(s.cagePartsView, body->cagePartsView), share(s.cageGridView, body->cageGridView), share(s.cageGridPtsView, body->cageGridPtsView);
 					s.cagePoints = 0;  // the cage passes are the body's
+					body->split = true;
 					logger::info("softbody: {} shares the body's pelvis cage", s.name);
 				}
 			}
@@ -3257,7 +3267,7 @@ namespace SoftBody
 					g_flags = next;
 				}
 				smooth = g_mode == 4 && s.skinDView && s.cageEmbedView && s.cageWorldView && s.ringView && !(flags & (1024 | 16));
-				p.caps.pad[2] = flags | (smooth ? 0x100000u : 0u) | (a_set.tightAt & 127u) << 13 | (a_set.thinAt & 127u) << 24;  // 13-19: where the shafts start, 24-30: where the thin capsules do  0x100000: the vertices read the smoothed displacement
+				p.caps.pad[2] = flags | (smooth ? 0x100000u : 0u) | (a_set.tightAt & 127u) << 13 | (a_set.thinAt & 127u) << 24 | (s.split ? 0x80000000u : 0u);  // 13-19: where the shafts start, 24-30: where the thin capsules do  0x100000: the vertices read the smoothed displacement
 				flagsNow = flags;
 				for (int i = 0; i < 16; ++i)
 					for (int r = 0; r < 3; ++r) p.caps.swayR[i * 3 + r][r] = 1.0f;  // no roll
@@ -3699,7 +3709,7 @@ namespace SoftBody
 					D3D11_MAPPED_SUBRESOURCE mo{};
 					if (Context()->Map(o.staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mo) != S_OK) { ready = false; break; }
 					const auto* bytes = static_cast<const std::uint8_t*>(mo.pData);
-					extras.push_back({ o.name, std::vector<std::uint8_t>(bytes, bytes + static_cast<std::size_t>(o.count) * o.stride), o.stride, o.count, o.tris });
+					extras.push_back({ o.name, std::vector<std::uint8_t>(bytes, bytes + static_cast<std::size_t>(o.count) * o.stride), o.stride, o.count, o.tris, o.skinAt, o.boneNames });
 					Context()->Unmap(o.staging, 0);
 				}
 				if (!ready) continue;
