@@ -9,7 +9,8 @@ deformed shape land in C:/OCM/capture/seq/. Then:
       # OBJs of the region round the canal (body, vagina, shafts) for Blender (blender_view.py)
 
 Metrics, over the triangles the opening reaches (a vertex with opening weight > 0):
-  flipped    triangles facing the other way from rest (folded through)
+  flipped    triangles facing over 90 degrees from rest (a wall turning round the shaft counts too: a rough measure)
+  folds      creases: neighbouring triangles nearly flat at rest that now face apart (the skin folded back on itself)
   stretched  triangles with an edge over 3x its rest length
   crossed    vertices that rest clearly on one side of the slit and are now on the other
   weld       the largest gap between the vagina's open edge and the body vertex it is stitched to
@@ -43,6 +44,30 @@ def edge_ratio(p: np.ndarray, r: np.ndarray, t: np.ndarray) -> np.ndarray:
     return out
 
 
+def adjacent_pairs(t: np.ndarray) -> np.ndarray:
+    """pairs of triangles sharing an edge"""
+    e = np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]])
+    e.sort(axis=1)
+    f = np.tile(np.arange(len(t)), 3)
+    key = e[:, 0] * (t.max() + 1) + e[:, 1]
+    o = np.argsort(key, kind="stable")
+    k, f = key[o], f[o]
+    same = k[1:] == k[:-1]
+    return np.stack([f[:-1][same], f[1:][same]], axis=1)
+
+
+def folds(now: np.ndarray, rest_w: np.ndarray, t: np.ndarray) -> int:
+    """creases made: neighbouring triangles that met at under 60 degrees at rest and now face apart by over 120 (the skin
+    folded back on itself), whatever way the pair as a whole has turned"""
+    pr = adjacent_pairs(t)
+    if not len(pr):
+        return 0
+    nr, nn = normals(rest_w, t), normals(now, t)
+    rest_c = np.einsum("ni,ni->n", nr[pr[:, 0]], nr[pr[:, 1]])
+    now_c = np.einsum("ni,ni->n", nn[pr[:, 0]], nn[pr[:, 1]])
+    return int(((rest_c > 0.5) & (now_c < -0.5)).sum())
+
+
 def region(shape: Shape) -> np.ndarray:
     if shape.opening is None:
         return np.zeros(shape.count, bool)
@@ -56,6 +81,7 @@ def metrics(shape: Shape, frame: Frame, rest_w: np.ndarray, now: np.ndarray) -> 
     if len(t):
         out["flipped"] = int((np.einsum("ni,ni->n", normals(now, t), normals(rest_w, t)) < 0).sum())
         out["stretched"] = int((edge_ratio(now, rest_w, t) > 3).sum())
+        out["folds"] = folds(now, rest_w, t)
     if shape.opening is not None:
         A, B = shape.opening[:, 0], shape.opening[:, 1]
         sa, sb = frame.rot(A[:, :3]), frame.rot(B[:, :3])

@@ -98,6 +98,9 @@ def load_shape(folder: Path) -> Shape:
     base, tris, opening = _blocks(raw, 16)
     t = np.frombuffer(tris, dtype=np.uint16).reshape(-1, 3).astype(np.int64)
     t = t[(t < count).all(axis=1)]
+    # 3 float4 per vertex, then (a genital shape with a canal tube) 2 more per vertex: the tube's normal and depth past its seam, its length
+    tube = np.frombuffer(opening[count * 48 : count * 80], dtype=np.float32).reshape(-1, 2, 4).astype(np.float64) if len(opening) >= count * 80 else None
+    opening = opening[: count * 48]
     op = np.frombuffer(opening, dtype=np.float32).reshape(-1, 3, 4).astype(np.float64) if len(opening) >= count * 48 else None
     if op is not None:
         op = op[:count]
@@ -105,6 +108,7 @@ def load_shape(folder: Path) -> Shape:
         op_bits = np.frombuffer(opening, dtype=np.float32).reshape(-1, 3, 4)[:count, 2, 3]
         op[:, 2, 3] = op_bits.astype(np.float64)
     shape = Shape(folder.name, count, stride, _positions(base, count, stride), t, op)
+    shape.tube = tube
     for f in sorted(folder.glob("f*.bin")):
         b = f.read_bytes()
         (dt,) = struct.unpack_from("<f", b, 0)

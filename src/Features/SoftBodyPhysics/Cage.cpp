@@ -455,6 +455,7 @@ namespace Cage
 		Walls                      canalWalls;
 		auto&                      canal = canalWalls.tris;
 		std::vector<V3>            wallPos;  // its vertices
+		std::vector<char>          extraPocket(extraPos.size(), 0);  // per genital-shape vertex: in the pocket piece (the canal tube, not the vulva)
 		V3                         canalLo{ 1e30f, 1e30f, 1e30f }, canalHi{ -1e30f, -1e30f, -1e30f };
 		{
 			std::uint32_t at0 = 0;
@@ -485,7 +486,7 @@ namespace Cage
 							canalHi = { std::max(canalHi.x, q.x), std::max(canalHi.y, q.y), std::max(canalHi.z, q.z) };
 					}
 					for (std::uint32_t i = 0; i < x.count; ++i)
-						if (pocket(i)) wallPos.push_back(extraPos[at0 + i]);
+						if (pocket(i)) wallPos.push_back(extraPos[at0 + i]), extraPocket[at0 + i] = 1;
 				}
 				at0 += x.count;
 			}
@@ -1410,10 +1411,71 @@ namespace Cage
 					for (std::uint32_t i = 0; i < x.count; ++i) {
 						coords(extraPos[at0 + i], &em[std::size_t(i) * 3]);
 						// its open edge welded: moved exactly as the body vertex it is stitched to is drawn (index + 1, and the body's stride above bit 20)
-						const std::uint32_t wv = weldOf[at0 + i] != ~0u ? (a_in.stride << 20) | (weldOf[at0 + i] + 1) : 0u;
+						// bit 31: the vertex is the canal tube's (its pocket piece), which the slit's cut (SoftBody MakeCut) leaves whole
+						const std::uint32_t wv = (weldOf[at0 + i] != ~0u ? (a_in.stride << 20) | (weldOf[at0 + i] + 1) : 0u) | (extraPocket[at0 + i] ? 0x80000000u : 0u);
 						std::memcpy(&em[std::size_t(i) * 3 + 2][3], &wv, 4);
 					}
 					logger::info("cage: opening: {} vertices of {} near the canal", moved, x.name);
+					// the canal tube (its pocket piece), after the 3 per vertex: 2 more per vertex. [0] its rest normal facing away from the
+					// tube's middle (skin space) and its depth past the tube's mouth (-1: not the tube's); [1] the tube's length and its mouth's
+					// middle (skin space): one anchor for the whole tube. Each vertex's own depth measured along a straight rest axis put the
+					// anchor 1.3 units apart along a curved shaft, and the uneven stretch stacked the tube into strips (softbody-sim ingame). The shader stretches the tube along the shaft from that seam, its deep end past the tip, and pushes the
+					// tube round from the shaft's middle, near it the way its wall faces (tools/softbody-sim combo.py, tube.py)
+					{
+						std::vector<V3> nrm(x.count, V3{ 0, 0, 0 });
+						std::vector<char> seam(x.count, 0);
+						for (std::size_t t = 0; t + 2 < x.tris.size(); t += 3) {
+							const std::uint32_t a_ = x.tris[t], b_ = x.tris[t + 1], c_ = x.tris[t + 2];
+							if (a_ >= x.count || b_ >= x.count || c_ >= x.count) continue;
+							const V3 fn = (extraPos[at0 + b_] - extraPos[at0 + a_]).cross(extraPos[at0 + c_] - extraPos[at0 + a_]);
+							nrm[a_] = nrm[a_] + fn, nrm[b_] = nrm[b_] + fn, nrm[c_] = nrm[c_] + fn;
+							const int pk = extraPocket[at0 + a_] + extraPocket[at0 + b_] + extraPocket[at0 + c_];
+							if (pk > 0 && pk < 3) seam[a_] = seam[b_] = seam[c_] = 1;
+						}
+						V3       ax{ 0, 0, 0 }, inC{ 0, 0, 0 }, outC{ 0, 0, 0 };
+						unsigned nIn = 0, nOut = 0;
+						for (std::uint32_t i = 0; i < x.count; ++i) {
+							const auto* o = &em[std::size_t(i) * 3];
+							if (extraPocket[at0 + i]) ax = ax + V3{ o[0][0], o[0][1], o[0][2] }.cross(V3{ o[1][0], o[1][1], o[1][2] }), inC = inC + extraPos[at0 + i], ++nIn;
+							else outC = outC + extraPos[at0 + i], ++nOut;
+						}
+						if (nIn > 3 && ax.len() > 1e-6f) {
+							ax = unit(ax);
+							if (nOut && ax.dot(inC * (1.0f / nIn) - outC * (1.0f / nOut)) < 0) ax = ax * -1.0f;  // deeper is into the body
+							float seamAt = -1e30f, lo = 1e30f, hi = -1e30f;
+							for (std::uint32_t i = 0; i < x.count; ++i)
+								if (extraPocket[at0 + i]) {
+									const float d = extraPos[at0 + i].dot(ax);
+									lo = std::min(lo, d), hi = std::max(hi, d);
+									if (seam[i]) seamAt = std::max(seamAt, d);
+								}
+							seamAt = lo;  // the pocket piece is whole from its mouth: the mouth is the anchor
+							// the tube's middle per half-unit of depth, to turn the normals away from it (one sign for all: the mesh is wound one way)
+							const int nb = std::max(1, int((hi - lo) / 0.5f) + 1);
+							std::vector<V3> mid(nb, V3{ 0, 0, 0 });
+							std::vector<unsigned> cnt(nb, 0);
+							auto bin = [&](float a_d) { return std::clamp(int((a_d - lo) / 0.5f), 0, nb - 1); };
+							for (std::uint32_t i = 0; i < x.count; ++i)
+								if (extraPocket[at0 + i]) { const int k = bin(extraPos[at0 + i].dot(ax)); mid[k] = mid[k] + extraPos[at0 + i], ++cnt[k]; }
+							for (int k = 0; k < nb; ++k) mid[k] = cnt[k] ? mid[k] * (1.0f / cnt[k]) : V3{ 0, 0, 0 };
+							float facing = 0;
+							for (std::uint32_t i = 0; i < x.count; ++i)
+								if (extraPocket[at0 + i] && cnt[bin(extraPos[at0 + i].dot(ax))]) {
+									const V3 off = extraPos[at0 + i] - mid[bin(extraPos[at0 + i].dot(ax))];
+									facing += nrm[i].dot(off - ax * off.dot(ax));
+								}
+							const float sign = facing < 0 ? -1.0f : 1.0f, len = hi - seamAt;
+							const V3    mouth = cnt[0] ? mid[0] : V3{ 0, 0, 0 };
+							em.resize(std::size_t(x.count) * 5, { 0, 0, 0, 0 });
+							for (std::uint32_t i = 0; i < x.count; ++i) {
+								auto&    o = em[std::size_t(x.count) * 3 + std::size_t(i) * 2];
+								const V3 nn = nrm[i].len() > 1e-12f ? unit(nrm[i]) * sign : V3{ 0, 0, 0 };
+								o = { nn.x, nn.y, nn.z, extraPocket[at0 + i] ? std::max(extraPos[at0 + i].dot(ax) - seamAt, 0.0f) : -1.0f };
+								em[std::size_t(x.count) * 3 + std::size_t(i) * 2 + 1] = { len, mouth.x, mouth.y, mouth.z };
+							}
+							logger::info("cage: opening: {}'s canal tube, {} vertices, {:.2f} long past its seam with the vulva", x.name, nIn, len);
+						}
+					}
 					at0 += x.count;
 				}
 				logger::info("cage: opening: the slit runs ({:.2f} {:.2f} {:.2f}); {} body vertices near the canal, which is {:.1f} long", sa.x, sa.y, sa.z, bodyMoved, arc[cnt - 1]);
@@ -1426,7 +1488,7 @@ namespace Cage
 
 		// the cache: a build keyed on everything it comes from (the drawn shape, its triangles and bones, the extras, and
 		// this file's own build: changed code builds afresh)
-		constexpr std::uint32_t kCacheVersion = 14;  // raise when the build changes: the only thing that makes a cached cage stale
+		constexpr std::uint32_t kCacheVersion = 17;  // raise when the build changes: the only thing that makes a cached cage stale
 
 		std::uint64_t InputKey(const Input& a_in)
 		{

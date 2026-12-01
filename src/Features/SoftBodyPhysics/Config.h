@@ -14,6 +14,7 @@ namespace SOMBody
 		float coreReturn{ 1.3f };    // XPBD: how fast a breast's core swings back to its pose (Hz)
 		float firmness{ 15.0f };     // XPBD: how fast a part is drawn back to its own shape as a whole (1/s): a push moves it whole
 		float grip{ 0.1f };          // XPBD contact friction: sideways slip up to this times the push is held         // the soft parts are solved by XPBD (Xpbd.h) in place of their modes
+		bool  plainSkin{ false };    // the skin by the plain solver (springs, edge lengths, smoothing; no cut) over the cage's result
 		bool  modal{ true };         // the held bodies' soft parts move by their tissue's own modes (Modal.h); off: they hold the pose
 		// the butt's and belly's weight and damping, against the measured tissue (1: as measured)
 		float breastWeight{ 1.0f }, breastDamping{ 1.0f }, breastSag{ 0.7f }, buttSag{ 1.0f }, bellySag{ 1.0f }, buttWeight{ 1.0f }, buttDamping{ 1.0f }, bellyWeight{ 1.0f }, bellyDamping{ 1.0f };

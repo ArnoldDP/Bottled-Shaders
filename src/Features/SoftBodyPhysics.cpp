@@ -12,6 +12,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	Enabled,
 	Contact,
 	Solver,
+	PlainSkin,
 	Grip,
 	Jolt,
 	Travel,
@@ -64,6 +65,7 @@ void SoftBodyPhysics::Apply()
 	config.nearby = settings.Enabled && !standalone;
 	config.contact = config.contactModes = settings.Contact;
 	config.xpbd = settings.Solver == 1;
+	config.plainSkin = settings.PlainSkin;
 	config.grip = settings.Grip;
 	config.jolt = settings.Jolt;
 	config.travel = settings.Travel / 100.0f;
@@ -194,6 +196,10 @@ void SoftBodyPhysics::DrawSettings()
 		changed |= ImGui::Combo(T(TKEY("solver"), "Solver"), &settings.Solver, solvers, IM_ARRAYSIZE(solvers));
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("solver_tooltip"), "Modal moves each soft part by its lowest natural modes, solved once per body shape. XPBD solves the flesh's tetrahedra directly every frame, in small substeps: more GPU time, and the base for proper contact later. Switch between them to compare on the same body."));
+		}
+		changed |= ImGui::Checkbox(T(TKEY("plain_skin"), "Plain skin solver"), &settings.PlainSkin);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("plain_skin_tooltip"), "Smooths the skin with springs and edge lengths instead of cutting the vulva open around a shaft. A test of a cheaper design: it still runs over the cage."));
 		}
 		{
 			auto xpbdOnly = Util::DisableGuard(settings.Solver != 1);

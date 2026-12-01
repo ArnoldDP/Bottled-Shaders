@@ -5012,6 +5012,8 @@
     "feature.soft_body.jolt_tooltip": "XPBD only: how hard the body has to speed up, stop or turn before the flesh feels it. Higher keeps walking calm; 0 makes every step bounce.",
     "feature.soft_body.max_bodies": "Bodies at once",
     "feature.soft_body.max_bodies_tooltip": "How many bodies are simulated at the same time: the player first, then whoever is nearest the camera. Each costs GPU time every frame.",
+    "feature.soft_body.plain_skin": "Plain skin solver",
+    "feature.soft_body.plain_skin_tooltip": "Smooths the skin with springs and edge lengths instead of cutting the vulva open around a shaft. A test of a cheaper design: it still runs over the cage.",
     "feature.soft_body.range": "Range",
     "feature.soft_body.range_tooltip": "Game units from the camera within which a body is taken up. A body is let go a quarter further out, so it does not flicker at the edge.",
     "feature.soft_body.sag": "Sag in mesh",

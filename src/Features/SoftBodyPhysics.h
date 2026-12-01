@@ -38,6 +38,7 @@ struct SoftBodyPhysics : public Feature
 		bool Enabled = false;        ///< Nude bodies near the camera are taken up. Off by default while the feature is in alpha.
 		bool Contact = false;        ///< Hands, limbs and other bodies press the flesh. Unfinished: off by default.
 		int Solver = 0;              ///< 0: the modal solver; 1: XPBD (experimental, for comparison).
+		bool PlainSkin = false;      ///< The skin by springs, edge lengths and smoothing (no slit cut), over the cage. A test.
 		float Jolt = 1.5f;           ///< XPBD: body acceleration (m/s^2) the flesh ignores, so walking stays calm.
 		float Travel = 8.0f;         ///< XPBD: how far the flesh may move from its pose (cm, soft limit).
 		float CorePush = 1.0f;       ///< XPBD: how much of a push on a breast's flesh carries the whole breast (x).
