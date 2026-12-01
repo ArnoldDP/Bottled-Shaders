@@ -1109,16 +1109,14 @@ void SceneSettingsManager::ReloadOverwrites()
 
 void SceneSettingsManager::OnDataLoaded()
 {
-	gameDataReady = true;
-	if (dataLoaded)
-		TryEnsureLocationDataLoaded();
+	gameDataReady.store(true, std::memory_order_release);
 }
 
 bool SceneSettingsManager::TryEnsureLocationDataLoaded()
 {
 	if (locationDataLoaded)
 		return true;
-	if (!gameDataReady || !RE::TESDataHandler::GetSingleton())
+	if (!gameDataReady.load(std::memory_order_acquire) || !RE::TESDataHandler::GetSingleton())
 		return false;
 	if (!userSettingsDocumentLoaded)
 		LoadAllUserSettings();

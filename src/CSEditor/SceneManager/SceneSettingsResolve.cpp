@@ -41,6 +41,35 @@ static json BlendScenePeriods(const json& baseline,
 	return result;
 }
 
+static json ClampToControlRange(const SceneSettingsManager::SettingEntry& entry)
+{
+	json value = entry.value;
+	if (!value.is_number())
+		return value;
+	if (const auto* setting = FindAllowedCatalogSetting(entry.featureShortName, entry.settingPath, entry.settingKey);
+		setting && ClampCatalogNumericValue(*setting, value))
+		WarnOnceAboutClampedSceneSetting(entry.featureShortName, *setting, entry.value, value);
+	return value;
+}
+
+static bool HasAnyTombstone(const std::vector<SceneSettingsManager::SettingEntry>& sourceEntries)
+{
+	return std::any_of(sourceEntries.begin(), sourceEntries.end(),
+		[](const SceneSettingsManager::SettingEntry& entry) { return entry.deleted && !entry.paused; });
+}
+
+static bool IsHiddenByTombstone(const std::vector<SceneSettingsManager::SettingEntry>& sourceEntries,
+	const SceneSettingsManager::SettingEntry& candidate)
+{
+	if (candidate.source != SceneSettingsManager::EntrySource::Overwrite)
+		return false;
+	return std::any_of(sourceEntries.begin(), sourceEntries.end(), [&](const SceneSettingsManager::SettingEntry& entry) {
+		return entry.deleted && !entry.paused && entry.source == SceneSettingsManager::EntrySource::User &&
+		       entry.period == candidate.period &&
+		       IsSameSetting(entry, candidate.featureShortName, candidate.settingPath, candidate.settingKey);
+	});
+}
+
 void SceneSettingsManager::ResolveAndApply(bool force, bool allowLocationTransitions)
 {
 	if (resolverSuspended || sceneLayerSuspendDepth > 0)
@@ -103,7 +132,8 @@ void SceneSettingsManager::ResolveAndApply(bool force, bool allowLocationTransit
 	                                    regionId != lastResolvedRegionId || worldspaceId != lastResolvedWorldspaceId;
 	// Only walking between exterior cells of one worldspace eases; anything behind a loading screen
 	// has to be in place by the time the player sees it.
-	const bool walkedBetweenWorldspaceCells = allowLocationTransitions && cellChanged &&
+	const bool walkedBetweenWorldspaceCells = allowLocationTransitions &&
+	                                          (cellChanged || regionId != lastResolvedRegionId) &&
 	                                          !suppressLocationTransitionUntilContextResolved &&
 	                                          !interior && !lastResolvedInterior &&
 	                                          lastResolvedCellId != 0 &&
@@ -758,6 +788,7 @@ void SceneSettingsManager::CollectPeriodValueGroups(
 	const std::vector<SettingEntry>& sourceEntries, bool timeOfDayEnabled, SceneType type,
 	PeriodSettingMap& values) const
 {
+	const bool anyTombstone = HasAnyTombstone(sourceEntries);
 	// Shipped overwrites are the layer's defaults; the user's own entry for the same address wins.
 	for (auto source : { EntrySource::Overwrite, EntrySource::User }) {
 		for (const auto& entry : sourceEntries) {
@@ -769,16 +800,11 @@ void SceneSettingsManager::CollectPeriodValueGroups(
 			// A flat entry stands for every period at once.
 			const int firstPeriod = flat ? 0 : periodIndex;
 			const int lastPeriod = flat ? kPeriodCount : periodIndex + 1;
-			// A tombstone clears its periods rather than filling them, so the layer beneath shows through.
-			if (entry.deleted) {
-				if (auto valuesIt = values.find(GetEntryAddress(entry)); valuesIt != values.end())
-					for (int slot = firstPeriod; slot < lastPeriod; ++slot)
-						valuesIt->second[slot].reset();
+			if (entry.deleted || (anyTombstone && IsHiddenByTombstone(sourceEntries, entry)))
 				continue;
-			}
 			if (!IsResolvableEntry(entry, type))
 				continue;
-			const auto& value = entry.value;
+			const auto value = ClampToControlRange(entry);
 			if (!SceneBlend::IsBlendable(value))
 				continue;
 			auto& periodValues = values[GetEntryAddress(entry)];
@@ -901,8 +927,10 @@ void SceneSettingsManager::ResolveLocationLink(const std::vector<SettingEntry>& 
 		std::erase_if(periodValues, [&](const auto& item) { return resolved.contains(item.first); });
 		return;
 	}
+	const bool anyTombstone = HasAnyTombstone(linkEntries);
 	for (const auto& entry : linkEntries) {
-		if (entry.period == TimeOfDayPeriod::Count || !IsResolvableEntry(entry, SceneType::Location))
+		if (entry.period == TimeOfDayPeriod::Count || !IsResolvableEntry(entry, SceneType::Location) ||
+			entry.deleted || (anyTombstone && IsHiddenByTombstone(linkEntries, entry)))
 			continue;
 		auto address = GetEntryAddress(entry);
 		// A broader flat value is what this link's unset periods keep.
@@ -915,7 +943,7 @@ void SceneSettingsManager::ResolveLocationLink(const std::vector<SettingEntry>& 
 				periodValues[address].fill(std::optional<json>{ std::in_place, *seed });
 			resolved.erase(flatIt);
 		}
-		if (transitionDurations && !entry.deleted)
+		if (transitionDurations)
 			RecordLocationTransitionDuration(entry, address, *transitionDurations);
 	}
 	CollectPeriodValueGroups(linkEntries, true, SceneType::Location, periodValues);
@@ -958,21 +986,20 @@ void SceneSettingsManager::RecordLocationTransitionDuration(const SettingEntry& 
 void SceneSettingsManager::OverlayEntries(ResolvedSettingMap& resolved, const std::vector<SettingEntry>& sourceEntries,
 	SceneType type, EntrySource source, std::map<SettingAddress, float>* transitionDurations) const
 {
+	const bool anyTombstone = source == EntrySource::Overwrite && HasAnyTombstone(sourceEntries);
 	for (const auto& entry : sourceEntries) {
 		// Per-period entries blend through the period maps instead.
 		if (entry.source != source || entry.period != TimeOfDayPeriod::Count || !IsEntryActive(entry) ||
 			!IsSettingAllowedForType(type, entry.featureShortName, entry.settingPath, entry.settingKey))
+			continue;
+		if (entry.deleted || (anyTombstone && IsHiddenByTombstone(sourceEntries, entry)))
 			continue;
 		auto address = GetEntryAddress(entry);
 		if (!baselineSettings.contains(address))
 			continue;
 		if (transitionDurations)
 			RecordLocationTransitionDuration(entry, address, *transitionDurations);
-		// A tombstone empties the address in this layer, so whatever resolved beneath it shows through.
-		if (entry.deleted)
-			resolved.erase(address);
-		else
-			resolved[std::move(address)] = entry.value;
+		resolved[std::move(address)] = ClampToControlRange(entry);
 	}
 }
 

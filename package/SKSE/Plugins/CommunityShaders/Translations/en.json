@@ -2798,7 +2798,7 @@
     "feature.physical_sky.moon_disc_match_light": "Disc Matches Light Color",
     "feature.physical_sky.moon_disc_match_light_hint": "Tint the visible moon with its Light Color. Off uses the weather's moon glare color instead. The weather still sets how bright it is either way, so moons fade in fog and overcast.",
     "feature.physical_sky.moon_illuminance": "Lunar Illuminance",
-    "feature.physical_sky.moon_illuminance_hint": "Full-moon illuminance on a surface perpendicular to the moon, before atmospheric extinction. Other phases scale it by how much of the moon texture is lit. The visible disc brightens with it, keeping the same contrast against the ground it lights. Scales all channels together, preserving the color.",
+    "feature.physical_sky.moon_illuminance_hint": "Full-moon illuminance on a surface perpendicular to the moon, before atmospheric extinction. Other phases scale it by how much of the moon texture is lit, never below Sky Sync's New Moon Intensity. The visible disc brightens with it, keeping the same contrast against the ground it lights. Scales all channels together, preserving the color.",
     "feature.physical_sky.moon_photometry": "%s: phase %.3f, full-moon texture luminance %.4f",
     "feature.physical_sky.multiplies_directional_lighting_applied_to_sky_statics": "Multiplies directional lighting applied to sky statics.",
     "feature.physical_sky.name": "Physical Sky",
