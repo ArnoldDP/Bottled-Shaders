@@ -26,8 +26,8 @@ cbuffer VLData : register(b1)
 	int2 screenSizeMin1;
 }
 
-static const int TapOffsets[5] = { -12, -6, 0, 6, 12 };
-static const float TapWeights[5] = { 0.178400, 0.210431, 0.222338, 0.210431, 0.178400 };
+static const int TapOffsets[9] = { -12, -9, -6, -3, 0, 3, 6, 9, 12 };
+static const float TapWeights[9] = { 0.0625, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.0625 };
 // Relative linear-depth difference range over which a tap fades out, so rejection is the same near and far.
 static const float DepthRejectStart = 0.1;
 static const float DepthRejectEnd = 0.3;
@@ -57,7 +57,7 @@ groupshared float depth[TG_DIM];
 		// The center tap always has full weight, so weightSum is never zero.
 		float weightedSum = 0.0;
 		float weightSum = 0.0;
-		[unroll] for (uint i = 0; i < 5; i++)
+		[unroll] for (uint i = 0; i < 9; i++)
 		{
 			int tap = idx + TapOffsets[i];
 			float relativeDelta = abs(depth[tap] - depthValue) * rcpCenterDepth;
