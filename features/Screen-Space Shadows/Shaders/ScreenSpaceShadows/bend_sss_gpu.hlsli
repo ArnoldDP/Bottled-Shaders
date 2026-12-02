@@ -218,9 +218,13 @@ void WriteScreenSpaceShadow(DispatchParameters inParameters, int3 inGroupID, int
 	half shadowing_depth[READ_COUNT];
 	half depth_thickness_scale[READ_COUNT];
 	half sample_distance[READ_COUNT];
+	bool thin_occluder[READ_COUNT];
 
 	const half direction = -inParameters.LightCoordinate.w;
 	const half z_sign = inParameters.NearDepthValue > inParameters.FarDepthValue ? -1 : +1;
+	const half thin_radius = max(2.0, round(1.0 / (360.0 * inParameters.InvDepthTextureSize.y)));
+	static const half kThinOccluderThreshold = 0.25h;
+	static const half kThinOccluderFade = 0.75h;
 
 	int i;
 	bool is_edge = false;
@@ -268,6 +272,16 @@ void WriteScreenSpaceShadow(DispatchParameters inParameters, int3 inGroupID, int
 		static const half kDepthThicknessFloor = 1e-4h;  // Prevents division by zero in depth_scale when depth is at the far clip plane
 		depth_thickness_scale[i] = max(abs(inParameters.FarDepthValue - depths.x), kDepthThicknessFloor);
 
+		half4 thin_depths;
+		[unroll] for (int n = 0; n < 4; n++)
+		{
+			half2 thin_offset = half2(n < 2 ? thin_radius : 0, n < 2 ? 0 : thin_radius) * ((n & 1) ? -1 : 1);
+			half2 thin_coord = (read_xy + thin_offset) * inParameters.InvDepthTextureSize * inParameters.DynamicRes;
+			thin_depths[n] = all(thin_coord < inParameters.DynamicRes) ? inParameters.DepthTexture.SampleLevel(inParameters.PointBorderSampler, thin_coord, 0) : inParameters.FarDepthValue;
+		}
+		half4 thin_delta = (depths.x - thin_depths) * -z_sign;
+		thin_occluder[i] = max(min(thin_delta.x, thin_delta.y), min(thin_delta.z, thin_delta.w)) > depth_thickness_scale[i] * inParameters.BilinearThreshold * kThinOccluderThreshold;
+
 		// If depth variance is more than a specific threshold, then just use point filtering
 		bool use_point_filter = abs(depths.x - depths.y) > depth_thickness_scale[i] * inParameters.BilinearThreshold;
 
@@ -307,7 +321,7 @@ void WriteScreenSpaceShadow(DispatchParameters inParameters, int3 inGroupID, int
 
 		// Store the depth values in groupshared
 		int idx = (i * WAVE_SIZE) + inGroupThreadID.x;
-		DepthData[idx] = stored_depth;
+		DepthData[idx] = asfloat((asuint((float)stored_depth) & ~1u) | (thin_occluder[i] ? 1u : 0u));
 	}
 
 	// Sync wavefronts now groupshared DepthData is written
@@ -362,6 +376,7 @@ void WriteScreenSpaceShadow(DispatchParameters inParameters, int3 inGroupID, int
 			ray_pixels = max(abs(ray_delta.x), abs(ray_delta.y));
 		}
 	}
+	ray_pixels = min(ray_pixels, float(SAMPLE_COUNT));
 	float fade_start = ray_pixels * 0.75;
 	float fade_rcp = 1.0 / max(ray_pixels * 0.25, 1e-3);
 
@@ -377,8 +392,9 @@ void WriteScreenSpaceShadow(DispatchParameters inParameters, int3 inGroupID, int
 	{
 		[unroll] for (int j = 0; j < 4; j++)
 		{
-			half shadow_depth = DepthData[sample_index + i + j] * depth_scale;
-			half ray_fade = saturate((float(i + j + 1) - fade_start) * fade_rcp);
+			float sample_depth = DepthData[sample_index + i + j];
+			half shadow_depth = sample_depth * depth_scale;
+			half ray_fade = saturate((float(i + j + 1) - fade_start) * fade_rcp) + float(asuint(sample_depth) & 1u) * kThinOccluderFade;
 			half front_depth_delta = abs(front_start_depth - shadow_depth) + ray_fade;
 			half back_depth_delta = abs(back_start_depth - shadow_depth) + ray_fade;
 
