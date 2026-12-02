@@ -100,7 +100,7 @@ float GetSunGlareVisibility()
 #		else
 			bool isSky = sampleDepth >= 1.0;
 #		endif
-			visibleSamples += isSky;
+			visibleSamples += FrameBuffer::IsOutsideFrame(sampleUV) || isSky;
 		}
 		visibility = FlareOcclusion::GetVisibility(visibleSamples);
 	}
