@@ -124,7 +124,8 @@ float3 ApplyOutputDither(float3 color, float2 position)
 	float3 dithered = color;
 	[branch] if (!enableHDR)
 	{
-		float noise = Random::InterleavedGradientNoise(position, SharedData::FrameCount) + Random::InterleavedGradientNoise(position + float2(47.0, 17.0), SharedData::FrameCount + 7u) - 1.0;
+		uint3 hash = Random::pcg3d(uint3(uint2(position), SharedData::FrameCount));
+		float noise = float(hash.x >> 8) * (1.0 / 16777216.0) - 0.5;
 		dithered += noise * saturate(max(color.r, max(color.g, color.b)) * 255.0) / 255.0;
 	}
 	return dithered;
