@@ -149,9 +149,20 @@ namespace SoftBody
 			ID3D11ShaderResourceView*  prevView{ nullptr };
 			bool                       prevValid{ false };
 			bool                       plainWas{ false };
+			// jiggle: per palette bone a mass on a damped spring (world space): its offset, speed, and the bone's last place and speed
+			struct Jig { RE::NiPoint3 off, vel, last, lastV, tot; bool on{ false }; };
+			mutable std::vector<Jig>   jig;
+			mutable std::chrono::steady_clock::time_point jigAt{};
 			// collide mode (plain skin, a body with a split vagina): the body's plain passes wait for the vagina, its seam then held where
 			// the vagina's solve put it. followOf: per body vertex its welded vagina vertex (index + 1 | the vagina's stride << 20)
 			bool                       plainDeferred{ false };
+			// the flesh solver (Cage::Result::flesh, tools/softbody-sim/flesh.py): per vertex its softness, region, share, weld; the welded
+			// neighbours and the regions' members; how many regions (one shape-match sum each per sweep)
+			ID3D11Buffer*              fleshV{ nullptr };
+			ID3D11ShaderResourceView*  fleshVView{ nullptr };
+			ID3D11Buffer*              fleshW{ nullptr };
+			ID3D11ShaderResourceView*  fleshWView{ nullptr };
+			std::uint32_t              fleshRegions{ 0 };
 			std::vector<std::uint8_t>  plainParams;
 			ID3D11Buffer*              followOf{ nullptr };
 			ID3D11ShaderResourceView*  followOfView{ nullptr };
@@ -327,7 +338,7 @@ namespace SoftBody
 		constexpr float              kTouchRange = 160.0f;  // units between roots: another actor's hands and limbs collide with a held body
 		std::optional<std::pair<RE::ActorHandle, int>> g_want;  // asked from the menu, done on the render thread
 		int                                            g_mode = 0;
-		ID3D11ComputeShader*                           g_cs = nullptr; ID3D11ComputeShader* g_turn = nullptr; ID3D11ComputeShader* g_cage = nullptr; ID3D11ComputeShader* g_coupleA = nullptr; ID3D11ComputeShader* g_coupleB = nullptr; ID3D11ComputeShader* g_settle = nullptr; ID3D11ComputeShader* g_volA = nullptr; ID3D11ComputeShader* g_volB = nullptr; ID3D11ComputeShader* g_pTet = nullptr; ID3D11ComputeShader* g_pPt = nullptr; ID3D11ComputeShader* g_pApply = nullptr; ID3D11ComputeShader* g_pU = nullptr; ID3D11ComputeShader* g_pGas = nullptr; ID3D11ComputeShader* g_swayOut = nullptr; ID3D11ComputeShader* g_skinIn = nullptr; ID3D11ComputeShader* g_smA = nullptr; ID3D11ComputeShader* g_smB = nullptr; ID3D11ComputeShader* g_tetA = nullptr; ID3D11ComputeShader* g_tetB = nullptr; ID3D11ComputeShader* g_gatA = nullptr; ID3D11ComputeShader* g_gatB = nullptr; ID3D11ComputeShader* g_modal = nullptr; ID3D11ComputeShader* g_plainIn = nullptr; ID3D11ComputeShader* g_plainA = nullptr; ID3D11ComputeShader* g_plainB = nullptr; ID3D11ComputeShader* g_plainOut = nullptr;
+		ID3D11ComputeShader*                           g_cs = nullptr; ID3D11ComputeShader* g_turn = nullptr; ID3D11ComputeShader* g_cage = nullptr; ID3D11ComputeShader* g_coupleA = nullptr; ID3D11ComputeShader* g_coupleB = nullptr; ID3D11ComputeShader* g_settle = nullptr; ID3D11ComputeShader* g_volA = nullptr; ID3D11ComputeShader* g_volB = nullptr; ID3D11ComputeShader* g_pTet = nullptr; ID3D11ComputeShader* g_pPt = nullptr; ID3D11ComputeShader* g_pApply = nullptr; ID3D11ComputeShader* g_pU = nullptr; ID3D11ComputeShader* g_pGas = nullptr; ID3D11ComputeShader* g_swayOut = nullptr; ID3D11ComputeShader* g_skinIn = nullptr; ID3D11ComputeShader* g_smA = nullptr; ID3D11ComputeShader* g_smB = nullptr; ID3D11ComputeShader* g_tetA = nullptr; ID3D11ComputeShader* g_tetB = nullptr; ID3D11ComputeShader* g_gatA = nullptr; ID3D11ComputeShader* g_gatB = nullptr; ID3D11ComputeShader* g_modal = nullptr; ID3D11ComputeShader* g_plainIn = nullptr; ID3D11ComputeShader* g_plainA = nullptr; ID3D11ComputeShader* g_plainB = nullptr; ID3D11ComputeShader* g_plainOut = nullptr; ID3D11ComputeShader* g_fleshA = nullptr; ID3D11ComputeShader* g_fleshB = nullptr;
 		ID3D11Buffer*                                  g_params = nullptr;
 		constexpr int                                  kSmoothPairs = 12;  // Jacobi sweeps over the skin, in pairs
 
@@ -523,6 +534,9 @@ namespace SoftBody
 			"ByteAddressBuffer followOf : register(t19);\n"
 			"ByteAddressBuffer followDrawn : register(t20);\n"
 			"ByteAddressBuffer followBase : register(t21);\n"
+			"StructuredBuffer<float4> fleshV : register(t22);\n"
+			"ByteAddressBuffer fleshW : register(t23);\n"
+
 			"static float gRW = 0;\n"
 			// the canal tube stretched along the shaft (Cage: openC past 3 per vertex, its depth past the seam with the vulva and the tube's length
 			// from there): its arclength from that seam scaled so the deep end sits half a unit past the tip, each vertex keeping its offset from
@@ -980,7 +994,8 @@ namespace SoftBody
 			// the canal tube (bit 31) is one surface opened round, not two sides: its roof and floor straddle the slit's line, and freed there
 			// it fell apart into shards (capture: 87 of its 494 triangles, folds 3 -> 14..34 a frame). Plain, its place is the round opening alone
 			"int sideOf(uint v) { if (nc.w & 0x200000) return 0; uint on_, os_; openC.GetDimensions(on_, os_); if (on_ < count * 3) return 0; float4 H = openC[v * 3 + 2]; if (H.z <= 0 || (asuint(H.w) & 0x80000000)) return 0; return openC[v * 3 + 1].w >= 0 ? 1 : -1; }\n"
-						// collide mode (the vagina, 3BA split): no formula, the shaft a collision in the sweeps, out to 1.12 x its radius + 0.05 (his mesh's
+						// (the seam: free within a unit of him, held from 2.5 out, pulled toward its weld in between: a hard switch at one unit left a step)
+			// collide mode (the vagina, 3BA split): no formula, the shaft a collision in the sweeps, out to 1.12 x its radius + 0.05 (his mesh's
 			// thicker spots), its base end open (it runs on out to his body). Offline (tools/softbody-sim, one capture): flips 1838 vs 1702, lip
 			// vertices inside him 4 vs 8133. The seam is free within a unit of him: 3BA welds the vagina to the body at the opening itself
 			"uint sibOf(uint v) { uint fn_; followOf.GetDimensions(fn_); return fn_ >= count * 4 ? followOf.Load(v * 4) : 0; }\n"
@@ -988,34 +1003,107 @@ namespace SoftBody
 			"float3 shaftOut(float3 x, float grow, out float gap) { gap = 1e9; float3 best = x; float bd = 1e9; [loop] for (uint k0 = tightAt(), ke; k0 < nc.x; k0 = ke) { ke = chainEnd(k0); [loop] for (uint k = k0; k < ke; ++k) {\n"
 			"		float3 ab = cb[k].xyz - ca[k].xyz; float L2 = max(dot(ab, ab), 1e-6); float tr = dot(x - ca[k].xyz, ab) / L2, t = k == k0 ? min(tr, 1) : saturate(tr); float3 q = ca[k].xyz + ab * t; float dq = length(x - q);\n"
 			"		float r = lerp(abs(ca[k].w), abs(cb[k].w), saturate(tr)) * 1.12 + grow; if (dq - r < bd) { bd = dq - r; gap = dq - r; best = dq < r ? q + (dq > 1e-5 ? (x - q) / dq : normalize(cross(ab, float3(0.31, 0.53, 0.79)))) * r : x; } } } return best; }\n"
+			"float softOf(uint v, out float depth, out float3 jo) { uint N_, st_; bones.GetDimensions(N_, st_); uint np = N_ / 7; depth = 0; jo = 0; if (np == 0) return 0;\n"
+			"	uint o = v * stride; uint2 wh = src.Load2(o + skinAt); float4 w = float4(f16tof32(wh.x), f16tof32(wh.x >> 16), f16tof32(wh.y), f16tof32(wh.y >> 16)); uint ix = src.Load(o + skinAt + 8);\n"
+			"	uint4 bi = uint4(ix & 255, (ix >> 8) & 255, (ix >> 16) & 255, ix >> 24) + vbase[v]; float3 p = at(src, v); float sf = 0, d = 0, tw = 0;\n"
+			"	[unroll] for (uint k = 0; k < 4; ++k) if (w[k] > 0) { float4 a = bones[np * 4 + bi[k] * 3], b = bones[np * 4 + bi[k] * 3 + 1]; jo += w[k] * bones[np * 4 + bi[k] * 3 + 2].xyz; float3 ab = b.xyz - a.xyz; float t = saturate(dot(p - a.xyz, ab) / max(dot(ab, ab), 1e-6)); d += w[k] * length(p - a.xyz - ab * t); sf += w[k] * a.w; tw += w[k]; }\n"
+			"	depth = d / max(tw, 1e-6); float df = smoothstep(1.5, 9.0, depth); jo *= df / max(tw, 1e-6); return sf / max(tw, 1e-6) * df; }\n"
+			"static const float kFleshHz = 2.0, kFleshZeta = 0.15, kFleshMatch = 0.5, kFleshSmooth = 0.3, kFleshSquash = 1e-3, kFleshGravity = 420.0, kFleshInward = 0.4;\n"
+			"bool fleshOn() { uint n_, s_; fleshV.GetDimensions(n_, s_); return n_ >= count && !(nc.w & 0x400000); }\n"
+			"float3 fleshGoal(uint g, float3 q) { float4 R0 = skinD[count * 10 + g * 4], R1 = skinD[count * 10 + g * 4 + 1], R2 = skinD[count * 10 + g * 4 + 2], C = skinD[count * 10 + g * 4 + 3]; q -= C.xyz; return float3(dot(R0.xyz, q) + R0.w, dot(R1.xyz, q) + R1.w, dot(R2.xyz, q) + R2.w); }\n"
+			"void fleshRelax(uint v, uint from, uint to) {\n"
+			"	float4 T = skinD[count * 2 + v]; if (T.w > 0) { skinD[count * to + v] = skinD[count * from + v]; return; }\n"
+			"	float4 fv = fleshV[v]; uint r = asuint(fv.w); T = skinD[count * 2 + r]; float3 me = skinD[count * from + r].xyz, p0 = at(src, r);\n"
+			"	uint beg = fleshW.Load((3 + r) * 4), end = fleshW.Load((4 + r) * 4); float h = max(misc.w, 1e-4), aq = kFleshSquash / (h * h); float3 corr = 0, lap = 0; float n = 0;\n"
+			"	for (uint k = beg; k < end; ++k) { uint j = fleshW.Load(k * 4); float3 yj = skinD[count * from + j].xyz, r0 = at(src, j) - p0, d = r0 + yj - me; float L0 = length(r0), Ln = max(length(d), 1e-6), c = Ln - L0;\n"
+			"		corr += c / (2 + (c > 0 ? 0 : aq)) / Ln * d; lap += yj - skinD[count * 2 + j].xyz; n += 1; }\n"
+			"	float3 y = me; if (n > 0) y += corr / n;\n"
+			"	int g = (int)fv.y; if (g >= 0) y += kFleshMatch * fv.z * (fleshGoal(g, p0 + T.xyz) - (p0 + y));\n"
+			"	if (n > 0) y += kFleshSmooth * (lap / n - (y - T.xyz));\n"
+			"	float3 off = y - T.xyz; float lo = length(off); if (lo > 6.0) y = T.xyz + off * (6.0 / lo);\n"
+			// the body behind it: flesh dimples in a little but never sinks into a cavity (offline: breast skin 6 units under its rest surface).
+			// Pressed in, a region flattens and spreads along its floor instead
+			"	{ float3 nn = skinD[count * 5 + r].xyz; float dn = dot(y - T.xyz, nn); if (dn < -kFleshInward) y += nn * (-kFleshInward - dn); }\n"
+			"	skinD[count * to + v] = float4(y, 1);\n"
+			"}\n"
+			"groupshared float gFS[256 * 16];\n"
+			"void fleshSum(uint g, uint ti, uint from) {\n"
+			"	uint ra = fleshW.Load(8), b0 = fleshW.Load((ra + g) * 4), b1 = fleshW.Load((ra + g + 1) * 4);\n"
+			"	uint m0 = fleshW.Load(b0 * 4); float3 o = at(src, m0) + skinD[count * 2 + m0].xyz;\n"
+			"	float S[16]; [unroll] for (uint i = 0; i < 16; ++i) S[i] = 0;\n"
+			"	for (uint k = b0 + ti; k < b1; k += 256) { uint v = fleshW.Load(k * 4); float m = fleshV[v].z; float3 p = at(src, v); float3 X = p + skinD[count * from + v].xyz - o, Q = p + skinD[count * 2 + v].xyz - o;\n"
+			"		S[0] += m; S[1] += m * X.x; S[2] += m * X.y; S[3] += m * X.z; S[4] += m * Q.x; S[5] += m * Q.y; S[6] += m * Q.z;\n"
+			"		[unroll] for (uint a = 0; a < 3; ++a) [unroll] for (uint b = 0; b < 3; ++b) S[7 + a * 3 + b] += m * X[a] * Q[b]; }\n"
+			"	[unroll] for (uint i2 = 0; i2 < 16; ++i2) gFS[ti * 16 + i2] = S[i2];\n"
+			"	GroupMemoryBarrierWithGroupSync();\n"
+			"	[unroll] for (uint st = 128; st > 0; st >>= 1) { if (ti < st) { [unroll] for (uint i3 = 0; i3 < 16; ++i3) gFS[ti * 16 + i3] += gFS[(ti + st) * 16 + i3]; } GroupMemoryBarrierWithGroupSync(); }\n"
+			"	if (ti != 0) return;\n"
+			"	float M = max(gFS[0], 1e-6); float3 cx = float3(gFS[1], gFS[2], gFS[3]) / M, cq = float3(gFS[4], gFS[5], gFS[6]) / M;\n"
+			"	float3x3 A; [unroll] for (uint a2 = 0; a2 < 3; ++a2) [unroll] for (uint b2 = 0; b2 < 3; ++b2) A[a2][b2] = gFS[7 + a2 * 3 + b2] - M * cx[a2] * cq[b2];\n"
+			"	float3x3 R = float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1); float dA = determinant(A);\n"
+			"	if (dA > 1e-12) { R = A / pow(dA, 1.0 / 3.0); [loop] for (uint it = 0; it < 12; ++it) { float dR = determinant(R); if (abs(dR) < 1e-12) break; float3x3 C = float3x3(cross(R[1], R[2]), cross(R[2], R[0]), cross(R[0], R[1])); R = 0.5 * (R + C / dR); } }\n"
+			"	cx += o; cq += o;\n"
+			"	skinD[count * 10 + g * 4] = float4(R[0], cx.x); skinD[count * 10 + g * 4 + 1] = float4(R[1], cx.y); skinD[count * 10 + g * 4 + 2] = float4(R[2], cx.z); skinD[count * 10 + g * 4 + 3] = float4(cq, 1);\n"
+			"}\n"
+			"[numthreads(256, 1, 1)]\n"
+			"void fleshSumA(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) { if (gid.x < fleshW.Load(4)) fleshSum(gid.x, tid.x, 0); }\n"
+			"[numthreads(256, 1, 1)]\n"
+			"void fleshSumB(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) { if (gid.x < fleshW.Load(4)) fleshSum(gid.x, tid.x, 3); }\n"
 			"[numthreads(64, 1, 1)]\n"
 			"void plainIn(uint3 id : SV_DispatchThreadID) {\n"
 			"	if (id.x >= count) return; uint v = id.x;\n"
 			"	float3 t = atD(v) - at(src, v);\n"
 			"	uint on_, os_; openC.GetDimensions(on_, os_); uint wv = on_ >= count * 3 ? asuint(openC[v * 3 + 2].w) : 0;\n"
 			"	float held = ((wv & 0xFFFFF) != 0 || !closedFan(v)) ? 1 : 0; float4 gq = skinD[count * 3 + v]; float g = gq.w == 2 ? saturate(gq.x) : 0;\n"
-			"	if (nc.w & 0x400000) { g = 0; float gap; shaftOut(rowsW(v, atD(v)), 0.05, gap); uint sg = sibOf(v); for (uint q = 0; q < (sg >> 24); ++q) { uint j = followOf.Load((count + (sg & 0xFFFFFF) + q) * 4); float gj; shaftOut(rowsW(j, atD(j)), 0.05, gj); gap = min(gap, gj); } if (gap < 1.0) held = 0; }\n"
+			"	if (nc.w & 0x400000) { g = 0; float gap; shaftOut(rowsW(v, atD(v)), 0.05, gap); uint sg = sibOf(v); for (uint q = 0; q < (sg >> 24); ++q) { uint j = followOf.Load((count + (sg & 0xFFFFFF) + q) * 4); float gj; shaftOut(rowsW(j, atD(j)), 0.05, gj); gap = min(gap, gj); } if (held > 0 && gap < 2.5) { held = 0; g = smoothstep(1.0, 2.5, gap); } }\n"
 			"	if (nc.w & 0x800000) { uint fn_; followOf.GetDimensions(fn_); uint fw = fn_ >= count * 4 ? followOf.Load(v * 4) : 0; if (fw & 0xFFFFF) { uint fo = ((fw & 0xFFFFF) - 1) * (fw >> 20); t = asfloat(followDrawn.Load3(fo)) - asfloat(followBase.Load3(fo)); held = 2; } }\n"
 			"	float4 y = skinD[v], u = skinD[count + v]; float h = misc.w;\n"
-			"	if (y.w == 0 || held > 0 || h <= 0) { y = float4(t, 1); u = 0; }\n"
-			"	else { const float w = 6.2831853 * 8.0, z = 0.7; float wd = w * sqrt(1 - z * z), e = exp(-z * w * h), c = cos(wd * h), s = sin(wd * h);\n"
-			"		float3 q = y.xyz - t; float3 q2 = e * (q * (c + z * w / wd * s) + u.xyz * s / wd); u.xyz = e * (u.xyz * (c - z * w / wd * s) - q * (w * w / wd) * s); y.xyz = t + q2; y.xyz = lerp(y.xyz, t, g); u.xyz *= 1 - g; }\n"
+			"	bool fl = fleshOn();\n"
+			"	float4 r0, r1, r2; float arm_; vskin(v, r0, r1, r2, arm_); float dep; float3 jo = 0; float sf = (held > 0 || fl) ? 0 : softOf(v, dep, jo); float3 p0 = at(src, v), tt = t;\n"
+			"	float3x3 m = float3x3(r0.xyz, r1.xyz, r2.xyz); float det = determinant(m); float3x3 adj = float3x3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]));\n"
+			"	float wf = 6.2831853 * 10.0, z = 0.8;\n"
+			"	if (fl && abs(det) > 1e-8) { float fv = fleshV[v].x; wf = 6.2831853 * 12.0 * pow(kFleshHz / 12.0, fv); z = lerp(0.6, kFleshZeta, fv);\n"
+			"		float4 P0 = skinD[count * 7 + v], P1 = skinD[count * 8 + v], P2 = skinD[count * 9 + v];\n"
+			"		if (y.w != 0 && h > 0 && held == 0 && dot(P0.xyz, P0.xyz) > 0) { float4 q = float4(p0 + y.xyz, 1); float3 lag = mul(float3(dot(P0, q), dot(P1, q), dot(P2, q)) - float3(dot(r0, q), dot(r1, q), dot(r2, q)), adj) / det;\n"
+			"			float3 un = mul(float3(dot(P0.xyz, u.xyz), dot(P1.xyz, u.xyz), dot(P2.xyz, u.xyz)), adj) / det; if (dot(lag, lag) < 400) { y.xyz += lag; u.xyz = un; } }\n"
+			"		float3 gl = mul(float3(0, 0, -1), adj) / det; float lg = length(gl); if (lg > 1e-6) tt += fv * kFleshGravity / (wf * wf) * (gl / lg - float3(0, 0, -1)); }\n"
+
+			"	if (sf > 0 && abs(det) > 1e-8) {\n"
+			"		tt += jo;\n"
+			"		float3 gl = mul(float3(0, 0, -1), adj) / det; float lg = length(gl); if (lg > 1e-6) tt += sf * 420.0 / pow(6.2831853 * lerp(8.0, 2.6, sf), 2) * (gl / lg - float3(0, 0, -1));\n"
+			"	}\n"
+			"	if (y.w == 0 || held > 0 || h <= 0) { y = float4(tt, 1); u = 0; }\n"
+			"	else { const float w = wf; float wd = w * sqrt(1 - z * z), e = exp(-z * w * h), c = cos(wd * h), s = sin(wd * h);\n"
+			"		float3 q = y.xyz - tt; float3 q2 = e * (q * (c + z * w / wd * s) + u.xyz * s / wd); u.xyz = e * (u.xyz * (c - z * w / wd * s) - q * (w * w / wd) * s); y.xyz = tt + q2; y.xyz = lerp(y.xyz, t, g); u.xyz *= 1 - g; }\n"
+			"	u.w = 0;  /* the per-vertex bulge is off: on the nipple's tiny triangles its normals pushed apart (edges x3.7, a tube) */ skinD[count * 7 + v] = r0; skinD[count * 8 + v] = r1; skinD[count * 9 + v] = r2;\n"
+			"	if (fl) { skinD[count * 4 + v] = y; float3 nr = ringN(v); float ln = length(nr); skinD[count * 5 + v] = float4(ln > 1e-12 ? nr / ln : 0, 0); }\n"
 			"	skinD[v] = y; skinD[count + v] = u; skinD[count * 2 + v] = float4(t, held > 0 ? held : -g); skinD[count * 3 + v] = y;\n"
 			"}\n"
 			"void relax(uint v, uint from, uint to) {\n"
+			"	if (fleshOn()) { fleshRelax(v, from, to); return; }\n"
 			"	float4 T = skinD[count * 2 + v]; float4 me = skinD[count * from + v]; if (T.w > 0) { skinD[count * to + v] = me; return; }\n"
 			"	uint beg = ring.Load(v * 4), end = ring.Load(v * 4 + 4); float3 p0 = at(src, v), pi = p0 + me.xyz, corr = 0, avg = 0, tav = 0; float n = 0; int sv = sideOf(v);\n"
-			"	for (uint k = beg; k < end; ++k) { uint2 ab = ring.Load2((count + 1) * 4 + k * 8); [unroll] for (uint q = 0; q < 2; ++q) { uint j = q ? ab.y : ab.x;\n"
+			"	float Ar = 0, An = 0; float3 nrm = 0;\n"
+			"	for (uint k = beg; k < end; ++k) { uint2 ab = ring.Load2((count + 1) * 4 + k * 8); { float3 ra = at(src, ab.x) - p0, rb = at(src, ab.y) - p0; float3 cr = cross(ra, rb); nrm += cr; Ar += length(cr); An += length(cross(ra + skinD[count * from + ab.x].xyz - me.xyz, rb + skinD[count * from + ab.y].xyz - me.xyz)); }\n"
+			"		[unroll] for (uint q = 0; q < 2; ++q) { uint j = q ? ab.y : ab.x;\n"
 			"		if (sv * sideOf(j) < 0) continue; float3 yj = skinD[count * from + j].xyz, r0 = at(src, j) - p0, d = r0 + yj - me.xyz; float L0 = length(r0), L = max(length(d), 1e-6);\n"
 			"		corr += ((nc.w & 0x400000) ? 0.15 : 0.4) * (L - L0) / L * d; avg += yj; tav += skinD[count * 2 + j].xyz; n += 1; } }\n"
 			"	float3 y = me.xyz; if (n > 0) { y += corr / n; y = lerp(y, avg / n, (nc.w & 0x400000) ? 0.6 : 0.3); }\n"
 			"	if (!(nc.w & 0x400000)) { float3 Tf = n > 0 ? lerp(T.xyz, tav / n, 0.5) : T.xyz; float lt = length(Tf); if (lt > 1e-3) { float3 tn = Tf / lt; float need = dot(Tf - y, tn); if (need > 0) y += tn * need; } }\n"
-			"	float3 off = y - T.xyz; float lo = length(off); if (lo > 4.0) y = T.xyz + off * (4.0 / lo);\n"
+			"	{ float kv = skinD[count + v].w; float ln = length(nrm); if (kv > 0 && Ar > 1e-8 && ln > 1e-8 && !(nc.w & 0x400000)) { float3 nn = nrm / ln; float a = clamp(An / Ar, 0.5, 2.0);\n"
+			"		float want = clamp(0.3 * kv * (1 / a - 1), -1.0, 1.0); y += nn * 0.15 * (want - dot(y - T.xyz, nn)) * saturate(abs(a - 1) * 20); } }\n"
+			"	float3 off = y - T.xyz; float lo = length(off); if (lo > 6.0) y = T.xyz + off * (6.0 / lo);\n"
 			// the opening's ring keeps its own shape: relaxed toward rest lengths it was pulled back into the shaft (flips x3, offline)
 			"	y = lerp(y, T.xyz, -T.w);\n"
 			"	if (nc.w & 0x400000) { uint sg = sibOf(v); if (sg >> 24) { float3 sy = y; for (uint q = 0; q < (sg >> 24); ++q) { uint j = followOf.Load((count + (sg & 0xFFFFFF) + q) * 4); if (j != v) sy += skinD[count * from + j].xyz; } y = sy / (sg >> 24); } }\n"
 			"	if (nc.w & 0x400000) { float3 xw = rowsW(v, p0 + y); float gap; float3 xo = shaftOut(xw, 0.05, gap); if (gap < 0) { float3x3 m = float3x3(skinD[count * 4 + v].xyz, skinD[count * 5 + v].xyz, skinD[count * 6 + v].xyz); float dt_ = determinant(m);\n"
 			"		if (abs(dt_) > 1e-8) { float3x3 adj = float3x3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1])); y += mul(xo - xw, adj) / dt_; } } }\n"
+			// the edges too: a stretched triangle with every corner outside him still crossed him between them (a slab into the shaft). An edge
+			// near him whose middle is inside moves this end by what takes the middle out (the largest such, Jacobi; the other end does the same)
+			"	if (nc.w & 0x400000) { float3 xv = rowsW(v, p0 + y); float gv; shaftOut(xv, 1.0, gv); if (gv < 0) { float3 big = 0; float bl = 0;\n"
+			"		for (uint k = beg; k < end; ++k) { uint2 ab = ring.Load2((count + 1) * 4 + k * 8); [unroll] for (uint q = 0; q < 2; ++q) { uint j = q ? ab.y : ab.x;\n"
+			"			float3 xm = 0.5 * (xv + rowsW(j, at(src, j) + skinD[count * from + j].xyz)); float gm; float3 mo = shaftOut(xm, 0.05, gm); if (gm < 0) { float3 dm = mo - xm; float l = dot(dm, dm); if (l > bl) bl = l, big = dm; } } }\n"
+			"		if (bl > 0) { float3x3 m = float3x3(skinD[count * 4 + v].xyz, skinD[count * 5 + v].xyz, skinD[count * 6 + v].xyz); float dt_ = determinant(m); if (abs(dt_) > 1e-8) { float3x3 adj = float3x3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1])); y += mul(big, adj) / dt_; } } } }\n"
 			"	skinD[count * to + v] = float4(y, 1);\n"
 			"}\n"
 			"[numthreads(64, 1, 1)]\n"
@@ -1023,7 +1111,7 @@ namespace SoftBody
 			"[numthreads(64, 1, 1)]\n"
 			"void plainB(uint3 id : SV_DispatchThreadID) { if (id.x < count) relax(id.x, 3, 0); }\n"
 			"[numthreads(64, 1, 1)]\n"
-			"void plainOut(uint3 id : SV_DispatchThreadID) { if (id.x >= count) return; float4 y = skinD[id.x]; { float hw = skinD[count * 2 + id.x].w; if (hw > 0 && hw != 2) return; } dst.Store3(id.x * stride, asuint(at(src, id.x) + y.xyz)); }\n";
+			"void plainOut(uint3 id : SV_DispatchThreadID) { if (id.x >= count) return; float4 y = skinD[id.x]; { float hw = skinD[count * 2 + id.x].w; if (hw > 0 && hw != 2) return; if (hw <= 0 && fleshOn() && misc.w > 0) skinD[count + id.x] += float4((y.xyz - skinD[count * 4 + id.x].xyz) / misc.w, 0); } dst.Store3(id.x * stride, asuint(at(src, id.x) + y.xyz)); }\n";
 
 		ID3D11Device*        Device() { return reinterpret_cast<ID3D11Device*>(RE::BSGraphics::Renderer::GetSingleton()->GetRuntimeData().forwarder); }
 		ID3D11DeviceContext* Context() { return reinterpret_cast<ID3D11DeviceContext*>(RE::BSGraphics::Renderer::GetSingleton()->GetRuntimeData().context); }
@@ -1106,7 +1194,7 @@ namespace SoftBody
 			s.xpbd.Release();
 			Drop(s.cageModalView), Drop(s.cageModal), Drop(s.modalQView), Drop(s.modalQ), s.modal.clear(), s.modalState.clear(), s.modalFrame.clear();
 			if (s.buildStop) s.buildStop->store(true), s.buildStop.reset();  // a build still running for it is no use now
-			Drop(s.cagePtPartView), Drop(s.cagePtPart), Drop(s.cagePartsView), Drop(s.cageParts), Drop(s.cageSumsView), Drop(s.cageSums), Drop(s.cageGasView), Drop(s.cageGas), Drop(s.tetCorrView), Drop(s.tetCorr), Drop(s.cageTetView), Drop(s.cageTet), Drop(s.cagePtTetView), Drop(s.cagePtTet), Drop(s.vbaseView), Drop(s.vbase), Drop(s.drawnView), Drop(s.prevView), Drop(s.prev), Drop(s.skinDView), Drop(s.skinD), Drop(s.baseView), Drop(s.bonesView), Drop(s.ringView), Drop(s.staging), Drop(s.cagePtsView), Drop(s.cageEmbedView), Drop(s.cageGridView), Drop(s.cageGrid), Drop(s.cageGridPtsView), Drop(s.cageGridPts), Drop(s.cageSkinView), Drop(s.cageWorldView), Drop(s.cageSkin), Drop(s.cageWorld), Drop(s.cageStateView), Drop(s.cageState), Drop(s.cageNbrView), Drop(s.cageNbr), Drop(s.dbg), Drop(s.cagePts), Drop(s.cageEmbed), Drop(s.openCView), Drop(s.openC), Drop(s.drawnSRV), Drop(s.weldDrawn), Drop(s.weldBase), Drop(s.skinMView), Drop(s.skinM), Drop(s.drawn), Drop(s.base), Drop(s.bones), Drop(s.ring), Drop(s.cutIB), Drop(s.followOfView), Drop(s.followOf), Drop(s.original);
+			Drop(s.cagePtPartView), Drop(s.cagePtPart), Drop(s.cagePartsView), Drop(s.cageParts), Drop(s.cageSumsView), Drop(s.cageSums), Drop(s.cageGasView), Drop(s.cageGas), Drop(s.tetCorrView), Drop(s.tetCorr), Drop(s.cageTetView), Drop(s.cageTet), Drop(s.cagePtTetView), Drop(s.cagePtTet), Drop(s.vbaseView), Drop(s.vbase), Drop(s.drawnView), Drop(s.prevView), Drop(s.prev), Drop(s.skinDView), Drop(s.skinD), Drop(s.baseView), Drop(s.bonesView), Drop(s.ringView), Drop(s.staging), Drop(s.cagePtsView), Drop(s.cageEmbedView), Drop(s.cageGridView), Drop(s.cageGrid), Drop(s.cageGridPtsView), Drop(s.cageGridPts), Drop(s.cageSkinView), Drop(s.cageWorldView), Drop(s.cageSkin), Drop(s.cageWorld), Drop(s.cageStateView), Drop(s.cageState), Drop(s.cageNbrView), Drop(s.cageNbr), Drop(s.dbg), Drop(s.cagePts), Drop(s.cageEmbed), Drop(s.openCView), Drop(s.openC), Drop(s.drawnSRV), Drop(s.weldDrawn), Drop(s.weldBase), Drop(s.skinMView), Drop(s.skinM), Drop(s.drawn), Drop(s.base), Drop(s.bones), Drop(s.ring), Drop(s.cutIB), Drop(s.followOfView), Drop(s.followOf), Drop(s.fleshVView), Drop(s.fleshV), Drop(s.fleshWView), Drop(s.fleshW), Drop(s.original);
 		}
 
 		void Restore(SwapState& a_sw, bool a_live)
@@ -1118,7 +1206,7 @@ namespace SoftBody
 
 		// the shaders' entry points, compiled off the render thread: a compile takes seconds (minutes, once), and done where
 		// the body is taken up it froze the game. Kept on disk by a hash of the source, so a later launch only loads them
-		constexpr std::array<const char*, 26> kEntries{ "main", "turn", "cage", "coupleA", "coupleB", "settle", "volA", "volB", "pTet", "pPt", "pApply", "pU", "pGas", "swayOut", "skinIn", "smA", "smB", "tetA", "tetB", "gatA", "gatB", "modal", "plainIn", "plainA", "plainB", "plainOut" };
+		constexpr std::array<const char*, 28> kEntries{ "main", "turn", "cage", "coupleA", "coupleB", "settle", "volA", "volB", "pTet", "pPt", "pApply", "pU", "pGas", "swayOut", "skinIn", "smA", "smB", "tetA", "tetB", "gatA", "gatB", "modal", "plainIn", "plainA", "plainB", "plainOut", "fleshSumA", "fleshSumB" };
 		std::atomic<int>                       g_compile{ 0 };  // 0 not started, 1 compiling, 2 ready, 3 failed
 		std::vector<std::vector<std::uint8_t>> g_code;          // per entry, written before g_compile is set to 2
 
@@ -1204,7 +1292,7 @@ namespace SoftBody
 				return false;
 			}
 			const auto t0 = std::chrono::steady_clock::now();
-			std::array<ID3D11ComputeShader**, 26> out{ &g_cs, &g_turn, &g_cage, &g_coupleA, &g_coupleB, &g_settle, &g_volA, &g_volB, &g_pTet, &g_pPt, &g_pApply, &g_pU, &g_pGas, &g_swayOut, &g_skinIn, &g_smA, &g_smB, &g_tetA, &g_tetB, &g_gatA, &g_gatB, &g_modal, &g_plainIn, &g_plainA, &g_plainB, &g_plainOut };
+			std::array<ID3D11ComputeShader**, 28> out{ &g_cs, &g_turn, &g_cage, &g_coupleA, &g_coupleB, &g_settle, &g_volA, &g_volB, &g_pTet, &g_pPt, &g_pApply, &g_pU, &g_pGas, &g_swayOut, &g_skinIn, &g_smA, &g_smB, &g_tetA, &g_tetB, &g_gatA, &g_gatB, &g_modal, &g_plainIn, &g_plainA, &g_plainB, &g_plainOut, &g_fleshA, &g_fleshB };
 			bool ok = true;
 			for (std::size_t k = 0; k < out.size(); ++k)
 				if (FAILED(a_dev->CreateComputeShader(g_code[k].data(), g_code[k].size(), nullptr, out[k]))) logger::error("softbody: {} shader not made", kEntries[k]), ok = false;
@@ -1337,7 +1425,7 @@ namespace SoftBody
 			orig->AddRef();
 			D3D11_BUFFER_DESC bd{ od.ByteWidth, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
 			D3D11_BUFFER_DESC dd{ od.ByteWidth, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
-			const UINT        nb = std::max<UINT>(1, static_cast<UINT>(s.palette.size()) * 4);
+			const UINT        nb = std::max<UINT>(1, static_cast<UINT>(s.palette.size()) * 7);  // 4 rows per bone, then 3 each: its segment in skin space, its jiggle
 			D3D11_BUFFER_DESC md{ nb * 16, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16 };
 			dev->CreateBuffer(&bd, nullptr, &s.base);
 			dev->CreateBuffer(&dd, nullptr, &s.drawn);
@@ -1411,7 +1499,7 @@ namespace SoftBody
 				dev->CreateShaderResourceView(s.drawn, &r, &s.drawnSRV);
 			}
 			{
-				D3D11_BUFFER_DESC kd{ s.count * 112, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16 };
+				D3D11_BUFFER_DESC kd{ s.count * 160 + 8 * 64, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16 };
 				dev->CreateBuffer(&kd, nullptr, &s.skinD);
 				if (s.skinD) dev->CreateUnorderedAccessView(s.skinD, nullptr, &s.skinDView);
 			}
@@ -2274,6 +2362,21 @@ namespace SoftBody
 
 		void MakeCage(Shape& s, const Cage::Result& r)
 		{
+			if (r.flesh.size() == s.count && r.fleshWords.size() > 3 && !s.fleshVView) {
+				MakeStructured(r.flesh, s.fleshV, s.fleshVView);
+				if (s.fleshV) Util::SetResourceName(s.fleshV, "SoftBody::Flesh vertices");
+				D3D11_BUFFER_DESC      fd{ static_cast<UINT>(r.fleshWords.size() * 4), D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
+				D3D11_SUBRESOURCE_DATA init{ r.fleshWords.data(), 0, 0 };
+				if (SUCCEEDED(Device()->CreateBuffer(&fd, &init, &s.fleshW)) && s.fleshW) {
+					Util::SetResourceName(s.fleshW, "SoftBody::Flesh neighbours");
+					D3D11_SHADER_RESOURCE_VIEW_DESC v{};
+					v.Format = DXGI_FORMAT_R32_TYPELESS, v.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+					v.BufferEx = { 0, static_cast<UINT>(r.fleshWords.size()), D3D11_BUFFEREX_SRV_FLAG_RAW };
+					Device()->CreateShaderResourceView(s.fleshW, &v, &s.fleshWView);
+				}
+				s.fleshRegions = std::min<std::uint32_t>(r.fleshWords[1], 8);
+				if (!s.fleshWView) Drop(s.fleshVView), Drop(s.fleshV);
+			}
 			// the skin points of each part, at most kContactPts of them spread evenly through it
 			constexpr std::size_t kContactPts = 192;
 			s.contactPts.assign(r.parts.size(), {});
@@ -2438,6 +2541,10 @@ namespace SoftBody
 								for (std::uint32_t v = 0; v < s.count; ++v)
 									if (const auto wv = std::bit_cast<std::uint32_t>(op[std::size_t(v) * 3 + 2][3]); (wv & 0xFFFFF) && (wv & 0xFFFFF) - 1 < body->count)
 										fol[(wv & 0xFFFFF) - 1] = (v + 1) | (s.stride << 20), ++n;
+								for (auto& [fn, fl] : r.follow)  // and the body's seam vertices no weld picked
+									if (fn == s.name)
+										for (auto [bv, sv] : fl)
+											if (bv < body->count && sv < s.count && !fol[bv]) fol[bv] = (sv + 1) | (s.stride << 20), ++n;
 								D3D11_BUFFER_DESC      fd{ body->count * 4, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
 								D3D11_SUBRESOURCE_DATA init{ fol.data(), 0, 0 };
 								if (SUCCEEDED(Device()->CreateBuffer(&fd, &init, &body->followOf)) && body->followOf) {
@@ -2514,6 +2621,9 @@ namespace SoftBody
 
 		// Better Deformation's per-bone DQS strengths (its SKSE/Plugins/BetterDeformation.json), read once; empty
 		// without it (plain linear skinning)
+		// jiggle: how soft the flesh on a bone is (0 none, 1 the softest), by its name. The tissue depth scales it per vertex
+		float Softness(std::string_view n) { return Cage::Softness(n); }
+
 		const std::unordered_map<std::string, float>& DqsStrengths()
 		{
 			static const auto table = [] {
@@ -2587,9 +2697,56 @@ namespace SoftBody
 			auto*       rows = static_cast<float*>(m.pData);
 			auto*       data = s.skin->skinData.get();
 			const auto  n = data ? data->GetBoneCount() : 0u;
+			if (s.jig.size() != s.palette.size()) s.jig.assign(s.palette.size(), {});
+			const auto  now = std::chrono::steady_clock::now();
+			const float jdt = s.jigAt.time_since_epoch().count() ? std::min(std::chrono::duration<float>(now - s.jigAt).count(), 0.05f) : 0.0f;
+			s.jigAt = now;
+			// jiggle: each soft bone's flesh as a mass on a damped spring (world space). A chain (3BA's Breast01-03) is springs in a row: each
+			// link driven by where its parent's mass is, so the root sways heavy and slow, the tip (the nipple) lighter and quicker on top of it
+			if (jdt > 0 && s.skin->bones) {
+				const auto np = s.palette.size();
+				std::vector<int> link(np, 0), parentK(np, -1);
+				for (std::size_t k = 0; k < np; ++k) {
+					auto* bone = s.palette[k] < n ? s.skin->bones[s.palette[k]] : nullptr;
+					if (!bone) continue;
+					for (const char* kw : { "Breast", "Butt", "Belly" })
+						if (std::string_view(bone->name.c_str()).find(kw) != std::string_view::npos) {
+							for (std::size_t o = 0; o < np; ++o)
+								if (s.palette[o] < n && s.skin->bones[s.palette[o]] == bone->parent) parentK[k] = int(o);
+							break;
+						}
+				}
+				for (std::size_t k = 0; k < np; ++k)  // links counted in the skinned chain only (XPMSE's unskinned breast bones above it are skipped)
+					for (int q = parentK[k], g = 0; q >= 0 && g < 8; q = parentK[q], ++g) ++link[k];
+				for (int d = 0; d < 9; ++d)
+					for (std::size_t k = 0; k < np; ++k) {
+						if (link[k] != d) continue;
+						auto* bone = s.palette[k] < n ? s.skin->bones[s.palette[k]] : nullptr;
+						auto& j = s.jig[k];
+						const float soft = bone ? Softness(bone->name.c_str()) : 0.0f;
+						const RE::NiPoint3 up = parentK[k] >= 0 ? s.jig[parentK[k]].tot : RE::NiPoint3{};
+						if (!bone || soft <= 0.05f) { j.tot = up; continue; }
+						const RE::NiPoint3 bp = bone->world.translate + up;
+						const RE::NiPoint3 bv = (bp - j.last) * (1.0f / jdt);
+						if (!j.on || (bp - j.last).Length() > 30.0f) j = { {}, {}, bp, bv, up, true };
+						else {
+							const float w = 6.2831853f * (8.0f - 5.4f * soft) * (1.0f + 0.4f * std::min(d, 2)), z = 0.7f - 0.55f * soft;
+							j.vel -= bv - j.lastV;  // the driver's change of speed: the mass keeps going
+							const int   ns = 4;
+							const float h = jdt / ns;
+							for (int i = 0; i < ns; ++i) {
+								j.vel += (j.off * (-w * w) - j.vel * (2 * z * w)) * h;
+								j.off += j.vel * h;
+							}
+							if (const float l = j.off.Length(), cap = (1.0f + 5.0f * soft) / (1.0f + std::min(d, 2)); l > cap) j.off *= cap / l, j.vel *= 0.5f;
+							j.last = bp, j.lastV = bv, j.tot = up + j.off;
+						}
+					}
+			}
 			for (std::size_t k = 0; k < s.palette.size(); ++k, rows += 16) {
 				const auto b = s.palette[k];
 				std::fill(rows, rows + 16, 0.0f);
+				std::fill(static_cast<float*>(m.pData) + s.palette.size() * 16 + k * 12, static_cast<float*>(m.pData) + s.palette.size() * 16 + k * 12 + 12, 0.0f);
 				if (b >= n || !s.skin->boneWorldTransforms || !s.skin->boneWorldTransforms[b]) continue;
 				if (s.skin->bones && s.skin->bones[b]) {
 					const std::string_view bn = s.skin->bones[b]->name.c_str();
@@ -2603,6 +2760,39 @@ namespace SoftBody
 					rows[r * 4 + 1] = t.rotate.entry[r][1] * t.scale;
 					rows[r * 4 + 2] = t.rotate.entry[r][2] * t.scale;
 					rows[r * 4 + 3] = r == 0 ? t.translate.x : r == 1 ? t.translate.y : t.translate.z;
+				}
+				// jiggle: the bone as a segment in the skin's space (its origin to its farthest child's), and how soft the flesh on it is.
+				// A vertex's distance to its bones' segments is its tissue depth: the shape (BodySlide, RaceMenu) sets how much it moves
+				auto* seg = static_cast<float*>(m.pData) + s.palette.size() * 16 + k * 12;
+				if (s.skin->bones && s.skin->bones[b]) {
+					auto*                 bone = s.skin->bones[b];
+					const RE::NiTransform inv = t.Invert();
+					RE::NiPoint3          a = inv * bone->world.translate;
+					RE::NiPoint3          e = a;
+					float                 far_ = 0;
+					// a chain that ends in the flesh (breast, butt, belly): its last bones sit just under the skin (Breast03 behind the nipple),
+					// so the depth is measured from where the chain leaves the body (its first bone), as a point
+					bool                  inFlesh = false;
+					for (const char* kw : { "Breast", "Butt", "Belly" })
+						if (std::string_view(bone->name.c_str()).find(kw) != std::string_view::npos) {
+							RE::NiAVObject* root = bone;
+							while (root->parent && std::string_view(root->parent->name.c_str()).find(kw) != std::string_view::npos) root = root->parent;
+							a = e = inv * root->world.translate, inFlesh = true;
+							break;
+						}
+					if (auto* nn = inFlesh ? nullptr : bone->AsNode())
+						for (auto& c : nn->GetChildren())
+							if (c && c->AsNode()) {
+								const RE::NiPoint3 q = inv * c->world.translate;
+								if (const float d = (q - a).Length(); d > far_ && d < 60.0f) far_ = d, e = q;
+							}
+					const float soft = Softness(bone->name.c_str());
+					seg[0] = a.x, seg[1] = a.y, seg[2] = a.z, seg[3] = soft;
+					seg[4] = e.x, seg[5] = e.y, seg[6] = e.z, seg[7] = 0;
+					if (soft > 0.05f) {
+						const RE::NiPoint3 lo = inv.rotate * s.jig[k].tot * (inv.scale * soft);
+						seg[8] = lo.x, seg[9] = lo.y, seg[10] = lo.z;
+					}
 				}
 			}
 			ctx->Unmap(s.bones, 0);
@@ -3551,10 +3741,10 @@ namespace SoftBody
 				std::memcpy(m.pData, s.plainParams.data(), s.plainParams.size());
 				ctx->Unmap(g_params, 0);
 			}
-			ID3D11ShaderResourceView*  srv[22]{ s.baseView, s.bonesView, s.ringView, s.cagePtsView, s.cageEmbedView, s.cageSkinView, s.cageNbrView, s.vbaseView, s.cageTetView, s.cagePtTetView, s.cagePtPartView, s.cagePartsView, s.cageGridView, s.cageGridPtsView, s.cageModalView, s.modalQView, s.openCView, s.weldDrawn, s.weldBase, s.followOfView, v.drawnSRV, v.baseView };
+			ID3D11ShaderResourceView*  srv[24]{ s.baseView, s.bonesView, s.ringView, s.cagePtsView, s.cageEmbedView, s.cageSkinView, s.cageNbrView, s.vbaseView, s.cageTetView, s.cagePtTetView, s.cagePtPartView, s.cagePartsView, s.cageGridView, s.cageGridPtsView, s.cageModalView, s.modalQView, s.openCView, s.weldDrawn, s.weldBase, s.followOfView, v.drawnSRV, v.baseView, s.fleshVView, s.fleshWView };
 			ID3D11UnorderedAccessView* uav[8]{ s.drawnView, s.cageWorldView, s.cageStateView, s.cageSumsView, s.cageGasView, s.skinDView, s.tetCorrView, s.skinMView };
 			ctx->CSSetConstantBuffers(0, 1, &g_params);
-			ctx->CSSetShaderResources(0, 22, srv);
+			ctx->CSSetShaderResources(0, 24, srv);
 			ctx->CSSetUnorderedAccessViews(0, 8, uav, nullptr);
 			const UINT vg = (s.count + 63) / 64;
 			if (!s.plainWas) {
@@ -3564,8 +3754,10 @@ namespace SoftBody
 			ctx->CSSetShader(g_plainIn, nullptr, 0);
 			ctx->Dispatch(vg, 1, 1);
 			for (int it = 0; it < 4; ++it) {
+				if (s.fleshRegions && g_fleshA) ctx->CSSetShader(g_fleshA, nullptr, 0), ctx->Dispatch(s.fleshRegions, 1, 1);
 				ctx->CSSetShader(g_plainA, nullptr, 0);
 				ctx->Dispatch(vg, 1, 1);
+				if (s.fleshRegions && g_fleshB) ctx->CSSetShader(g_fleshB, nullptr, 0), ctx->Dispatch(s.fleshRegions, 1, 1);
 				ctx->CSSetShader(g_plainB, nullptr, 0);
 				ctx->Dispatch(vg, 1, 1);
 			}
@@ -3584,8 +3776,8 @@ namespace SoftBody
 			}
 			ID3D11UnorderedAccessView* noneU[8]{};
 			ctx->CSSetUnorderedAccessViews(0, 8, noneU, nullptr);
-			ID3D11ShaderResourceView* noneS[8]{};
-			ctx->CSSetShaderResources(14, 8, noneS);
+			ID3D11ShaderResourceView* noneS[10]{};
+			ctx->CSSetShaderResources(14, 10, noneS);
 			ctx->CSSetShader(oldCs, nullptr, 0);
 			ctx->CSSetConstantBuffers(0, 1, &oldCb);
 			ctx->CSSetShaderResources(0, 14, oldSrv);
@@ -3690,10 +3882,10 @@ namespace SoftBody
 					s.prevValid = true;
 				}
 			}
-			ID3D11ShaderResourceView*  srv[20]{ s.baseView, s.bonesView, s.ringView, s.cagePtsView, s.cageEmbedView, s.cageSkinView, s.cageNbrView, s.vbaseView, s.cageTetView, s.cagePtTetView, s.cagePtPartView, s.cagePartsView, s.cageGridView, s.cageGridPtsView, s.cageModalView, s.modalQView, s.openCView, s.weldDrawn, s.weldBase, g_collide ? s.followOfView : nullptr };
+			ID3D11ShaderResourceView*  srv[24]{ s.baseView, s.bonesView, s.ringView, s.cagePtsView, s.cageEmbedView, s.cageSkinView, s.cageNbrView, s.vbaseView, s.cageTetView, s.cagePtTetView, s.cagePtPartView, s.cagePartsView, s.cageGridView, s.cageGridPtsView, s.cageModalView, s.modalQView, s.openCView, s.weldDrawn, s.weldBase, g_collide ? s.followOfView : nullptr, nullptr, nullptr, s.fleshVView, s.fleshWView };
 			ID3D11UnorderedAccessView* uav[8]{ s.drawnView, s.cageWorldView, s.cageStateView, s.cageSumsView, s.cageGasView, s.skinDView, s.tetCorrView, s.skinMView };
 			ctx->CSSetConstantBuffers(0, 1, &g_params);
-			ctx->CSSetShaderResources(0, 20, srv);
+			ctx->CSSetShaderResources(0, 24, srv);
 			ctx->CSSetUnorderedAccessViews(0, 8, uav, nullptr);
 			SOMBody::Perf::GpuEnd(ctx, SOMBody::Perf::Gpu::Prep);
 			if (g_mode == 4 && s.cageWorldView && s.cageStateView && s.cageNbrView) {
@@ -3881,8 +4073,10 @@ namespace SoftBody
 				ctx->Dispatch(vg, 1, 1);
 				const int pairs = g_collide ? 8 : 4;
 				for (int it = 0; it < pairs; ++it) {
+					if (s.fleshRegions && g_fleshA) ctx->CSSetShader(g_fleshA, nullptr, 0), ctx->Dispatch(s.fleshRegions, 1, 1);
 					ctx->CSSetShader(g_plainA, nullptr, 0);
 					ctx->Dispatch(vg, 1, 1);
+					if (s.fleshRegions && g_fleshB) ctx->CSSetShader(g_fleshB, nullptr, 0), ctx->Dispatch(s.fleshRegions, 1, 1);
 					ctx->CSSetShader(g_plainB, nullptr, 0);
 					ctx->Dispatch(vg, 1, 1);
 				}
@@ -3984,7 +4178,7 @@ namespace SoftBody
 			ctx->CSSetShader(oldCs, nullptr, 0);
 			ctx->CSSetConstantBuffers(0, 1, &oldCb);
 			ctx->CSSetShaderResources(0, 14, oldSrv);
-			{ ID3D11ShaderResourceView* none[6]{}; ctx->CSSetShaderResources(14, 6, none); }
+			{ ID3D11ShaderResourceView* none[10]{}; ctx->CSSetShaderResources(14, 10, none); }
 			ctx->CSSetUnorderedAccessViews(0, 7, oldUav, nullptr);
 			ctx->IASetVertexBuffers(0, 2, oldVb, oldStride, oldOffset);
 			Drop(oldCs), Drop(oldCb), Drop(oldUav[0]), Drop(oldUav[1]), Drop(oldUav[2]), Drop(oldUav[3]), Drop(oldUav[4]), Drop(oldUav[5]), Drop(oldUav[6]), Drop(oldVb[0]), Drop(oldVb[1]);

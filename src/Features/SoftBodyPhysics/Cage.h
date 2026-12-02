@@ -58,8 +58,17 @@ namespace Cage
 		float         area{ 0.0f };       // the skin of its vertices
 	};
 
+	// jiggle: how soft the flesh on a bone is (0 none, 1 the softest), by its name
+	float Softness(std::string_view a_bone);
+
 	struct Result
 	{
+		// the flesh solver (tools/softbody-sim/flesh.py), per vertex: how free it is (softness, ramped up from firm flesh and eased into the
+		// pinned borders), its shape-matched region (-1: none), its share of that region, and the vertex it is welded to (bits; UV seams)
+		std::vector<std::array<float, 4>> flesh;
+		// [0] count, [1] regions, [2] where the regions' offsets start; then per vertex (count + 1) the start of its welded neighbours (absolute),
+		// the neighbours; then per region (regions + 1) the start of its members, the members
+		std::vector<std::uint32_t>        fleshWords;
 		std::vector<Part>                       parts;
 		std::vector<std::array<float, 4>>       points;  // rest position (skin space), w = depth 0 (skin) to 1 (deepest: pinned to bone)
 		std::vector<std::array<std::uint32_t, 4>> tets;
@@ -77,6 +86,10 @@ namespace Cage
 		// the vertex's depth, how much the opening moves it (0: not at all) and its depth. Per shape: the body's under "", a genital shape's
 		// under its name. Empty on a body of one shape (SOMBody), whose own canal opens as it always has
 		std::vector<std::pair<std::string, std::vector<std::array<float, 4>>>> opening;
+		// per extra shape: body vertices on the body's open edge at its seam that no vertex of it welds to, each with its nearest open-edge
+		// vertex of the shape (body index, shape index): the body follows those too (the weld picks body vertices from the shape's side and
+		// skipped 66 of 3BA's hole, which then zigzagged against their welded neighbours)
+		std::vector<std::pair<std::string, std::vector<std::array<std::uint32_t, 2>>>> follow;
 		std::uint32_t                           carved{ 0 }, split{ 0 };  // the canal: cells taken out of it (air), points given a copy per wall
 		double                                  ms{ 0 };
 	};

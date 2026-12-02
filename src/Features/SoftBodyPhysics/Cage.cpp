@@ -8,6 +8,7 @@
 #include <DirectXPackedVector.h>
 #include <atomic>
 #include <thread>
+#include <queue>
 
 namespace Cage
 {
@@ -1300,6 +1301,31 @@ namespace Cage
 						continue;
 					}
 				}
+				{  // the body's open edge at this seam, the vertices no weld picked: each to its nearest open-edge vertex of this shape
+					std::vector<char> bodyEdge(n, 0), taken(n, 0);
+					{
+						std::unordered_map<std::uint64_t, int> uses;
+						auto key = [](std::uint32_t a, std::uint32_t b) { return a < b ? (std::uint64_t(a) << 32 | b) : (std::uint64_t(b) << 32 | a); };
+						for (std::size_t t = 0; t + 2 < a_in.tris.size(); t += 3)
+							for (int k = 0; k < 3; ++k) ++uses[key(a_in.tris[t + k], a_in.tris[t + (k + 1) % 3])];
+						for (auto [k, u] : uses)
+							if (u == 1 && (k >> 32) < n && std::uint32_t(k) < n) bodyEdge[k >> 32] = bodyEdge[std::uint32_t(k)] = 1;
+					}
+					for (std::uint32_t i = 0; i < x.count; ++i)
+						if (weldOf[at0 + i] != ~0u && weldOf[at0 + i] < n) taken[weldOf[at0 + i]] = 1;
+					std::vector<std::array<std::uint32_t, 2>> fol;
+					for (std::uint32_t v = 0; v < n; ++v) {
+						if (!bodyEdge[v] || taken[v]) continue;
+						float          bd = kSeam;
+						std::uint32_t  bi = ~0u;
+						for (std::uint32_t i = 0; i < x.count; ++i)
+							if (edge[i] == 2)
+								if (const float dd = (extraPos[at0 + i] - pos[v]).len(); dd < bd) bd = dd, bi = i;
+						if (bi != ~0u) fol.push_back({ v, bi });
+					}
+					logger::info("cage: {}: {} more body vertices on its seam follow it", x.name, fol.size());
+					out.follow.push_back({ x.name, std::move(fol) });
+				}
 				at0 += x.count;
 			}
 		}
@@ -1541,7 +1567,7 @@ namespace Cage
 
 		// the cache: a build keyed on everything it comes from (the drawn shape, its triangles and bones, the extras, and
 		// this file's own build: changed code builds afresh)
-		constexpr std::uint32_t kCacheVersion = 18;  // raise when the build changes: the only thing that makes a cached cage stale
+		constexpr std::uint32_t kCacheVersion = 19;  // raise when the build changes: the only thing that makes a cached cage stale
 
 		std::uint64_t InputKey(const Input& a_in)
 		{
@@ -1611,6 +1637,8 @@ namespace Cage
 				o.Pod(r.unplaced), o.Pod(r.carved), o.Pod(r.split);
 				o.Pod(std::uint32_t(r.opening.size()));
 				for (auto& [name, op] : r.opening) o.Str(name), o.Vec(op);
+				o.Pod(std::uint32_t(r.follow.size()));
+				for (auto& [name, fl] : r.follow) o.Str(name), o.Vec(fl);
 				if (!o.f) return;
 			}
 			std::filesystem::rename(tmp, path, ec);  // whole or not at all
@@ -1639,7 +1667,162 @@ namespace Cage
 			r.opening.resize(openings);
 			for (auto& [name, op] : r.opening)
 				if (!i.Str(name) || !i.Vec(op)) return false;
+			std::uint32_t follows = 0;
+			if (!i.Pod(follows) || follows > 64) return false;
+			r.follow.resize(follows);
+			for (auto& [name, fl] : r.follow)
+				if (!i.Str(name) || !i.Vec(fl)) return false;
 			return true;
+		}
+	}
+
+
+	float Softness(std::string_view n)
+	{
+		struct R { const char* k; float s; };
+		static constexpr R kTable[]{ { "Breast", 1.0f }, { "Butt", 0.9f }, { "Belly", 0.75f }, { "Thigh", 0.5f }, { "Pelvis", 0.45f }, { "Pussy", 0.35f }, { "Vagina", 0.35f }, { "Labia", 0.35f },
+			{ "Clit", 0.2f }, { "Calf", 0.25f }, { "UpperArm", 0.3f }, { "Spine", 0.2f }, { "Clavicle", 0.1f }, { "Forearm", 0.1f }, { "Head", 0.0f }, { "Neck", 0.05f }, { "Hand", 0.0f }, { "Finger", 0.0f }, { "Foot", 0.0f }, { "Toe", 0.0f } };
+		for (auto& r : kTable)
+			if (n.find(r.k) != std::string_view::npos) return r.s;
+		return 0.1f;
+	}
+
+	namespace
+	{
+		// the flesh solver's per-vertex data (tools/softbody-sim/flesh.py: the same steps, the same numbers)
+		void BuildFlesh(const Input& a_in, Result& r)
+		{
+			const std::uint32_t n = a_in.count;
+			if (!n || a_in.verts.size() < std::size_t(n) * a_in.stride || a_in.tris.size() < 3) return;
+			std::vector<V3>                    pos(n);
+			std::vector<std::array<float, 4>>  w(n);
+			std::vector<std::array<std::uint8_t, 4>> ix(n);
+			for (std::uint32_t i = 0; i < n; ++i) {
+				const std::uint8_t* v = a_in.verts.data() + std::size_t(i) * a_in.stride;
+				std::memcpy(&pos[i], v, 12);
+				std::uint16_t h[4];
+				std::memcpy(h, v + a_in.skinAt, 8);
+				float tw = 0;
+				for (int k = 0; k < 4; ++k) tw += (w[i][k] = DirectX::PackedVector::XMConvertHalfToFloat(h[k]));
+				for (int k = 0; k < 4; ++k) w[i][k] /= std::max(tw, 1e-9f);
+				std::memcpy(ix[i].data(), v + a_in.skinAt + 8, 4);
+			}
+			// weld by place: a UV seam's copies are one vertex
+			std::vector<std::uint32_t> rep(n);
+			{
+				std::unordered_map<std::uint64_t, std::uint32_t> at;
+				for (std::uint32_t i = 0; i < n; ++i) {
+					auto q = [](float a) { return std::uint64_t(std::int64_t(std::floor(a * 1000.0f)) & 0x1FFFFF); };
+					const auto key = q(pos[i].x) | q(pos[i].y) << 21 | q(pos[i].z) << 42;
+					rep[i] = at.try_emplace(key, i).first->second;
+				}
+			}
+			// edges between representatives, and the open ones (held)
+			std::unordered_map<std::uint64_t, int> uses;
+			auto key = [](std::uint32_t a, std::uint32_t b) { return a < b ? (std::uint64_t(a) << 32 | b) : (std::uint64_t(b) << 32 | a); };
+			for (std::size_t t = 0; t + 2 < a_in.tris.size(); t += 3) {
+				std::uint32_t c[3]{ a_in.tris[t], a_in.tris[t + 1], a_in.tris[t + 2] };
+				if (c[0] >= n || c[1] >= n || c[2] >= n) continue;
+				for (int k = 0; k < 3; ++k)
+					if (rep[c[k]] != rep[c[(k + 1) % 3]]) ++uses[key(rep[c[k]], rep[c[(k + 1) % 3]])];
+			}
+			std::vector<std::vector<std::uint32_t>> nb(n);
+			std::vector<char> held(n, 0);
+			for (auto [k, u] : uses) {
+				const auto a = std::uint32_t(k >> 32), b = std::uint32_t(k);
+				nb[a].push_back(b), nb[b].push_back(a);
+				if (u == 1) held[a] = held[b] = 1;
+			}
+			auto smooth = [&](std::vector<float> v, int rounds) {
+				std::vector<float> o(n);
+				for (int it = 0; it < rounds; ++it) {
+					for (std::uint32_t i = 0; i < n; ++i) {
+						if (rep[i] != i || nb[i].empty()) { o[i] = v[i]; continue; }
+						float s = 0;
+						for (auto j : nb[i]) s += v[j];
+						o[i] = 0.5f * v[i] + 0.5f * s / float(nb[i].size());
+					}
+					v.swap(o);
+				}
+				for (std::uint32_t i = 0; i < n; ++i) v[i] = v[rep[i]];
+				return v;
+			};
+			auto along = [&](const std::vector<char>& from) {  // distance along the skin from the marked vertices
+				std::vector<float> d(n, 1e9f);
+				using E = std::pair<float, std::uint32_t>;
+				std::priority_queue<E, std::vector<E>, std::greater<E>> q;
+				for (std::uint32_t i = 0; i < n; ++i)
+					if (rep[i] == i && from[i]) d[i] = 0, q.push({ 0.0f, i });
+				while (!q.empty()) {
+					auto [dv, i] = q.top();
+					q.pop();
+					if (dv > d[i]) continue;
+					for (auto j : nb[i])
+						if (const float nd = dv + (pos[i] - pos[j]).len(); nd < d[j]) d[j] = nd, q.push({ nd, j });
+				}
+				for (std::uint32_t i = 0; i < n; ++i) d[i] = d[rep[i]];
+				return d;
+			};
+			std::vector<float> boneSoft(a_in.boneNames.size());
+			for (std::size_t b = 0; b < boneSoft.size(); ++b) boneSoft[b] = Softness(a_in.boneNames[b]);
+			std::vector<float> soft(n, 0.0f);
+			for (std::uint32_t i = 0; i < n; ++i)
+				for (int k = 0; k < 4; ++k)
+					if (ix[i][k] < boneSoft.size()) soft[i] += w[i][k] * boneSoft[ix[i][k]];
+			soft = smooth(soft, 60);  // wide: neighbours bouncing at different rates drift out of step and fold
+			std::vector<char> firm(n), pin(n);
+			for (std::uint32_t i = 0; i < n; ++i) firm[i] = soft[i] < 0.3f, pin[i] = held[i];
+			const auto dFirm = along(firm), dPin = along(pin);
+			std::vector<float> f(n);
+			for (std::uint32_t i = 0; i < n; ++i) {
+				const float e = std::clamp(dPin[i] / 3.0f, 0.0f, 1.0f);
+				f[i] = std::clamp(soft[i] / 0.75f, 0.0f, 1.0f) * std::clamp(dFirm[i] / 8.0f, 0.0f, 1.0f) * e * e;
+			}
+			// the shape-matched regions: each breast, buttock, the belly
+			static const std::vector<std::vector<std::string_view>> kRegions{ { "L Breast01", "L Breast02", "L Breast03" }, { "R Breast01", "R Breast02", "R Breast03" }, { "NPC L Butt" }, { "NPC R Butt" }, { "NPC Belly" } };
+			std::vector<int>   region(n, -1);
+			std::vector<float> share(n, 0.0f);
+			std::vector<std::vector<std::uint32_t>> members;
+			for (auto& names : kRegions) {
+				std::vector<char> inR(a_in.boneNames.size(), 0);
+				bool any = false;
+				for (std::size_t b = 0; b < a_in.boneNames.size(); ++b)
+					for (auto nm : names)
+						if (a_in.boneNames[b] == nm) inR[b] = 1, any = true;
+				if (!any) continue;
+				std::vector<float> wr(n, 0.0f);
+				for (std::uint32_t i = 0; i < n; ++i)
+					for (int k = 0; k < 4; ++k)
+						if (ix[i][k] < inR.size() && inR[ix[i][k]]) wr[i] += w[i][k];
+				wr = smooth(wr, 20);
+				const int id = int(members.size());
+				members.emplace_back();
+				for (std::uint32_t i = 0; i < n; ++i)
+					if (const float m = std::clamp(wr[i] * 1.5f, 0.0f, 1.0f) * f[i]; m > 0.02f && m > share[i]) share[i] = m, region[i] = id;
+			}
+			for (std::uint32_t i = 0; i < n; ++i)
+				if (region[i] >= 0) members[region[i]].push_back(i);
+			r.flesh.resize(n);
+			for (std::uint32_t i = 0; i < n; ++i) r.flesh[i] = { f[i], float(region[i]), share[i], std::bit_cast<float>(rep[i]) };
+			auto& W = r.fleshWords;
+			W.assign(3 + n + 1, 0u);
+			W[0] = n, W[1] = std::uint32_t(members.size());
+			for (std::uint32_t i = 0; i < n; ++i) {
+				W[3 + i] = std::uint32_t(W.size());
+				W.insert(W.end(), nb[i].begin(), nb[i].end());
+			}
+			W[3 + n] = std::uint32_t(W.size());
+			W[2] = std::uint32_t(W.size());
+			const auto regAt = W.size();
+			W.resize(W.size() + members.size() + 1, 0u);
+			for (std::size_t g = 0; g < members.size(); ++g) {
+				W[regAt + g] = std::uint32_t(W.size());
+				W.insert(W.end(), members[g].begin(), members[g].end());
+			}
+			W[regAt + members.size()] = std::uint32_t(W.size());
+			std::size_t held_ = 0, soft_ = 0;
+			for (std::uint32_t i = 0; i < n; ++i) held_ += held[i], soft_ += f[i] > 0.1f;
+			logger::info("cage: flesh: {} vertices, {} free (softness > 0.1), {} pinned, {} regions", n, soft_, held_, members.size());
 		}
 	}
 
@@ -1651,10 +1834,12 @@ namespace Cage
 		if (Load(r, key) && r.embed.size() == a_in.count) {
 			r.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 			logger::info("cage: from the cache ({:016x})", key);
+			BuildFlesh(a_in, r);
 			return r;
 		}
 		r = BuildFresh(a_in);
 		Save(r, key);
+		BuildFlesh(a_in, r);
 		return r;
 	}
 }
