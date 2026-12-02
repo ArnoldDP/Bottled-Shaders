@@ -237,8 +237,10 @@ void SkySync::DisableOnConflict(std::string_view conflictName)
 
 void SkySync::OnSkyUpdateColors(RE::Sky* sky)
 {
-	if (!settings.Enabled || !active || !sky)
+	if (!settings.Enabled || !active || !sky) {
+		directionalFlashActive = false;
 		return;
+	}
 
 	const bool moonsHidden = lightNightWeight >= 1.0f && globals::features::effects11.enableEffect && sky->skyColor[RE::TESWeather::ColorTypes::kMoonGlare] == RE::NiColor{};
 	const float moonsVisible = moonsHidden ? 0.0f : 1.0f;
@@ -248,6 +250,7 @@ void SkySync::OnSkyUpdateColors(RE::Sky* sky)
 	const float flash = GetDirectionalFlash(sky);
 	const RE::NiColor flashLight{ std::min(flash, dirLight.red), std::min(flash, dirLight.green), std::min(flash, dirLight.blue) };
 	dirLight = (dirLight - flashLight) * GetLightFactor(settings.DimSunlightUnderHorizon) * moonsVisible + flashLight;
+	directionalFlashActive = flashLight.red > 0.0f || flashLight.green > 0.0f || flashLight.blue > 0.0f;
 
 	if (gVolumetricLighting)
 		gVolumetricLighting->intensity *= GetLightFactor(settings.DimVolumetricLighting) * moonsVisible;
@@ -484,8 +487,10 @@ void SkySync::ApplyLightColor(const RE::Sky* sky) const
 	const auto [source, target] = GetLightBodies();
 	auto bodyLight = [&](Caster body) {
 		const int idx = static_cast<int>(body);
-		// Only a moon's fade alpha: Physical Sky bakes in its phase, and its horizon dim comes through currentDim
-		return (*workingLightColors)[idx] * (body == Caster::Sun ? 1.0f : colors[idx].w);
+		// Only a moon's fade alpha: Physical Sky bakes in its phase, and its horizon dim comes through currentDim.
+		// A set sun gives none, as currentDim follows the swing to the moon rather than the sun's own elevation.
+		const float bodyScale = body == Caster::Sun ? (sunBelowHorizon ? 0.0f : 1.0f) : colors[idx].w;
+		return (*workingLightColors)[idx] * bodyScale;
 	};
 	const float sourceShare = shadowFader.sourceShare;
 	const RE::NiColor color = bodyLight(source) * sourceShare + bodyLight(target) * (1.0f - sourceShare);
@@ -931,7 +936,11 @@ void SkySync::ShadowFader::Update(const RE::Sky* sky, RE::NiPoint3 dirs[], float
 
 void SkySync::ShadowFader::SetLighting(const RE::Sky* sky, RE::NiPoint3 dir)
 {
-	ClampDirection(dir);
+	// Lightning strikes from overhead: hold the light there for the whole visible flash, not just while it outshines the caster
+	if (globals::features::skySync.directionalFlashActive)
+		dir = ZenithDirection;
+	else
+		ClampDirection(dir);
 
 	RE::NiMatrix3& m = sky->sun->light->local.rotate;
 	m.entry[0][0] = -dir.x;

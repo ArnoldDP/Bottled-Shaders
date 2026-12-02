@@ -231,6 +231,7 @@ private:
 	float twilightCap = 0.0f;
 	float moonNightWeight = 0.0f;
 	float lightNightWeight = 0.0f;
+	bool directionalFlashActive = false;  // Sky::Update advances the flash timer after applying this frame's colors.
 	bool sunBelowHorizon = false;
 	ShadowFader shadowFader;
 

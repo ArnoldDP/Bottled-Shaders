@@ -127,8 +127,8 @@ namespace SIE
 	};
 
 	// Capacity of the preprocessor-define arrays handed to the per-type GetXShaderDefines writers, none of which
-	// bounds-check. A Lighting permutation with every feature loaded already uses about 50 entries, so 64 left
-	// room for only a handful of user "Shader Defines" before the writers ran off the end of the stack array.
+	// bounds-check. A Lighting permutation with many features loaded fills a large share of the array, and user
+	// "Shader Defines" are written in front of it, so the capacity leaves headroom past both.
 	constexpr size_t kMaxShaderDefines = 128;
 	// User defines sit in front of the generated ones; cap them so the generated set always fits behind.
 	constexpr size_t kMaxUserShaderDefines = 32;
@@ -183,11 +183,6 @@ namespace SIE
 				return ComputeShaderProfile;
 			}
 			return nullptr;
-		}
-
-		uint32_t GetTechnique(uint32_t descriptor)
-		{
-			return 0x3F & (descriptor >> 24);
 		}
 
 		static void GetLightingShaderDefines(uint32_t descriptor, std::span<D3D_SHADER_MACRO> defines)

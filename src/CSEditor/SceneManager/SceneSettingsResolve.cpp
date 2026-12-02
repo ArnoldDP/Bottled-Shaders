@@ -145,6 +145,7 @@ void SceneSettingsManager::ResolveAndApply(bool force, bool allowLocationTransit
 	const auto& weather = blendSnapshot.weather;
 
 	const auto transitionTime = GetPauseAwareTime();
+	// Indoors only location rules with time-of-day periods follow the hour.
 	const bool usesGameHour = !interior || !cachedLocationPeriodValues.empty();
 	const bool blendAdvanced = std::abs(weather.lerp - lastResolvedWeatherLerp) >= kBlendEpsilon ||
 	                           (usesGameHour && (lastResolvedHour < 0.0f || std::abs(hour - lastResolvedHour) >= kHourUpdateThreshold));

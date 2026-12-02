@@ -20,7 +20,6 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 
 namespace
 {
-	constexpr uint32_t LightingTechniqueStart = 0x4800002D;
 	constexpr uint32_t SeamsFlag = static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::LandscapeSeams);
 
 	constexpr uint32_t FlagPbr = 1u << 0;
@@ -877,7 +876,7 @@ struct LandscapeSeams::Hooks
 					technique |= SeamsFlag;
 				else
 					technique &= ~SeamsFlag;
-				pass->passEnum = technique + LightingTechniqueStart;
+				pass->passEnum = technique + SIE::ShaderCache::LightingTechniqueStart;
 			}
 
 			return renderPasses;

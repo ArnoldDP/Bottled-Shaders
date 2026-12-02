@@ -316,17 +316,21 @@ void ExponentialHeightFog::DrawHeightFogSettings()
 	ImGui::SliderFloat(T(TKEY("start_distance"), "Start Distance"), &settings.startDistance, 0.0f, 100000.0f, "%.1f");
 	ImGui::EndDisabled();
 	ImGui::SliderFloat(T(TKEY("fog_height"), "Fog Height"), &settings.fogHeight, -22000.0f, 22000.0f, "%.1f");
+	Util::HoverTip(T(TKEY("fog_height_tooltip"), "World height, in game units, where the fog has its full Fog Density. It thins out above this height and stays at full density below it."));
 	ImGui::SliderFloat(T(TKEY("fog_height_falloff"), "Fog Height Falloff"), &settings.fogHeightFalloff, 0.001f, 2.0f, "%.3f");
 	if (ImGui::TreeNode(T(TKEY("second_fog_layer"), "Second Fog Layer"))) {
+		const auto secondLayerTip = [] {
+			Util::HoverTip(T(TKEY("second_fog_layer_tooltip"),
+				"Adds a second stacked exponential height fog layer with its own base height, density and height falloff.\n"
+				"The two line integrals are summed.\n"
+				"Use it for high-altitude haze above the ground layer or a distinct low-lying ground fog."));
+		};
 		ImGui::SliderFloat(T(TKEY("fog_height_2"), "Fog Height 2"), &settings.fogHeight2, -22000.0f, 22000.0f, "%.1f");
+		secondLayerTip();
 		ImGui::SliderFloat(T(TKEY("fog_height_falloff_2"), "Fog Height Falloff 2"), &settings.fogHeightFalloff2, 0.001f, 2.0f, "%.3f");
+		secondLayerTip();
 		ImGui::SliderFloat(T(TKEY("fog_density_2"), "Fog Density 2"), &settings.fogDensity2, 0.0f, 1.0f, "%.3f");
-		if (auto _tt = Util::HoverTooltipWrapper()) {
-			ImGui::Text("%s", T(TKEY("second_fog_layer_tooltip"),
-								  "Adds a second stacked exponential height fog layer with its own base height, density and height falloff.\n"
-								  "The two line integrals are summed.\n"
-								  "Use it for high-altitude haze above the ground layer or a distinct low-lying ground fog."));
-		}
+		secondLayerTip();
 		ImGui::TreePop();
 	}
 	ImGui::BeginDisabled(settings.useVanillaFogSettings == 0 && settings.volumetricFogEnabled == 0);
