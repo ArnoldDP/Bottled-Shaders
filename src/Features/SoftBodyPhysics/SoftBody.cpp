@@ -983,6 +983,7 @@ namespace SoftBody
 						// collide mode (the vagina, 3BA split): no formula, the shaft a collision in the sweeps, out to 1.12 x its radius + 0.05 (his mesh's
 			// thicker spots), its base end open (it runs on out to his body). Offline (tools/softbody-sim, one capture): flips 1838 vs 1702, lip
 			// vertices inside him 4 vs 8133. The seam is free within a unit of him: 3BA welds the vagina to the body at the opening itself
+			"uint sibOf(uint v) { uint fn_; followOf.GetDimensions(fn_); return fn_ >= count * 4 ? followOf.Load(v * 4) : 0; }\n"
 			"float3 rowsW(uint v, float3 q) { float4 h = float4(q, 1); return float3(dot(skinD[count * 4 + v], h), dot(skinD[count * 5 + v], h), dot(skinD[count * 6 + v], h)); }\n"
 			"float3 shaftOut(float3 x, float grow, out float gap) { gap = 1e9; float3 best = x; float bd = 1e9; [loop] for (uint k0 = tightAt(), ke; k0 < nc.x; k0 = ke) { ke = chainEnd(k0); [loop] for (uint k = k0; k < ke; ++k) {\n"
 			"		float3 ab = cb[k].xyz - ca[k].xyz; float L2 = max(dot(ab, ab), 1e-6); float tr = dot(x - ca[k].xyz, ab) / L2, t = k == k0 ? min(tr, 1) : saturate(tr); float3 q = ca[k].xyz + ab * t; float dq = length(x - q);\n"
@@ -993,7 +994,7 @@ namespace SoftBody
 			"	float3 t = atD(v) - at(src, v);\n"
 			"	uint on_, os_; openC.GetDimensions(on_, os_); uint wv = on_ >= count * 3 ? asuint(openC[v * 3 + 2].w) : 0;\n"
 			"	float held = ((wv & 0xFFFFF) != 0 || !closedFan(v)) ? 1 : 0; float4 gq = skinD[count * 3 + v]; float g = gq.w == 2 ? saturate(gq.x) : 0;\n"
-			"	if (nc.w & 0x400000) { g = 0; float gap; shaftOut(rowsW(v, atD(v)), 0.05, gap); if (gap < 1.0) held = 0; }\n"
+			"	if (nc.w & 0x400000) { g = 0; float gap; shaftOut(rowsW(v, atD(v)), 0.05, gap); uint sg = sibOf(v); for (uint q = 0; q < (sg >> 24); ++q) { uint j = followOf.Load((count + (sg & 0xFFFFFF) + q) * 4); float gj; shaftOut(rowsW(j, atD(j)), 0.05, gj); gap = min(gap, gj); } if (gap < 1.0) held = 0; }\n"
 			"	if (nc.w & 0x800000) { uint fn_; followOf.GetDimensions(fn_); uint fw = fn_ >= count * 4 ? followOf.Load(v * 4) : 0; if (fw & 0xFFFFF) { uint fo = ((fw & 0xFFFFF) - 1) * (fw >> 20); t = asfloat(followDrawn.Load3(fo)) - asfloat(followBase.Load3(fo)); held = 2; } }\n"
 			"	float4 y = skinD[v], u = skinD[count + v]; float h = misc.w;\n"
 			"	if (y.w == 0 || held > 0 || h <= 0) { y = float4(t, 1); u = 0; }\n"
@@ -1012,6 +1013,7 @@ namespace SoftBody
 			"	float3 off = y - T.xyz; float lo = length(off); if (lo > 4.0) y = T.xyz + off * (4.0 / lo);\n"
 			// the opening's ring keeps its own shape: relaxed toward rest lengths it was pulled back into the shaft (flips x3, offline)
 			"	y = lerp(y, T.xyz, -T.w);\n"
+			"	if (nc.w & 0x400000) { uint sg = sibOf(v); if (sg >> 24) { float3 sy = y; for (uint q = 0; q < (sg >> 24); ++q) { uint j = followOf.Load((count + (sg & 0xFFFFFF) + q) * 4); if (j != v) sy += skinD[count * from + j].xyz; } y = sy / (sg >> 24); } }\n"
 			"	if (nc.w & 0x400000) { float3 xw = rowsW(v, p0 + y); float gap; float3 xo = shaftOut(xw, 0.05, gap); if (gap < 0) { float3x3 m = float3x3(skinD[count * 4 + v].xyz, skinD[count * 5 + v].xyz, skinD[count * 6 + v].xyz); float dt_ = determinant(m);\n"
 			"		if (abs(dt_) > 1e-8) { float3x3 adj = float3x3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1])); y += mul(xo - xw, adj) / dt_; } } }\n"
 			"	skinD[count * to + v] = float4(y, 1);\n"
@@ -2447,6 +2449,29 @@ namespace SoftBody
 								}
 								logger::info("softbody: {} seam: {} body vertices follow it", s.name, n);
 							}
+							if (!s.followOf) {  // the vagina's side: its seam vertices grouped by body vertex (6 to 1 round the opening), moved as one
+								std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> grp;
+								for (std::uint32_t v = 0; v < s.count; ++v)
+									if (const auto wv = std::bit_cast<std::uint32_t>(op[std::size_t(v) * 3 + 2][3]); wv & 0xFFFFF) grp[wv & 0xFFFFF].push_back(v);
+								std::vector<std::uint32_t> tab(s.count, 0u), list;
+								for (auto& [b, vs] : grp) {
+									if (vs.size() < 2) continue;
+									const auto start = static_cast<std::uint32_t>(list.size()), cnt = static_cast<std::uint32_t>(std::min<std::size_t>(vs.size(), 255));
+									for (std::uint32_t q = 0; q < cnt; ++q) list.push_back(vs[q]);
+									for (std::uint32_t q = 0; q < cnt; ++q) tab[vs[q]] = start | (cnt << 24);
+								}
+								tab.insert(tab.end(), list.begin(), list.end());
+								D3D11_BUFFER_DESC      fd{ static_cast<UINT>(tab.size() * 4), D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
+								D3D11_SUBRESOURCE_DATA init{ tab.data(), 0, 0 };
+								if (SUCCEEDED(Device()->CreateBuffer(&fd, &init, &s.followOf)) && s.followOf) {
+									Util::SetResourceName(s.followOf, "SoftBody::Seam groups");
+									D3D11_SHADER_RESOURCE_VIEW_DESC r{};
+									r.Format = DXGI_FORMAT_R32_TYPELESS, r.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+									r.BufferEx = { 0, static_cast<UINT>(tab.size()), D3D11_BUFFEREX_SRV_FLAG_RAW };
+									Device()->CreateShaderResourceView(s.followOf, &r, &s.followOfView);
+								}
+								logger::info("softbody: {} seam: {} vertices in groups sharing a body vertex", s.name, list.size());
+							}
 						}
 					if ((s.cageWorldView = body->cageWorldView)) s.cageWorldView->AddRef();
 					// the body's cage as the per-vertex pass reads it (parts, canal lines, neighbours): read only here. Its state and its passes stay
@@ -3458,6 +3483,52 @@ namespace SoftBody
 		// brings one shape's copy up to this frame: the game's vertices (morphs), then the push and the normals'
 		// turn on the GPU. Called just before the shape's first draw of the frame (its shadow or its lit pass), when
 		// the pose is final, so the copy is never a frame behind the bones it's drawn with
+		// the capture's frame of one shape (see the capture in Update)
+		void CaptureWrite(Shape& s, ID3D11DeviceContext* ctx, float rawDt)
+		{
+			const std::uint64_t capStart = g_capStart, capUntil = g_capUntil;
+					auto grab = [&](ID3D11Buffer* a_buf) {
+						std::vector<std::uint8_t> out;
+						if (!a_buf) return out;
+						D3D11_BUFFER_DESC bd{};
+						a_buf->GetDesc(&bd);
+						D3D11_BUFFER_DESC sd{ bd.ByteWidth, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+						ID3D11Buffer* st = nullptr;
+						if (FAILED(Device()->CreateBuffer(&sd, nullptr, &st)) || !st) return out;
+						ctx->CopyResource(st, a_buf);
+						D3D11_MAPPED_SUBRESOURCE mm{};
+						if (ctx->Map(st, 0, D3D11_MAP_READ, 0, &mm) == S_OK) {
+							out.assign(static_cast<const std::uint8_t*>(mm.pData), static_cast<const std::uint8_t*>(mm.pData) + bd.ByteWidth);
+							ctx->Unmap(st, 0);
+						}
+						st->Release();
+						return out;
+					};
+					auto put = [](std::ofstream& a_f, const std::vector<std::uint8_t>& a_v) {
+						const auto n = static_cast<std::uint32_t>(a_v.size());
+						a_f.write(reinterpret_cast<const char*>(&n), 4), a_f.write(reinterpret_cast<const char*>(a_v.data()), n);
+					};
+					std::string fn = s.name;
+					for (auto& ch : fn)
+						if (!std::isalnum(static_cast<unsigned char>(ch))) ch = '_';
+					const std::filesystem::path dir = std::filesystem::path("C:/OCM/capture/seq") / fn;
+					std::error_code             ec;
+					std::filesystem::create_directories(dir, ec);
+					if (!std::filesystem::exists(dir / "static.bin", ec))
+						if (std::ofstream f(dir / "static.bin", std::ios::binary); f) {
+							const std::uint32_t head[4]{ 0x43415053u, s.count, s.stride, s.skinAt };
+							f.write(reinterpret_cast<const char*>(head), sizeof head);
+							std::vector<std::uint8_t> tris(reinterpret_cast<const std::uint8_t*>(s.tris.data()), reinterpret_cast<const std::uint8_t*>(s.tris.data()) + s.tris.size() * 2);
+							put(f, grab(s.base)), put(f, tris), put(f, grab(s.openC));
+						}
+					if (std::ofstream f(dir / std::format("f{:04}.bin", g_frame - capStart), std::ios::binary); f) {
+						const float dtv = rawDt;
+						f.write(reinterpret_cast<const char*>(&dtv), 4);
+						put(f, grab(s.drawn)), put(f, grab(s.skinM)), put(f, s.lastParams);
+					}
+					if (g_frame + 1 == capUntil) logger::info("softbody capture: {} done", s.name);
+						}
+
 		bool g_deferPlain = false;
 		bool g_collide = false;     // the shape being updated is that vagina: the shaft a collision in its sweeps, its seam free near him  // the shape being updated is a body whose plain passes wait for its vagina (collide mode)
 
@@ -3504,6 +3575,12 @@ namespace SoftBody
 			if (g_mode >= 2 && s.ringView) {
 				ctx->CSSetShader(g_turn, nullptr, 0);
 				ctx->Dispatch(vg, 1, 1);
+			}
+			if (g_frame >= g_capStart && g_frame < g_capUntil && s.skinM && s.drawn) {
+				ID3D11UnorderedAccessView* noneC[8]{};
+				ctx->CSSetUnorderedAccessViews(0, 8, noneC, nullptr);
+				const float rawDt = globals::game::deltaTime ? std::clamp(*globals::game::deltaTime, 0.0f, 0.1f) : 0.0f;
+				CaptureWrite(s, ctx, rawDt);
 			}
 			ID3D11UnorderedAccessView* noneU[8]{};
 			ctx->CSSetUnorderedAccessViews(0, 8, noneU, nullptr);
@@ -3613,10 +3690,10 @@ namespace SoftBody
 					s.prevValid = true;
 				}
 			}
-			ID3D11ShaderResourceView*  srv[19]{ s.baseView, s.bonesView, s.ringView, s.cagePtsView, s.cageEmbedView, s.cageSkinView, s.cageNbrView, s.vbaseView, s.cageTetView, s.cagePtTetView, s.cagePtPartView, s.cagePartsView, s.cageGridView, s.cageGridPtsView, s.cageModalView, s.modalQView, s.openCView, s.weldDrawn, s.weldBase };
+			ID3D11ShaderResourceView*  srv[20]{ s.baseView, s.bonesView, s.ringView, s.cagePtsView, s.cageEmbedView, s.cageSkinView, s.cageNbrView, s.vbaseView, s.cageTetView, s.cagePtTetView, s.cagePtPartView, s.cagePartsView, s.cageGridView, s.cageGridPtsView, s.cageModalView, s.modalQView, s.openCView, s.weldDrawn, s.weldBase, g_collide ? s.followOfView : nullptr };
 			ID3D11UnorderedAccessView* uav[8]{ s.drawnView, s.cageWorldView, s.cageStateView, s.cageSumsView, s.cageGasView, s.skinDView, s.tetCorrView, s.skinMView };
 			ctx->CSSetConstantBuffers(0, 1, &g_params);
-			ctx->CSSetShaderResources(0, 19, srv);
+			ctx->CSSetShaderResources(0, 20, srv);
 			ctx->CSSetUnorderedAccessViews(0, 8, uav, nullptr);
 			SOMBody::Perf::GpuEnd(ctx, SOMBody::Perf::Gpu::Prep);
 			if (g_mode == 4 && s.cageWorldView && s.cageStateView && s.cageNbrView) {
@@ -3901,54 +3978,13 @@ namespace SoftBody
 					if (s.skinM) Device()->CreateUnorderedAccessView(s.skinM, nullptr, &s.skinMView), Util::SetResourceName(s.skinM, "SoftBody::Capture skin");
 				}
 				if (g_frame >= capUntil && s.skinMView) Drop(s.skinMView), Drop(s.skinM);
-				if (g_frame >= capStart && g_frame < capUntil && s.skinM && s.drawn) {
-					auto grab = [&](ID3D11Buffer* a_buf) {
-						std::vector<std::uint8_t> out;
-						if (!a_buf) return out;
-						D3D11_BUFFER_DESC bd{};
-						a_buf->GetDesc(&bd);
-						D3D11_BUFFER_DESC sd{ bd.ByteWidth, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
-						ID3D11Buffer* st = nullptr;
-						if (FAILED(Device()->CreateBuffer(&sd, nullptr, &st)) || !st) return out;
-						ctx->CopyResource(st, a_buf);
-						D3D11_MAPPED_SUBRESOURCE mm{};
-						if (ctx->Map(st, 0, D3D11_MAP_READ, 0, &mm) == S_OK) {
-							out.assign(static_cast<const std::uint8_t*>(mm.pData), static_cast<const std::uint8_t*>(mm.pData) + bd.ByteWidth);
-							ctx->Unmap(st, 0);
-						}
-						st->Release();
-						return out;
-					};
-					auto put = [](std::ofstream& a_f, const std::vector<std::uint8_t>& a_v) {
-						const auto n = static_cast<std::uint32_t>(a_v.size());
-						a_f.write(reinterpret_cast<const char*>(&n), 4), a_f.write(reinterpret_cast<const char*>(a_v.data()), n);
-					};
-					std::string fn = s.name;
-					for (auto& ch : fn)
-						if (!std::isalnum(static_cast<unsigned char>(ch))) ch = '_';
-					const std::filesystem::path dir = std::filesystem::path("C:/OCM/capture/seq") / fn;
-					std::error_code             ec;
-					std::filesystem::create_directories(dir, ec);
-					if (!std::filesystem::exists(dir / "static.bin", ec))
-						if (std::ofstream f(dir / "static.bin", std::ios::binary); f) {
-							const std::uint32_t head[4]{ 0x43415053u, s.count, s.stride, s.skinAt };
-							f.write(reinterpret_cast<const char*>(head), sizeof head);
-							std::vector<std::uint8_t> tris(reinterpret_cast<const std::uint8_t*>(s.tris.data()), reinterpret_cast<const std::uint8_t*>(s.tris.data()) + s.tris.size() * 2);
-							put(f, grab(s.base)), put(f, tris), put(f, grab(s.openC));
-						}
-					if (std::ofstream f(dir / std::format("f{:04}.bin", g_frame - capStart), std::ios::binary); f) {
-						const float dtv = rawDt;
-						f.write(reinterpret_cast<const char*>(&dtv), 4);
-						put(f, grab(s.drawn)), put(f, grab(s.skinM)), put(f, s.lastParams);
-					}
-					if (g_frame + 1 == capUntil) logger::info("softbody capture: {} done", s.name);
-				}
+				if (g_frame >= capStart && g_frame < capUntil && s.skinM && s.drawn && !s.plainDeferred) CaptureWrite(s, ctx, rawDt);  // a body waiting on its vagina: written once it's finished (FinishBody)
 			}
 
 			ctx->CSSetShader(oldCs, nullptr, 0);
 			ctx->CSSetConstantBuffers(0, 1, &oldCb);
 			ctx->CSSetShaderResources(0, 14, oldSrv);
-			{ ID3D11ShaderResourceView* none[5]{}; ctx->CSSetShaderResources(14, 5, none); }
+			{ ID3D11ShaderResourceView* none[6]{}; ctx->CSSetShaderResources(14, 6, none); }
 			ctx->CSSetUnorderedAccessViews(0, 7, oldUav, nullptr);
 			ctx->IASetVertexBuffers(0, 2, oldVb, oldStride, oldOffset);
 			Drop(oldCs), Drop(oldCb), Drop(oldUav[0]), Drop(oldUav[1]), Drop(oldUav[2]), Drop(oldUav[3]), Drop(oldUav[4]), Drop(oldUav[5]), Drop(oldUav[6]), Drop(oldVb[0]), Drop(oldVb[1]);
