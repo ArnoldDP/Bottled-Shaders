@@ -9,8 +9,8 @@ namespace Util::ShaderCompileFlags
 	 * and 6-13% more Lighting GPU time, likely because it flattens branches the driver would keep.
 	 * Debug, partial precision and avoid-flow-control builds keep their own flag policy.
 	 */
-	[[nodiscard]] constexpr bool SkipsOptimization(bool a_lightingPixel, bool a_debugCompile, bool a_partialPrecision, bool a_avoidFlowControl)
+	[[nodiscard]] constexpr bool SkipsOptimization(bool a_lightingPixel, bool a_debugCompile, bool a_partialPrecision, bool a_avoidFlowControl, bool a_optimizeLighting = false)
 	{
-		return a_lightingPixel && !a_debugCompile && !a_partialPrecision && !a_avoidFlowControl;
+		return a_lightingPixel && !a_debugCompile && !a_partialPrecision && !a_avoidFlowControl && !a_optimizeLighting;
 	}
 }

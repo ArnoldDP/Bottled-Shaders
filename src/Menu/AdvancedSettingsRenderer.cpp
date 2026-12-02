@@ -47,6 +47,7 @@ namespace
 		{ Ids::kDeveloper, "menu.advanced.half_precision", "Half Precision (Partial Precision)" },
 		{ Ids::kDeveloper, "menu.advanced.throttle_water_cubemap", "Throttle Water Reflection Cubemap" },
 		{ Ids::kDeveloper, "menu.advanced.avoid_flow_control", "Avoid Flow Control" },
+		{ Ids::kDeveloper, "menu.advanced.optimize_lighting_shaders", "Optimize Lighting Shaders" },
 		// Logging
 		{ Ids::kLogging, "menu.advanced.log_level", "Log Level" },
 		{ Ids::kLogging, "menu.advanced.shader_defines", "Shader Defines" },
@@ -621,6 +622,16 @@ void AdvancedSettingsRenderer::RenderDeveloperSection()
 			"On FP16-capable GPUs (Pascal+ / GCN+ / Skylake+) this can halve register "
 			"pressure and double ALU throughput, but it can also introduce minor visual "
 			"differences in shaders that haven't been audited for precision sensitivity.\n"
+			"Toggling this clears the shader cache and triggers a full recompile."));
+
+		bool optimizeLighting = globals::state->optimizeLightingShaders.load(std::memory_order_relaxed);
+		if (ImGui::Checkbox(T("menu.advanced.optimize_lighting_shaders", "Optimize Lighting Shaders"), &optimizeLighting)) {
+			globals::state->optimizeLightingShaders.store(optimizeLighting, std::memory_order_relaxed);
+			globals::shaderCache->Clear();
+		}
+		Util::HoverTip(T("menu.advanced.optimize_lighting_shaders_tooltip",
+			"Compiles the Lighting pixel shaders with full fxc optimization.\n"
+			"Same image, about 5% less Lighting GPU time on NVIDIA, but each shader takes several times longer to compile.\n"
 			"Toggling this clears the shader cache and triggers a full recompile."));
 
 		// Avoid flow control compiler flag (transient — not saved to config because the
