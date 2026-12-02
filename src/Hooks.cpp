@@ -1111,12 +1111,19 @@ namespace Hooks
 	{
 		static uint64_t thunk(RE::BSGraphics::BSShaderAccumulator* accum, RE::NiAVObject* object, uint64_t flags)
 		{
+			const auto result = Register(accum, object, flags);
+			SunCascades::Record(object);
+			return result;
+		}
+
+		static uint64_t Register(RE::BSGraphics::BSShaderAccumulator* accum, RE::NiAVObject* object, uint64_t flags)
+		{
 			auto& hiz = globals::features::hiZOcclusion;
 			if (hiz.loaded && hiz.settings.enableHiZCulling) {
 				const uint32_t renderMode = accum->GetRuntimeData().renderMode;
 				const uint8_t pass = renderMode < 30 ? HiZOcclusion::GetPassKind(renderMode) : 0;
 				const bool collectStats = hiz.IsCollectingStats();
-				if (!collectStats && (pass == 0 || !hiz.settings.cullRenderMode[renderMode])) {
+				if (!collectStats && (pass == 0 || !hiz.CullsRenderMode(renderMode))) {
 					return func(accum, object, flags);
 				}
 
@@ -1141,7 +1148,7 @@ namespace Hooks
 				if (collectStats)
 					hiz.stats.renderModeCalls[renderMode].fetch_add(1, std::memory_order_relaxed);
 
-				const bool allowCulling = pass != 0 && hiz.settings.cullRenderMode[renderMode] &&
+				const bool allowCulling = pass != 0 && hiz.CullsRenderMode(renderMode) &&
 				                          (pass != HiZOcclusion::kCameraPass || HiZOcclusion::IsMainViewRegistration(renderMode, accum)) &&
 				                          !globals::features::skylighting.inOcclusion &&
 				                          !(globals::state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)) &&
@@ -1162,9 +1169,12 @@ namespace Hooks
 					if (pass == HiZOcclusion::kSunShadowPass)
 						hiz.CaptureSunShadowDirection(accum->camera);
 
-					if (pass == HiZOcclusion::kCameraPass ? hiz.IsGeometryOccluded(geo) : hiz.IsShadowCasterOccluded(geo)) {
+					if ((pass == HiZOcclusion::kCameraPass ? hiz.IsGeometryOccluded(geo) : hiz.IsShadowCasterOccluded(geo)) && hiz.IsStillHidden(geo, pass)) {
 						if (collectStats)
 							hiz.stats.earlyCulledCount.fetch_add(1, std::memory_order_relaxed);
+						if (pass == HiZOcclusion::kSunShadowPass) {
+							HiZOcclusion::MarkShadowReceiver(accum, geo);
+						}
 						return 0;
 					}
 				}
@@ -1426,6 +1436,7 @@ namespace Hooks
 			} else {
 				logger::warn("HiZ Occlusion: unexpected code at BSAccumProcess::RegisterObject call site, early culling disabled");
 			}
+			SunCascades::Install(globals::features::hiZOcclusion.cullingHookInstalled);
 		} else {
 			logger::info("HiZ Occlusion: culling is not supported on Skyrim VR, skipping it");
 		}
