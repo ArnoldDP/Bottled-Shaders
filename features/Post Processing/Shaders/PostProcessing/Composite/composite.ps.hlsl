@@ -123,17 +123,7 @@ cbuffer AutoExposureCB : register(b1)
 	float PurkinjeStrength;
 	float ExposureTarget;
 
-	float BrightSceneKneeLogLum;
-	float BrightSceneCompression;
-
-	float2 GBufferScale;
-	float BrightSurfaceCompensation;
-	float SkyMeteringWeight;
-
-	float AdaptationStrength;
-	float BaselineLerp;
-	float BrightSurfaceReference;
-	float AutoExposurePadding;
+	float2 pad;
 };
 
 // ==================== Purkinje Effect ====================
@@ -184,7 +174,7 @@ float3 PurkinjeShift(float3 c, float nightAdaptation)
 
 	float3 lmsr_w_terms = float3(k5, k5, k6) * lmsr.w;
 	float3 denominator = 1 + (.33 / m) * (lmsr.xyz + lmsr_w_terms);
-	float3 g = rsqrt(max(denominator, 1e-4));
+	float3 g = rsqrt(denominator);
 
 	float g_x_over_m_x = g.x / m.x;
 	float g_y_over_m_y = g.y / m.y;
@@ -403,7 +393,7 @@ float4 PSComposite(FullscreenTriangleVSOutput input) :
 #endif
 
 #ifdef COMPOSITE_APPLY_LUT
-	return float4(ApplyOutputDither(ApplyGradeOutput(ApplyLUT(ApplyGameCinematic(result))).rgb, input.Position.xy), 1);
+	return ApplyGradeOutput(ApplyLUT(ApplyGameCinematic(result)));
 #elif defined(COMPOSITE_CONVERT_OUTPUT)
 	return ConvertColor(float4(result, 1), InputGamut, OutputGamut, OutputGamma, OutputScale);
 #else

@@ -9,7 +9,6 @@ struct Camera : public PostProcessFeature
 	virtual inline std::string GetDisplayName() const override { return T("feature.post_processing.camera.name", "Camera"); }
 	virtual inline std::string GetDesc() const override { return T("feature.post_processing.camera.description", "Lens distortion, chromatic aberration, peripheral softness, and film grain."); }
 	virtual inline bool DrawAfterColorGrading() const override { return true; }
-	virtual inline bool DisableInMainLoadingMenu() const override { return true; }
 
 	struct Settings
 	{
@@ -48,8 +47,6 @@ struct Camera : public PostProcessFeature
 	virtual void RestoreDefaultSettings() override;
 	virtual void LoadSettings(json&) override;
 	virtual void SaveSettings(json&) override;
-	/** @brief Maps the pre-lens fisheye, chromatic aberration and noise keys onto the lens settings; the old Camera had no edge softness. */
-	virtual void MigrateLegacySettings(json& a_settings) override;
 
 	virtual void DrawSettings() override;
 

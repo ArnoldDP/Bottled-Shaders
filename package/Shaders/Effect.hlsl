@@ -935,38 +935,32 @@ PS_OUTPUT main(PS_INPUT input)
 	}
 #	endif
 
+	const float3 fireColor = max(baseColor.xyz, 0.0);
+	float fireIntensity = 1.0;
 #	if defined(EFFECTS11)
 	if (SharedData::enbSettings.Enable) {
 		if (effectClass == EffectClass::Fire)
 			baseColor.xyz = pow(max(baseColor.xyz, 0.0), SharedData::enbSettings.FireCurve) * SharedData::enbSettings.FireIntensity;
 		else if (effectClass == EffectClass::LightSprite)
 			baseColor.xyz = pow(max(baseColor.xyz, 0.0), SharedData::enbSettings.LightSpriteCurve) * SharedData::enbSettings.LightSpriteIntensity;
-	} else
+		fireIntensity = SharedData::enbSettings.FireIntensity;
+	}
 #	endif
-	[branch] if (SharedData::postProcessingSettings.EnableFire)
+	const float fireColorPreservation = SharedData::fireColorSettings.ColorPreservation;
+	[branch] if (fireColorPreservation > 0.0 && GetEffectClass() == EffectClass::Fire)
 	{
-		const uint additiveClass = GetEffectClass();
-		if (additiveClass == EffectClass::Fire) {
-			const float3 fireColor = max(baseColor.xyz, 0.0);
-			baseColor.xyz = pow(fireColor, SharedData::postProcessingSettings.FireCurve) * SharedData::postProcessingSettings.FireIntensity;
-			const float fireColorPreservation = SharedData::postProcessingSettings.FireColorPreservation;
-			[branch] if (fireColorPreservation > 0.0)
-			{
 #	if defined(ENABLE_ACESCG)
-				float3 authoredFire = max(AP1TosRGB(fireColor), 0.0);
+		float3 authoredFire = max(AP1TosRGB(fireColor), 0.0);
 #	else
-				float3 authoredFire = fireColor;
+		float3 authoredFire = fireColor;
 #	endif
 #	if defined(ENABLE_LL)
-				authoredFire = pow(authoredFire, 1.0 / ColorManagement::LEGACY_TEXTURE_GAMMA);
+		authoredFire = pow(authoredFire, 1.0 / ColorManagement::LEGACY_TEXTURE_GAMMA);
 #	endif
-				const float3 displayedFire = Color::LinearSRGBToWorking(pow(saturate(authoredFire * pow(max(SharedData::postProcessingSettings.FireIntensity, 0.0), 1.0 / 2.2)), 2.2));
-				const float displayedLuminance = Color::RGBToLuminance(displayedFire);
-				const float3 matchedFire = displayedLuminance > 1e-6 ? displayedFire * (Color::RGBToLuminance(baseColor.xyz) / displayedLuminance) : baseColor.xyz;
-				baseColor.xyz = lerp(baseColor.xyz, matchedFire, fireColorPreservation);
-			}
-		} else if (additiveClass == EffectClass::LightSprite)
-			baseColor.xyz = pow(max(baseColor.xyz, 0.0), SharedData::postProcessingSettings.LightSpriteCurve) * SharedData::postProcessingSettings.LightSpriteIntensity;
+		const float3 displayedFire = Color::LinearSRGBToWorking(pow(saturate(authoredFire * pow(max(fireIntensity, 0.0), 1.0 / 2.2)), 2.2));
+		const float displayedLuminance = Color::RGBToLuminance(displayedFire);
+		const float3 matchedFire = displayedLuminance > 1e-6 ? displayedFire * (Color::RGBToLuminance(baseColor.xyz) / displayedLuminance) : baseColor.xyz;
+		baseColor.xyz = lerp(baseColor.xyz, matchedFire, fireColorPreservation);
 	}
 
 #	if !defined(MOTIONVECTORS_NORMALS)

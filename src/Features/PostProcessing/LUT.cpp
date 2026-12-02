@@ -130,7 +130,7 @@ void LUT::SetupResources()
 
 	logger::debug("Creating buffers...");
 	{
-		lutCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<LUTCB>(), "LUT::Constants");
+		lutCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<LUTCB>());
 	}
 
 	CompileRasterShaders();
@@ -185,15 +185,12 @@ void LUT::ReadTexture(std::string requestedPath)
 		D3D11_RESOURCE_DIMENSION texType;
 		pRsrc->GetType(&texType);
 		if (texType == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
-			texLUT2D = eastl::make_unique<Texture2D>(reinterpret_cast<ID3D11Texture2D*>(pRsrc), "LUT::LUT2D");
+			texLUT2D = eastl::make_unique<Texture2D>(reinterpret_cast<ID3D11Texture2D*>(pRsrc));
 			texLUT2D->srv.attach(pSrv);
-			Util::SetResourceName(texLUT2D->srv.get(), "LUT::LUT2D SRV");
 			LutType = texLUT2D->desc.Height == 1 ? 0 : 2;
 		} else if (texType == D3D11_RESOURCE_DIMENSION_TEXTURE3D) {
 			texLUT3D = eastl::make_unique<Texture3D>(reinterpret_cast<ID3D11Texture3D*>(pRsrc));
 			texLUT3D->srv.attach(pSrv);
-			Util::SetResourceName(texLUT3D->resource.get(), "LUT::LUT3D");
-			Util::SetResourceName(texLUT3D->srv.get(), "LUT::LUT3D SRV");
 			LutType = 3;
 		} else {
 			errMsg = I18n::GetSingleton()->Format(
@@ -201,9 +198,6 @@ void LUT::ReadTexture(std::string requestedPath)
 				{ { "dimension", std::string(magic_enum::enum_name(texType)) } },
 				"Invalid texture dimension: {dimension}! Only 2D/3D textures are supported.");
 			logger::warn("Invalid texture dimension: {}! Only 2D/3D textures are supported.", magic_enum::enum_name(texType));
-			pRsrc->Release();
-			if (pSrv)
-				pSrv->Release();
 			return;
 		}
 	} else {
@@ -231,7 +225,7 @@ void LUT::ReadTexture(std::string requestedPath)
 			return;
 		}
 
-		texLUT2D = eastl::make_unique<Texture2D>(reinterpret_cast<ID3D11Texture2D*>(pRsrc), "LUT::LUT2D");
+		texLUT2D = eastl::make_unique<Texture2D>(reinterpret_cast<ID3D11Texture2D*>(pRsrc));
 
 		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
 			.Format = texLUT2D->desc.Format,
@@ -243,16 +237,6 @@ void LUT::ReadTexture(std::string requestedPath)
 		texLUT2D->CreateSRV(srvDesc);
 
 		LutType = texLUT2D->desc.Height == 1 ? 0 : 2;
-	}
-
-	if (LutType == 2 && texLUT2D->desc.Width < texLUT2D->desc.Height) {
-		errMsg = I18n::GetSingleton()->Format(
-			"feature.post_processing.lut.invalid_lut_size",
-			{ { "width", std::to_string(texLUT2D->desc.Width) }, { "height", std::to_string(texLUT2D->desc.Height) } },
-			"Invalid LUT size {width}x{height}! A 3D LUT in 2D format must be at least as wide as it is tall.");
-		logger::warn("LUT '{}': {}", requestedPath, errMsg);
-		texLUT2D.reset();
-		LutType = -1;
 	}
 }
 
@@ -272,7 +256,6 @@ void LUT::ClearShaderCache()
 			}
 	}
 
-	globals::shaderCache->InvalidateShaderSources();
 	CompileRasterShaders();
 }
 

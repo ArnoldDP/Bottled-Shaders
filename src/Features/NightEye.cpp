@@ -6,7 +6,7 @@
 
 #include "Features/CameraFX.h"
 #include "Features/HDRDisplay.h"
-#include "Features/PostProcessing/ImageSpaceModifiers.h"
+#include "Features/ImageSpaceModifiers.h"
 #include "I18n/I18n.h"
 #include "Profiler.h"
 #include "State.h"

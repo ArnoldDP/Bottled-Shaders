@@ -10,7 +10,6 @@ struct LensFlare : public PostProcessFeature
 	virtual inline std::string GetDisplayName() const override { return T("feature.post_processing.lens_flare.name", "Lens Flare"); }
 	virtual inline std::string GetDesc() const override { return T("feature.post_processing.lens_flare.description", "Screen-space lens flare with ghosts and halo. Supports FFT bokeh convolution for physically-shaped ghosts."); }
 	virtual bool WritesToMainTexture() const override { return false; }
-	virtual inline bool DisableInMainLoadingMenu() const override { return true; }
 
 	/// Get the half-resolution ghosts and halo; Composite applies the final mix.
 	TextureInfo GetGhostHaloOutput() const;

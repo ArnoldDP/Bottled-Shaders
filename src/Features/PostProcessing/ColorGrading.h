@@ -72,7 +72,6 @@ struct ColorGrading : public PostProcessFeature
 		float3 gameCinematicBlend = { 0.f, 0.f, 0.f };
 		float gameFadeBlend = 1.0f;
 		float gameTintBlend = 0.f;
-		float gameModifierBlend = 1.0f;
 		bool useLog = true;
 		uint logType = 0;
 		bool invertLog = true;
@@ -90,7 +89,6 @@ struct ColorGrading : public PostProcessFeature
 	std::array<float3, 3> tonemapToOutputMatrix = { float3{ 1.0f, 0.0f, 0.0f }, float3{ 0.0f, 1.0f, 0.0f }, float3{ 0.0f, 0.0f, 1.0f } };
 	std::array<float3, 3> workingToXYZMatrix = { float3{ 1.0f, 0.0f, 0.0f }, float3{ 0.0f, 1.0f, 0.0f }, float3{ 0.0f, 0.0f, 1.0f } };
 	std::array<float3, 3> xyzToWorkingMatrix = { float3{ 1.0f, 0.0f, 0.0f }, float3{ 0.0f, 1.0f, 0.0f }, float3{ 0.0f, 0.0f, 1.0f } };
-	std::array<int, 6> colorSpaceTransformKey = { -1, -1, -1, -1, -1, -1 };
 
 	int tonemapperType = 10;
 
@@ -167,7 +165,6 @@ struct ColorGrading : public PostProcessFeature
 	void ReloadActiveShaders();
 	void ReleaseActiveShaders();
 	void CompileShaders();
-	bool IsReadyToTonemap() const;
 
 	virtual void RestoreDefaultSettings() override;
 	virtual void LoadSettings(json&) override;
@@ -179,8 +176,6 @@ struct ColorGrading : public PostProcessFeature
 	virtual void Draw(TextureInfo&) override;
 	/// @brief Refreshes the active shaders if needed and checks whether grading can run.
 	bool PrepareDraw();
-	/// @brief Starts a pending recompile even on frames grading does not draw, so it can become ready to tonemap again.
-	void ServicePendingRecompile();
 	/// @brief Updates grading constants and regenerates the LUT when its inputs change.
 	void UpdateConstantsAndLUT();
 	/// @brief Runs requested diagnostic captures after the graded output is ready.

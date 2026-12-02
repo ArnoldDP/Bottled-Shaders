@@ -1,6 +1,6 @@
 #include "Modifiers.h"
 
-#include "Features/PostProcessing/ImageSpaceModifiers.h"
+#include "Features/ImageSpaceModifiers.h"
 #include "I18n/I18n.h"
 #include "Utils/MathUtils.h"
 

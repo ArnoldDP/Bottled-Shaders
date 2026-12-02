@@ -4,7 +4,7 @@
 #include "Features/HDRDisplay.h"
 #include "Features/LinearLighting.h"
 #include "Features/PostProcessing.h"
-#include "Features/PostProcessing/ImageSpaceModifiers.h"
+#include "Features/ImageSpaceModifiers.h"
 #include "Utils/Sun.h"
 #include "Features/ReverseZ.h"
 #include "Features/SkySync.h"
@@ -364,7 +364,6 @@ namespace
 		blend.baseCinematic = { Util::ClampFinite(grade.gameCinematicBlend.x, 0.0f, 0.0f, 1.0f), Util::ClampFinite(grade.gameCinematicBlend.y, 0.0f, 0.0f, 1.0f),
 			Util::ClampFinite(grade.gameCinematicBlend.z, 0.0f, 0.0f, 1.0f) };
 		blend.baseTint = Util::ClampFinite(grade.gameTintBlend, 0.0f, 0.0f, 1.0f);
-		blend.modifiers = Util::ClampFinite(grade.gameModifierBlend, 1.0f, 0.0f, 1.0f);
 		blend.fade = Util::ClampFinite(grade.gameFadeBlend, 1.0f, 0.0f, 1.0f);
 		return blend;
 	}

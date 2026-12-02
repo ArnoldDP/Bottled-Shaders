@@ -114,7 +114,7 @@ void LensFlare::DrawSettings()
 		ImGui::BeginDisabled(cam != nullptr);
 		{
 			const SceneWidgetInterceptor::ProxyScope proxy(&settings.ApertureBlades, 1.0f);
-			ImGui::SliderInt(T("feature.post_processing.lens_flare.aperture_blades", "Aperture Blades"), &apertureBlades, 3, 10, "%d", ImGuiSliderFlags_AlwaysClamp);
+			ImGui::SliderInt(T("feature.post_processing.lens_flare.aperture_blades", "Aperture Blades"), &apertureBlades, 3, 10);
 		}
 		tooltip(T("feature.post_processing.lens_flare.tooltip_aperture_blades", "Number of aperture blades for the procedural bokeh shape."));
 
@@ -227,7 +227,7 @@ void LensFlare::DrawDebugSection()
 		ImGui::Checkbox(T("feature.post_processing.lens_flare.disable_threshold", "Disable Threshold"), &debugsettings.disableThreshold);
 		ImGui::Checkbox(T("feature.post_processing.lens_flare.disable_ghosts", "Disable Ghosts"), &debugsettings.disableGhosts);
 		ImGui::Checkbox(T("feature.post_processing.lens_flare.disable_blur", "Disable Blur"), &debugsettings.disableBlur);
-		ImGui::SliderInt(T("feature.post_processing.lens_flare.blur_iterations", "Blur Iterations"), &debugsettings.blurIterations, 1, 4, "%d", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderInt(T("feature.post_processing.lens_flare.blur_iterations", "Blur Iterations"), &debugsettings.blurIterations, 1, 4);
 		tooltip(T("feature.post_processing.lens_flare.tooltip_blur_iterations", "Kawase blur cycles (down+up). 1 = sharp, 2+ = smoother"));
 	}
 
@@ -264,7 +264,7 @@ void LensFlare::SetupResources()
 
 	logger::debug("LensFlare: Creating buffers...");
 	{
-		lensFlareCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<LensFlareCB>(), "LensFlare::Constants");
+		lensFlareCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<LensFlareCB>());
 	}
 
 	logger::debug("LensFlare: Creating 2D textures...");
@@ -286,7 +286,7 @@ void LensFlare::SetupResources()
 			.Texture2D = { .MipSlice = 0 }
 		};
 
-		auto createTex = [&](eastl::unique_ptr<Texture2D>& tex, const char* resourceName, uint width, uint height) {
+		auto createTex = [&](eastl::unique_ptr<Texture2D>& tex, uint width, uint height) {
 			D3D11_TEXTURE2D_DESC texDesc = baseDesc;
 			texDesc.Width = width;
 			texDesc.Height = height;
@@ -294,7 +294,7 @@ void LensFlare::SetupResources()
 			texDesc.MipLevels = 1;
 			texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
 			texDesc.MiscFlags = 0;
-			tex = eastl::make_unique<Texture2D>(texDesc, resourceName);
+			tex = eastl::make_unique<Texture2D>(texDesc);
 			tex->CreateSRV(srvDesc);
 			tex->CreateUAV(uavDesc);
 		};
@@ -306,9 +306,9 @@ void LensFlare::SetupResources()
 		uint quarterW = std::max(fullW / 4, 1u);
 		uint quarterH = std::max(fullH / 4, 1u);
 
-		createTex(texThreshold, "LensFlare::Threshold", halfW, halfH);      // half resolution
-		createTex(texGhostHalo, "LensFlare::GhostHalo", halfW, halfH);      // half resolution
-		createTex(texBlurTemp, "LensFlare::BlurTemp", quarterW, quarterH);  // quarter resolution
+		createTex(texThreshold, halfW, halfH);       // half resolution
+		createTex(texGhostHalo, halfW, halfH);       // half resolution
+		createTex(texBlurTemp, quarterW, quarterH);  // quarter resolution
 
 		logger::debug("LensFlare: textures created - full {}x{}, half {}x{}, quarter {}x{}", fullW, fullH, halfW, halfH, quarterW, quarterH);
 	}
@@ -324,9 +324,7 @@ void LensFlare::SetupResources()
 			.MinLOD = 0,
 			.MaxLOD = D3D11_FLOAT32_MAX
 		};
-		colorSampler = nullptr;
 		DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, colorSampler.put()));
-		Util::SetResourceName(colorSampler.get(), "LensFlare::ColorSampler");
 
 		D3D11_SAMPLER_DESC borderDesc = {
 			.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -337,9 +335,7 @@ void LensFlare::SetupResources()
 			.MinLOD = 0,
 			.MaxLOD = D3D11_FLOAT32_MAX
 		};
-		borderSampler = nullptr;
 		DX::ThrowIfFailed(device->CreateSamplerState(&borderDesc, borderSampler.put()));
-		Util::SetResourceName(borderSampler.get(), "LensFlare::BorderSampler");
 	}
 
 	CompileComputeShaders();
@@ -378,7 +374,7 @@ void LensFlare::CreateFFTTextures(uint resolution)
 
 	// FFT ping-pong textures (RG32F)
 	for (int pp = 0; pp < 2; pp++) {
-		texFFT[pp] = eastl::make_unique<Texture2D>(texDesc, std::format("LensFlare::FFT{}", pp).c_str());
+		texFFT[pp] = eastl::make_unique<Texture2D>(texDesc);
 		texFFT[pp]->CreateSRV(srvDesc);
 		texFFT[pp]->CreateUAV(uavDesc);
 	}
@@ -389,7 +385,7 @@ void LensFlare::CreateFFTTextures(uint resolution)
 	}
 
 	// Scene FFT cache (RG32F) — reused across kernel groups in Ultra mode
-	texSceneFFT = eastl::make_unique<Texture2D>(texDesc, "LensFlare::SceneFFT");
+	texSceneFFT = eastl::make_unique<Texture2D>(texDesc);
 	texSceneFFT->CreateSRV(srvDesc);
 	texSceneFFT->CreateUAV(uavDesc);
 
@@ -398,7 +394,7 @@ void LensFlare::CreateFFTTextures(uint resolution)
 	srvDesc.Format = texDesc.Format;
 	uavDesc.Format = texDesc.Format;
 
-	texFFTResult = eastl::make_unique<Texture2D>(texDesc, "LensFlare::FFTResult");
+	texFFTResult = eastl::make_unique<Texture2D>(texDesc);
 	texFFTResult->CreateSRV(srvDesc);
 	texFFTResult->CreateUAV(uavDesc);
 
@@ -437,7 +433,6 @@ void LensFlare::ClearShaderCache()
 	}
 	bokehFFTDirty = true;
 
-	globals::shaderCache->InvalidateShaderSources();
 	CompileComputeShaders();
 }
 
@@ -500,7 +495,7 @@ void LensFlare::PrepareBokehFFT(BokehFFTCache& cache, const LensFlareCB& data)
 		return;
 
 	if (!cache.texture) {
-		cache.texture = eastl::make_unique<Texture2D>(texSceneFFT->desc, "LensFlare::BokehFFT");
+		cache.texture = eastl::make_unique<Texture2D>(texSceneFFT->desc);
 		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
 			.Format = texSceneFFT->desc.Format,
 			.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,

@@ -374,9 +374,11 @@ void DoF::SetupResources()
 	logger::debug("Creating buffers...");
 	{
 		dofCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<DoFCB>(), "DoF::Constants");
-		proceduralBokehSamples = eastl::make_unique<ConstantBuffer>(
-			ConstantBufferDesc<std::array<BokehResources::ShapeSample, BokehResources::GATHER_SAMPLE_COUNT>>(),
+		proceduralBokehSamples = eastl::make_unique<StructuredBuffer>(
+			StructuredBufferDesc<BokehResources::ShapeSample>((uint64_t)BokehResources::GATHER_SAMPLE_COUNT, false, true),
+			BokehResources::GATHER_SAMPLE_COUNT,
 			"DoF::ProceduralBokehSamples");
+		proceduralBokehSamples->CreateSRV();
 		UpdateProceduralBokehSamples(settings.BokehBladeCount, settings.BokehBladeRoundness, true);
 	}
 
@@ -514,7 +516,6 @@ void DoF::SetupResources()
 			.MinLOD = 0,
 			.MaxLOD = D3D11_FLOAT32_MAX
 		};
-		linearSampler = nullptr;
 		DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, linearSampler.put()));
 		Util::SetResourceName(linearSampler.get(), "DoF::LinearSampler");
 	}
@@ -556,7 +557,6 @@ void DoF::ClearShaderCache()
 			}
 	}
 
-	globals::shaderCache->InvalidateShaderSources();
 	CompileComputeShaders();
 }
 
@@ -749,17 +749,17 @@ void DoF::Draw(TextureInfo& inout_tex)
 	const int requestedBokehMode = cam ? 0 : std::clamp(renderSettings.BokehMode, 0, 1);
 	int customShapeIndex = 0;
 	ID3D11ShaderResourceView* customShapeSRV = nullptr;
-	ID3D11Buffer* customShapeSampleCB = nullptr;
+	ID3D11ShaderResourceView* customShapeSampleSRV = nullptr;
 	if (owner && requestedBokehMode == 1) {
 		customShapeIndex = std::clamp(renderSettings.HighlightShape - 1, 0, std::max(owner->bokehResources.GetTotalShapeCount() - 1, 0));
 		customShapeSRV = owner->bokehResources.GetShapeSRV(customShapeIndex);
-		customShapeSampleCB = owner->bokehResources.GetShapeSampleCB(customShapeIndex);
+		customShapeSampleSRV = owner->bokehResources.GetShapeSampleSRV(customShapeIndex);
 	}
-	const uint bokehMode = requestedBokehMode == 1 && customShapeSRV && customShapeSampleCB ? 1u : 0u;
-	ID3D11Buffer* bokehSampleCB = bokehMode == 1 ? customShapeSampleCB : proceduralBokehSamples->CB();
+	const uint bokehMode = requestedBokehMode == 1 && customShapeSRV && customShapeSampleSRV ? 1u : 0u;
+	ID3D11ShaderResourceView* bokehSampleSRV = bokehMode == 1 ? customShapeSampleSRV : proceduralBokehSamples->SRV();
 	const float customShapeRadiusScale = bokehMode == 1 ? owner->bokehResources.GetShapeSampleRadiusScale(customShapeIndex) : 1.0f;
 	const float bokehMaxRadius = bokehMode == 1 ? owner->bokehResources.GetShapeSampleMaxRadius(customShapeIndex) : proceduralBokehMaxRadius;
-	const bool adaptiveGatherReady = bokehSampleCB &&
+	const bool adaptiveGatherReady = bokehSampleSRV &&
 	                                 AllShadersReady({ &DownsampleCS, &ReduceColorCoCCS, &ReduceColorCS,
 										 &FarGatherCS[gatherQuality], &NearGatherCS[gatherQuality] });
 	if (cam && !adaptiveGatherReady) {
@@ -783,7 +783,7 @@ void DoF::Draw(TextureInfo& inout_tex)
 		.FNumber = fNumber,
 		.FarPlaneMaxBlur = renderSettings.FarPlaneMaxBlur,
 		.NearPlaneMaxBlur = nearBlur,
-		.BlurQuality = std::clamp(renderSettings.BlurQuality, 2.0f, 30.0f),
+		.BlurQuality = renderSettings.BlurQuality,
 		.NearFarDistanceCompensation = renderSettings.NearFarDistanceCompensation,
 		.BokehBusyFactor = renderSettings.BokehBusyFactor,
 		.HighlightBoost = renderSettings.HighlightBoost,
@@ -813,7 +813,7 @@ void DoF::Draw(TextureInfo& inout_tex)
 	std::array<ID3D11ShaderResourceView*, 20> srvs = {};
 	std::array<ID3D11UnorderedAccessView*, 4> uavs = {};
 	std::array<ID3D11SamplerState*, 1> samplers = { linearSampler.get() };
-	std::array<ID3D11Buffer*, 2> cbs = { dofCB->CB(), bokehSampleCB };
+	auto cb = dofCB->CB();
 	auto resetViews = [&]() {
 		srvs.fill(nullptr);
 		uavs.fill(nullptr);
@@ -822,7 +822,7 @@ void DoF::Draw(TextureInfo& inout_tex)
 		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
 	};
 
-	context->CSSetConstantBuffers(1, (uint)cbs.size(), cbs.data());
+	context->CSSetConstantBuffers(1, 1, &cb);
 	context->CSSetSamplers(0, (uint)samplers.size(), samplers.data());
 	uint dispatchWidth = ((uint)res.x + 7) >> 3;
 	uint dispatchHeight = ((uint)res.y + 7) >> 3;
@@ -892,7 +892,7 @@ void DoF::Draw(TextureInfo& inout_tex)
 
 	// CoC-aware color pyramid for the fixed gather. Each tap can cover a footprint comparable to
 	// the spacing between samples instead of always reading a single half-resolution texel.
-	if (useAdaptiveGather && !(renderSettings.FarPlaneMaxBlur <= 0.0f)) {
+	if (useAdaptiveGather) {
 		globals::profiler->BeginPass("PostProcessing::DoF::GatherReduce");
 		state->BeginPerfEvent("Gather Reduce");
 		for (size_t i = 0; i < texGatherColor.size(); ++i) {
@@ -965,6 +965,7 @@ void DoF::Draw(TextureInfo& inout_tex)
 				srvs.at(12 + i) = texGatherColor[i]->srv.get();
 				srvs.at(15 + i) = texGatherCoC[i]->srv.get();
 			}
+			srvs.at(19) = bokehSampleSRV;
 			if (bokehMode == 1)
 				srvs.at(8) = customShapeSRV;
 		} else if (bokehMode == 1) {
@@ -985,7 +986,7 @@ void DoF::Draw(TextureInfo& inout_tex)
 		srvs.at(0) = texFarBlurred->srv.get();
 		srvs.at(9) = texCoCHalf->srv.get();
 		srvs.at(11) = texCoCTileDilated->srv.get();
-		if (useAdaptiveGather && !(nearBlur <= 0.0f)) {
+		if (useAdaptiveGather) {
 			// The near layer gathers the already resolved far result, so give it a matching color-only
 			// pyramid while reusing the setup CoC pyramid for footprint selection.
 			globals::profiler->BeginPass("PostProcessing::DoF::GatherReduceNear");
@@ -1009,6 +1010,7 @@ void DoF::Draw(TextureInfo& inout_tex)
 				srvs.at(12 + i) = texGatherColor[i]->srv.get();
 				srvs.at(15 + i) = texGatherCoC[i]->srv.get();
 			}
+			srvs.at(19) = bokehSampleSRV;
 			if (bokehMode == 1)
 				srvs.at(8) = customShapeSRV;
 		} else if (bokehMode == 1) {
@@ -1107,9 +1109,9 @@ void DoF::Draw(TextureInfo& inout_tex)
 	}
 
 	samplers.fill(nullptr);
-	cbs.fill(nullptr);
+	cb = nullptr;
 
-	context->CSSetConstantBuffers(1, (uint)cbs.size(), cbs.data());
+	context->CSSetConstantBuffers(1, 1, &cb);
 	context->CSSetSamplers(0, (uint)samplers.size(), samplers.data());
 	context->CSSetShader(nullptr, nullptr, 0);
 

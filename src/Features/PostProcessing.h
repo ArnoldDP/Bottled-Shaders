@@ -10,9 +10,7 @@
 #include "PostProcessing/ColorGrading.h"
 #include "PostProcessing/Composite.h"
 #include "PostProcessing/DoF.h"
-#include "PostProcessing/FireEffects.h"
 #include "PostProcessing/HistogramAutoExposure.h"
-#include "PostProcessing/ImageSpaceModifiers.h"
 #include "PostProcessing/LUT.h"
 #include "PostProcessing/LensFlare.h"
 #include "PostProcessing/LocalExposure.h"
@@ -65,8 +63,6 @@ struct PostProcessing : Feature
 	void DrawImageSpaceDebug();
 	virtual void LoadSettings(json& o_json) override;
 	virtual void SaveSettings(json& o_json) override;
-	/** @brief Migrates each pipeline feature's legacy settings keys inside a full Post Processing settings document. */
-	virtual void MigrateLegacySettings(json& o_json) override;
 	virtual void RestoreDefaultSettings() override;
 	virtual void ApplyContextualDefaults(json& a_defaults) const override;
 
@@ -81,21 +77,6 @@ struct PostProcessing : Feature
 	 * Otherwise PreProcess draws no sub-features, so every other entry point must bail out too.
 	 */
 	bool IsPipelineRunning() const;
-
-	struct alignas(16) SharedData
-	{
-		uint EnableFire;
-		float FireIntensity;
-		float FireCurve;
-		float LightSpriteIntensity;
-		float LightSpriteCurve;
-		float FireColorPreservation;
-		float pad0[2];
-	};
-	STATIC_ASSERT_ALIGNAS_16(SharedData);
-
-	/** @brief Fire and light sprite scaling for Effect.hlsl, live only while this pipeline owns the tonemap and Fire is enabled. */
-	SharedData GetCommonBufferData() const;
 
 	/**
 	 * @brief Whether Color Grading wants Pumbo AutoHDR this frame (SDR tonemapper + HDR Display).
@@ -116,7 +97,6 @@ struct PostProcessing : Feature
 
 	enum class FeaturePipelineIndex : size_t
 	{
-		Fire,
 		DoF,
 		Vignette,
 		LocalExposure,
@@ -195,7 +175,6 @@ struct PostProcessing : Feature
 	struct ImageSpaceManager
 	{
 		RE::ImageSpaceData gameISData;
-		ImageSpaceModifiers::Frame modifiers;
 	};
 
 	std::unique_ptr<ImageSpaceManager> imageSpaceManager = std::make_unique<ImageSpaceManager>();
@@ -248,11 +227,11 @@ private:
 
 	D3D11_TEXTURE2D_DESC sceneColorDesc{};
 	D3D11_TEXTURE2D_DESC mainColorDesc{};
-	/** @brief Frees pooled color targets no pass has requested for a while, e.g. after an effect or Linear Lighting is turned off. */
+	/** @brief Frees pooled color targets no pass has requested for a while, e.g. after an effect is turned off or the render size changes. */
 	void ReleaseIdleColorTargets();
 
 	std::vector<std::unique_ptr<Texture2D>> colorTargets;
-	std::vector<uint32_t> colorTargetLastUse;
-	uint32_t colorTargetSerial = 0;
+	std::vector<uint32_t> colorTargetLastUse;  // frame each pooled target was last requested, parallel to colorTargets
+	uint32_t colorTargetSerial = 0;            // keeps scratch target names unique after idle ones are freed
 	std::map<std::tuple<UINT, UINT, DXGI_FORMAT, UINT>, std::chrono::steady_clock::time_point> colorTargetRetry;
 };

@@ -771,6 +771,7 @@ void State::SaveCoreToJson(json& settings)
 	general["Enable Async"] = shaderCache->IsAsync();
 	general["Show Background Compile Overlay"] = shaderCache->IsShowBackgroundOverlay();
 	general["Language"] = I18n::GetSingleton()->GetCurrentLocale();
+	general["Fire Color Preservation"] = fireColorPreservation;
 	PostProcessingMode::Save(general);
 
 	settings["General"] = general;
@@ -938,6 +939,10 @@ void State::LoadFromJson(nlohmann::json& settings)
 		PostProcessingMode::Load(general);
 
 		// Load i18n locale preference
+		if (general.contains("Fire Color Preservation") && general["Fire Color Preservation"].is_number()) {
+			const float value = general["Fire Color Preservation"].get<float>();
+			fireColorPreservation = std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.75f;
+		}
 		if (general.contains("Language") && general["Language"].is_string()) {
 			auto locale = general["Language"].get<std::string>();
 			auto* i18n = I18n::GetSingleton();

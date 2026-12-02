@@ -59,6 +59,9 @@ void LinearLighting::DrawSettings()
 			Util::AddTooltip(T(TKEY("water_gamma_enb_tooltip"), "Still applied under ENB.\nENB darkens surface albedo but not water colours, so without this water reads too bright, most visibly in interiors.\nLower the value to brighten water, raise it to darken."));
 		}
 	}
+	ImGui::SliderFloat(T(TKEY("fire_color_preservation"), "Fire Color Preservation"), &globals::state->fireColorPreservation, 0.0f, 1.0f, "%.2f");
+	Util::AddTooltip(T(TKEY("fire_color_preservation_tooltip"), "Keeps the hue and saturation a flame's texture shows in vanilla, where bright flames turn orange and yellow, at the same brightness. 0 lets bright fire drift toward a pale red.\nWorks in every mode and is not changed by presets."));
+
 	const bool overridden = mode == Mode::Vanilla || (effects11Mode && !settings.useWithEffects11);
 	const Util::LockedSection modeLock(overridden, effects11Mode ?
 													   T(TKEY("overridden_by_effects11"), "Effects 11 overrides Linear Lighting.") :

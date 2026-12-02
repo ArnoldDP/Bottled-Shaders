@@ -358,6 +358,17 @@ public:
 	bool frameAnnotations = false;
 	bool throttleWaterCubemap = true;
 
+	float fireColorPreservation = 0.75f;
+
+	struct alignas(16) FireColorSettings
+	{
+		float ColorPreservation;
+		float pad0[3];
+	};
+	STATIC_ASSERT_ALIGNAS_16(FireColorSettings);
+
+	FireColorSettings GetFireColorBufferData() const { return { std::isfinite(fireColorPreservation) ? std::clamp(fireColorPreservation, 0.0f, 1.0f) : 0.0f }; }
+
 	// Pass D3DCOMPILE_PARTIAL_PRECISION to fxc. With explicit min16float types this is
 	// mostly belt-and-braces in SM5, but it lets the compiler downgrade unmarked float
 	// ops to FP16 where it can prove safety. On by default; toggle off when reversing

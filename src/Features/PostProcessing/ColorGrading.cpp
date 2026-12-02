@@ -52,7 +52,6 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	gameCinematicBlend,
 	gameFadeBlend,
 	gameTintBlend,
-	gameModifierBlend,
 	useLog,
 	logType,
 	invertLog,
@@ -103,7 +102,7 @@ struct TonemapperInfo
 {
 	std::string_view name;
 	std::string_view func_name;
-	std::string desc;
+	std::string_view desc;
 	int nativeInputSpace;      // color space the tonemapper expects as input
 	int nativeOutputSpace;     // color space the tonemapper produces as output
 	bool supportsHDR;          // whether this tonemapper supports HDR output
@@ -466,7 +465,7 @@ void ColorGrading::DrawSettings()
 						ImGui::SetItemDefaultFocus();
 
 					if (auto _tt = Util::HoverTooltipWrapper())
-						ImGui::TextUnformatted(tonemappers[i].desc.c_str());
+						ImGui::Text(tonemappers[i].desc.data());
 					ImGui::PopID();
 				}
 				ImGui::EndCombo();
@@ -601,9 +600,6 @@ void ColorGrading::DrawSettings()
 		ImGui::TextUnformatted(T(TKEY("cinematic_blend_tooltip"), "Saturation, Brightness and Contrast."));
 	ImGui::SliderFloat(T(TKEY("fade_blend"), "Fade Blend"), &settings.gameFadeBlend, 0.f, 1.f, "%.3f");
 	ImGui::SliderFloat(T(TKEY("tint_blend"), "Tint Blend"), &settings.gameTintBlend, 0.f, 1.f, "%.3f");
-	ImGui::SliderFloat(T(TKEY("modifier_blend"), "Modifier Blend"), &settings.gameModifierBlend, 0.f, 1.f, "%.3f");
-	if (auto _tt = Util::HoverTooltipWrapper())
-		ImGui::Text(T(TKEY("modifier_blend_tooltip"), "Saturation, brightness, contrast and tint from temporary imagespace modifiers such as spells, Night Eye and survival effects."));
 	ImGui::SeparatorText(T(TKEY("processing"), "Processing"));
 	ImGui::Checkbox(T(TKEY("skip_ldr_color_grading"), "Skip LDR Color Grading"), &settings.skipLDR);
 	if (auto _tt = Util::HoverTooltipWrapper())
@@ -650,6 +646,8 @@ void ColorGrading::DrawSettings()
 		ImGui::TextDisabled(T(TKEY("output_color_space"), "Output Color Space: %s (auto from HDR Display)"), spaces[outputColorSpace]);
 		if (auto _tt = Util::HoverTooltipWrapper())
 			ImGui::TextUnformatted(T(TKEY("output_color_space_tooltip"), "Output switches automatically: SDR -> sRGB, HDR -> BT2020."));
+
+		UpdateColorSpaceTransforms(hdrEnabled);
 	}
 
 	ImGui::Spacing();
@@ -698,8 +696,6 @@ void ColorGrading::LoadSettings(json& o_json)
 		settings = o_json;
 		auto& spaces = getAvailableColorSpaces();
 		settings.processColorSpace = std::clamp(settings.processColorSpace, 0, static_cast<int>(spaces.size()) - 1);
-		settings.logType = std::min(settings.logType, 2u);
-		settings.gameModifierBlend = std::isfinite(settings.gameModifierBlend) ? std::clamp(settings.gameModifierBlend, 0.f, 1.f) : 1.f;
 
 		auto& tonemappers = TonemapperInfo::GetTonemappers();
 		if (auto it = std::ranges::find_if(tonemappers, [&](TonemapperInfo& x) { return settings.currentTonemapper == x.name; });
@@ -751,10 +747,6 @@ void ColorGrading::LoadSettings(json& o_json)
 void ColorGrading::SaveSettings(json& o_json)
 {
 	auto& tonemappers = TonemapperInfo::GetTonemappers();
-	if (tonemapperType < 0 || tonemapperType >= static_cast<int>(tonemappers.size())) {
-		auto it = std::ranges::find_if(tonemappers, [&](TonemapperInfo& x) { return settings.currentTonemapper == x.name; });
-		tonemapperType = it != tonemappers.end() ? static_cast<int>(it - tonemappers.begin()) : 0;
-	}
 	settings.currentTonemapper = tonemappers[tonemapperType].name.data();
 	o_json = settings;
 
@@ -810,12 +802,6 @@ void ColorGrading::UpdateColorSpaceTransforms(bool hdrEnabled)
 	storeMatrix(getWhiteAdaptedRGBMatrix(spaces[tonemapOutputSpace], spaces[outputColorSpace]), tonemapToOutputMatrix);
 }
 
-bool ColorGrading::IsReadyToTonemap() const
-{
-	return IsActive() && !recompileFlag && AllShadersReady({ &colorgradingVS }) && AllShadersReady({ &colorgradingPS }) && AllShadersReady({ &lutgenCS }) &&
-	       owner && owner->GetFullscreenVS();
-}
-
 void ColorGrading::SetupResources()
 {
 	auto device = globals::d3d::device;
@@ -823,7 +809,7 @@ void ColorGrading::SetupResources()
 
 	logger::debug("Creating buffers...");
 	{
-		colorCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<ColorCB>(), "ColorGrading::Constants");
+		colorCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<ColorCB>());
 	}
 
 	logger::debug("Creating 2D textures...");
@@ -852,7 +838,7 @@ void ColorGrading::SetupResources()
 			.Texture3D = { .MipSlice = 0, .FirstWSlice = 0, .WSize = lutTexDesc.Depth }
 		};
 
-		texLUT = std::make_unique<Texture3D>(lutTexDesc, "ColorGrading::LUT3D");
+		texLUT = std::make_unique<Texture3D>(lutTexDesc);
 		lutValid = false;
 		texLUT->CreateSRV(lutSrvDesc);
 		texLUT->CreateUAV(lutUavDesc);
@@ -869,9 +855,7 @@ void ColorGrading::SetupResources()
 			.MinLOD = 0,
 			.MaxLOD = D3D11_FLOAT32_MAX
 		};
-		linearSampler = nullptr;
 		DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, linearSampler.put()));
-		Util::SetResourceName(linearSampler.get(), "ColorGrading::LinearSampler");
 	}
 
 	// Curve preview textures: 256x1 ramp for GPU-based curve evaluation
@@ -899,10 +883,10 @@ void ColorGrading::SetupResources()
 			.Texture2D = { .MipSlice = 0 }
 		};
 
-		texCurveInput = eastl::make_unique<Texture2D>(curveTexDesc, "ColorGrading::CurveInput");
+		texCurveInput = eastl::make_unique<Texture2D>(curveTexDesc);
 		texCurveInput->CreateSRV(curveSrvDesc);
 
-		texCurveOutput = eastl::make_unique<Texture2D>(curveTexDesc, "ColorGrading::CurveOutput");
+		texCurveOutput = eastl::make_unique<Texture2D>(curveTexDesc);
 		texCurveOutput->CreateSRV(curveSrvDesc);
 		texCurveOutput->CreateRTV(curveRtvDesc);
 
@@ -924,9 +908,7 @@ void ColorGrading::SetupResources()
 		stagingDesc.Usage = D3D11_USAGE_STAGING;
 		stagingDesc.BindFlags = 0;
 		stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-		curveStaging = nullptr;
-		DX::ThrowIfFailed(device->CreateTexture2D(&stagingDesc, nullptr, curveStaging.put()));
-		Util::SetResourceName(curveStaging.get(), "ColorGrading::CurveStaging");
+		device->CreateTexture2D(&stagingDesc, nullptr, curveStaging.put());
 	}
 
 	CompileShaders();
@@ -971,9 +953,6 @@ void ColorGrading::ReleaseActiveShaders()
 void ColorGrading::ClearShaderCache()
 {
 	ReleaseActiveShaders();
-	// Explicit "Recompile Shaders" / force path: wipe ColorGrading disk variants so
-	// source edits and define changes are rebuilt from scratch.
-	globals::shaderCache->InvalidateShaderSources();
 	CompileShaders();
 }
 
@@ -1011,18 +990,12 @@ void ColorGrading::CompileShaders()
 	curveNeedsUpdate = true;  // shader changed, curve must update
 }
 
-void ColorGrading::ServicePendingRecompile()
-{
-	if (recompileFlag && IsActive())
-		ReloadActiveShaders();
-}
-
 bool ColorGrading::PrepareDraw()
 {
 	if (recompileFlag)
 		ReloadActiveShaders();
 
-	return owner && globals::state->GetTonemapOwner() == State::TonemapOwner::kPostProcessing && AllShadersReady({ &colorgradingVS }) && AllShadersReady({ &colorgradingPS }) && AllShadersReady({ &lutgenCS });
+	return owner && AllShadersReady({ &colorgradingVS }) && AllShadersReady({ &colorgradingPS }) && AllShadersReady({ &lutgenCS });
 }
 
 void ColorGrading::UpdateConstantsAndLUT()
@@ -1031,17 +1004,12 @@ void ColorGrading::UpdateConstantsAndLUT()
 	auto& pp = globals::features::postProcessing;
 
 	RE::ImageSpaceData imageSpaceData = pp.imageSpaceManager->gameISData;
-	const auto gameImageSpace = ImageSpaceModifiers::Resolve(imageSpaceData, pp.imageSpaceManager->modifiers,
-		{ .cinematic = settings.gameCinematicBlend, .tint = settings.gameTintBlend, .fade = settings.gameFadeBlend, .modifiers = settings.gameModifierBlend });
 	auto& hdr = globals::features::hdrDisplay;
 	const bool hdrEnabled = hdr.loaded && hdr.settings.enableHDR;
-	const std::array<int, 6> transformKey = { globals::features::linearLighting.IsACEScgActive(), hdrEnabled,
-		settings.processColorSpace, settings.enableTonemap, settings.useOpenDrt, tonemapperType };
-	if (transformKey != colorSpaceTransformKey) {
-		colorSpaceTransformKey = transformKey;
-		UpdateColorSpaceTransforms(hdrEnabled);
+	UpdateColorSpaceTransforms(hdrEnabled);
 
-		// Always compute XYZ matrices for white balance
+	// Always compute XYZ matrices for white balance
+	{
 		auto& spaces = getAvailableColorSpaces();
 		int wsIdx = std::clamp(settings.processColorSpace, 0, static_cast<int>(spaces.size()) - 1);
 		auto storeMatrix = [](const DirectX::SimpleMath::Matrix& mat, std::array<float3, 3>& out) {
@@ -1078,9 +1046,9 @@ void ColorGrading::UpdateConstantsAndLUT()
 		.shadowsOffset = settings.shadowsOffset,
 		.midtonesOffset = settings.midtonesOffset,
 		.highlightsOffset = settings.highlightsOffset,
-		.cinematic = float4{ gameImageSpace.cinematic.x, gameImageSpace.cinematic.y, gameImageSpace.cinematic.z, imageSpaceData.baseAmount },
-		.fade = gameImageSpace.fade,
-		.tint = gameImageSpace.tint,
+		.cinematic = float4{ std::lerp(1.f, imageSpaceData.baseData.cinematic.saturation, settings.gameCinematicBlend.x), std::lerp(1.f, imageSpaceData.baseData.cinematic.brightness, settings.gameCinematicBlend.y), std::lerp(1.f, imageSpaceData.baseData.cinematic.contrast, settings.gameCinematicBlend.z), imageSpaceData.baseAmount },
+		.fade = float4{ imageSpaceData.modData.data[RE::ImageSpaceModData::kFadeR], imageSpaceData.modData.data[RE::ImageSpaceModData::kFadeG], imageSpaceData.modData.data[RE::ImageSpaceModData::kFadeB], imageSpaceData.modData.data[RE::ImageSpaceModData::kFadeAmount] * settings.gameFadeBlend },
+		.tint = float4{ imageSpaceData.baseData.tint.color.red, imageSpaceData.baseData.tint.color.green, imageSpaceData.baseData.tint.color.blue, imageSpaceData.baseData.tint.amount * settings.gameTintBlend },
 		// Tonemappers and their gamut matrices require scene-linear input.
 		.logType = settings.useLog ? ((1u << settings.logType) | ((settings.invertLog || settings.enableTonemap) ? (1u << 3u) : 0u)) : 0u,
 		.skipLDR = settings.skipLDR,
@@ -1157,8 +1125,6 @@ void ColorGrading::Draw(TextureInfo& inout_tex)
 		std::array<ID3D11SamplerState*, 1> psSamplers = { linearSampler.get() };
 		const auto restoreVertexCB = BindVertexConstants(context, psCB);
 		context->PSSetConstantBuffers(1, 1, &psCB);
-		ID3D11Buffer* sharedData = globals::state->sharedDataCB->CB();
-		context->PSSetConstantBuffers(5, 1, &sharedData);
 		context->PSSetSamplers(0, 1, psSamplers.data());
 		context->PSSetShaderResources(0, (UINT)(settings.skipLUT ? 1 : 2), srvs.data());
 		pass.SetTargets({ texColor->rtv.get() }, (float)texColor->desc.Width, (float)texColor->desc.Height);
@@ -1186,11 +1152,7 @@ void ColorGrading::FinishDraw(const Texture2D& colorOutput)
 	auto context = globals::d3d::context;
 	if (saveImagesFlag) {
 		saveImagesFlag = false;
-		try {
-			OutputTextures(colorOutput);
-		} catch (const std::exception& e) {
-			logger::warn("Failed to save color grading textures: {}", e.what());
-		}
+		OutputTextures(colorOutput);
 	}
 
 	const bool curveReadbackActive =

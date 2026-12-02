@@ -454,15 +454,10 @@ namespace SharedData
 		uint pad0;
 	};
 
-	struct PostProcessingSettings
+	struct FireColorSettings
 	{
-		uint EnableFire;
-		float FireIntensity;
-		float FireCurve;
-		float LightSpriteIntensity;
-		float LightSpriteCurve;
-		float FireColorPreservation;
-		float2 pad0;
+		float ColorPreservation;
+		float3 pad0;
 	};
 
 	struct ViewAtmosphereSettings
@@ -845,7 +840,7 @@ namespace SharedData
 		ProceduralNightSkySettings proceduralNightSkySettings;
 		SSGISettings ssgiSettings;
 		SSRSettings ssrSettings;
-		PostProcessingSettings postProcessingSettings;
+		FireColorSettings fireColorSettings;
 		PhysSkyData physSkyData;
 		ViewAtmosphereSettings viewAtmosphereSettings;
 		WaterCustomizationSettings waterCustomizationSettings;

@@ -37,7 +37,6 @@ void PostProcessing::DrawImageSpaceDebug()
 		Util::DrawDebugValueRows("##OverviewRows", {
 													   { T("feature.post_processing.base_amount", "Base Amount"), Util::DebugNum(data.baseAmount) },
 													   { T("feature.post_processing.mod_amount", "Mod Amount"), Util::DebugNum(data.modAmount) },
-													   { T("feature.post_processing.active_modifiers", "Active Modifiers"), std::to_string(imageSpaceManager->modifiers.contributions.size()) },
 												   });
 	}
 
