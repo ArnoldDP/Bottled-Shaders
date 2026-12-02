@@ -10,34 +10,32 @@ void ShadowmapRasterizerFix::Install()
 	numCascades = static_cast<uint>(Util::GetGameSettingValue<std::int32_t>("iNumSplits:Display", Settings.at("iNumSplits:Display")));
 }
 
-void ShadowmapRasterizerFix::BSShadowDirectionalLight_RenderShadowmaps_RenderCascade::thunk(RE::BSShadowDirectionalLight* light, void* arg1, void* arg2, uint32_t flags)
+void ShadowmapRasterizerFix::BSShadowDirectionalLight_RenderShadowmaps_RenderCascade::thunk(RE::BSShadowDirectionalLight* light, void* a_descriptor, void* arg2, uint32_t flags)
 {
-	static uint cascade = 0;
+	const auto index = REL::Module::IsVR() ?
+	                       static_cast<RE::BSShadowLight::ShadowmapDescriptorVR*>(a_descriptor)->shadowmapIndex :
+	                       static_cast<RE::BSShadowLight::ShadowmapDescriptor*>(a_descriptor)->shadowmapIndex;
+	const uint cascade = std::min<uint>(index, maxCascades - 1);
 
-	static bool initialized = false;
-	if (!initialized) {
-		//Backup
-		if (cascade == 0) {
-			std::memcpy(backupGameRasterStates, *gRasterStates, sizeof(RasterStateArray));
-			numCascades = std::min(numCascades, maxCascades);
-		}
-
-		//Clone
-		CloneRasterStates(gRasterStates, cascade);
-
-		initialized = cascade == numCascades - 1;
+	static bool backedUp = false;
+	if (!backedUp) {
+		std::memcpy(backupGameRasterStates, *gRasterStates, sizeof(RasterStateArray));
+		backedUp = true;
 	}
 
-	//Emplace
+	static bool cloned[maxCascades] = {};
+	if (!cloned[cascade]) {
+		CloneRasterStates(&backupGameRasterStates, cascade);
+		cloned[cascade] = true;
+	}
+
 	std::memcpy(*gRasterStates, shadowmapRasterStates[cascade], sizeof(RasterStateArray));
+	globals::game::stateUpdateFlags->set(RE::BSGraphics::ShaderFlags::DIRTY_RASTER_DEPTH_BIAS);
 
-	func(light, arg1, arg2, flags);
+	func(light, a_descriptor, arg2, flags);
 
-	//Restore
-	if (cascade == numCascades - 1)
-		std::memcpy(*gRasterStates, backupGameRasterStates, sizeof(RasterStateArray));
-
-	cascade = ++cascade < numCascades ? cascade : 0;
+	std::memcpy(*gRasterStates, backupGameRasterStates, sizeof(RasterStateArray));
+	globals::game::stateUpdateFlags->set(RE::BSGraphics::ShaderFlags::DIRTY_RASTER_DEPTH_BIAS);
 }
 
 void ShadowmapRasterizerFix::GetUpdatedRasterDesc(D3D11_RASTERIZER_DESC& outputDesc, ShadowMapRasterizerDescriptor shadowmapDesc)
