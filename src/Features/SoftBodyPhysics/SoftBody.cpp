@@ -148,7 +148,8 @@ namespace SoftBody
 			ID3D11Buffer*              prev{ nullptr };      // last update's drawn vertices behind a 16-byte header (stride, valid): the lit VS's previous position
 			ID3D11ShaderResourceView*  prevView{ nullptr };
 			bool                       prevValid{ false };
-			bool                       plainWas{ false };     // the plain skin solver ran last frame (its state in skinD is live)
+			bool                       plainWas{ false };
+			bool                       lean{ false };         // its cage build has no lattice (the plain skin solver): nothing of the cage runs     // the plain skin solver ran last frame (its state in skinD is live)
 			ID3D11Buffer*              skinD{ nullptr };      // per vertex: the cage's displacement as embedded, then smoothed over the skin (3 float4)
 			ID3D11UnorderedAccessView* skinDView{ nullptr };
 			ID3D11Buffer*              ring{ nullptr };      // each vertex's triangles (its two other corners, wound), behind count + 1 offsets
@@ -546,6 +547,12 @@ namespace SoftBody
 			"\t\tfloat na = dot(nw, sa), nb = dot(nw, sb), nl = max(length(float2(na, nb)), 1e-6), flat = 1 - smoothstep(0.2, 0.6, nl), w = (1 - smoothstep(0, R, rr)) * (1 - flat);\n"
 			"\t\tfloat2 dr = w * float2(na, nb) / nl + (1 - w) * float2(pa, pb) / max(rr, 1e-6); dr /= max(length(dr), 1e-6);\n"
 			"\t\tfloat2 dd = (dr * rq - float2(pa, pb)) * max(1 - smoothstep(R, L, rr), w); gRW = saturate(gate * H.z); return (sa * dd.x + sb * dd.y) * gRW; }\n"
+			// (its radius 1.12 x the contact's: his mesh is thicker than its typical radius at the base flare and glans, p90 1.6..2.0 vs 1.5)
+			// plain skin: the vulva opens as a ring round the shaft (as the canal tube does), not split along the slit. Split, the lips that touch
+			// at rest were torn apart along its whole length, every triangle across it a sliver (a tight preset: 314 edges grown over a unit a
+			// frame, against 184 on a looser one). As a ring it stays one surface that spreads into a teardrop, its edges kept by the plain sweeps
+			"	if (nc.w & 0x200000) { R *= 1.12; L = max(3.0, 2.5 * R); rq = sqrt(rr * rr + R * R * (1 - smoothstep(R, L, rr))); float qr = pb + (B.w >= 0 ? 0.6 : -0.6) * R * (1 - smoothstep(0, R, rr)), qm = max(length(float2(pa, qr)), 1e-5);\n"
+			"		float2 dd = (float2(pa, qr) / qm * rq - float2(pa, pb)) * (1 - smoothstep(R, L, rr)); gRW = saturate(gate * H.z); return (sa * dd.x + sb * dd.y) * gRW; }\n"
 			// near the shaft's axis the push leans to the vertex's own side of the slit (rest B.w) by 0.6 R: two neighbours either side of a
 			// centre off the slit's line were flung to opposite sides of the shaft, folding its surface (tools/softbody-sim sided0.6: folds 140 -> 65)
 			"	float qb = pb + (B.w >= 0 ? 0.6 : -0.6) * R * (1 - smoothstep(0, R, rr)), qn = max(length(float2(pa, qb)), 1e-5);\n"
@@ -839,7 +846,7 @@ namespace SoftBody
 			// a vertex no flesh holds (a genital shape's pocket deep in the canal's air): the canal's own map, a smooth field round its middle line,
 			// so neighbours part together; only with no shaft in a way in, the plain push. Pushed one by one they tore into spikes
 			"	} else { float3 mp = expandL(world, 1.0); if (dot(mp, mp) > 1e-8) d = mp + hugOf(world + mp); else d = push(world); }\n"
-			"	if (mode == 4) { float3 ts = tubeStretch(id.x, world, r0, r1, r2); float3 od = openOf(id.x, world + ts, r0, r1, r2); if (gRW > 0) d = lerp(d + ts, ts + od, pow(gRW, 0.35)); else d += ts; }\n"
+			"	if (mode == 4) { float3 ts = tubeStretch(id.x, world, r0, r1, r2); float3 od = openOf(id.x, world + ts, r0, r1, r2); bool tubeV = false; { uint on_, os_; openC.GetDimensions(on_, os_); tubeV = (nc.w & 0x200000) && on_ >= count * 3 && (asuint(openC[id.x * 3 + 2].w) & 0x80000000); } if (gRW > 0) d = lerp(d + ts, ts + od, tubeV ? 1.0 : pow(gRW, 0.35)); else d += ts; if (nc.w & 0x200000) skinD[count * 3 + id.x] = float4(gRW, 0, 0, 2); }\n"
 			"	if (mode == 4) { uint on_, os_; openC.GetDimensions(on_, os_); uint wv = on_ >= count * 3 ? asuint(openC[id.x * 3 + 2].w) : 0; if (wv & 0xFFFFF) { uint bo = ((wv & 0xFFFFF) - 1) * ((wv >> 20) & 0x7FF); dst.Store3(o, asuint(p + asfloat(weldDrawn.Load3(bo)) - asfloat(weldBase.Load3(bo)))); return; } }\n"
 			"	if (dot(d, d) < 1e-8) return;\n"
 			"	float3x3 m = float3x3(r0.xyz, r1.xyz, r2.xyz);\n"
@@ -958,28 +965,32 @@ namespace SoftBody
 			// a vertex is never left nearer than its target along the target's own move (the contacts and the opening hold), nor more than 4
 			// units from it. Welded and open-edge vertices (seams to other meshes) take their target as is. skinD as 4 x count: 0 the move, 1 its
 			// speed, 2 the target (w: held), 3 the sweeps' other buffer
-			"int sideOf(uint v) { uint on_, os_; openC.GetDimensions(on_, os_); if (on_ < count * 3) return 0; float4 H = openC[v * 3 + 2]; if (H.z <= 0) return 0; return openC[v * 3 + 1].w >= 0 ? 1 : -1; }\n"
+			// the canal tube (bit 31) is one surface opened round, not two sides: its roof and floor straddle the slit's line, and freed there
+			// it fell apart into shards (capture: 87 of its 494 triangles, folds 3 -> 14..34 a frame). Plain, its place is the round opening alone
+			"int sideOf(uint v) { if (nc.w & 0x200000) return 0; uint on_, os_; openC.GetDimensions(on_, os_); if (on_ < count * 3) return 0; float4 H = openC[v * 3 + 2]; if (H.z <= 0 || (asuint(H.w) & 0x80000000)) return 0; return openC[v * 3 + 1].w >= 0 ? 1 : -1; }\n"
 			"[numthreads(64, 1, 1)]\n"
 			"void plainIn(uint3 id : SV_DispatchThreadID) {\n"
 			"	if (id.x >= count) return; uint v = id.x;\n"
 			"	float3 t = atD(v) - at(src, v);\n"
 			"	uint on_, os_; openC.GetDimensions(on_, os_); uint wv = on_ >= count * 3 ? asuint(openC[v * 3 + 2].w) : 0;\n"
-			"	float held = ((wv & 0xFFFFF) != 0 || !closedFan(v)) ? 1 : 0;\n"
+			"	float held = ((wv & 0xFFFFF) != 0 || !closedFan(v)) ? 1 : 0; float4 gq = skinD[count * 3 + v]; float g = gq.w == 2 ? saturate(gq.x) : 0;\n"
 			"	float4 y = skinD[v], u = skinD[count + v]; float h = misc.w;\n"
 			"	if (y.w == 0 || held > 0 || h <= 0) { y = float4(t, 1); u = 0; }\n"
 			"	else { const float w = 6.2831853 * 8.0, z = 0.7; float wd = w * sqrt(1 - z * z), e = exp(-z * w * h), c = cos(wd * h), s = sin(wd * h);\n"
-			"		float3 q = y.xyz - t; float3 q2 = e * (q * (c + z * w / wd * s) + u.xyz * s / wd); u.xyz = e * (u.xyz * (c - z * w / wd * s) - q * (w * w / wd) * s); y.xyz = t + q2; }\n"
-			"	skinD[v] = y; skinD[count + v] = u; skinD[count * 2 + v] = float4(t, held); skinD[count * 3 + v] = y;\n"
+			"		float3 q = y.xyz - t; float3 q2 = e * (q * (c + z * w / wd * s) + u.xyz * s / wd); u.xyz = e * (u.xyz * (c - z * w / wd * s) - q * (w * w / wd) * s); y.xyz = t + q2; y.xyz = lerp(y.xyz, t, g); u.xyz *= 1 - g; }\n"
+			"	skinD[v] = y; skinD[count + v] = u; skinD[count * 2 + v] = float4(t, held > 0 ? 1 : -g); skinD[count * 3 + v] = y;\n"
 			"}\n"
 			"void relax(uint v, uint from, uint to) {\n"
 			"	float4 T = skinD[count * 2 + v]; float4 me = skinD[count * from + v]; if (T.w > 0) { skinD[count * to + v] = me; return; }\n"
-			"	uint beg = ring.Load(v * 4), end = ring.Load(v * 4 + 4); float3 p0 = at(src, v), pi = p0 + me.xyz, corr = 0, avg = 0; float n = 0; int sv = sideOf(v);\n"
+			"	uint beg = ring.Load(v * 4), end = ring.Load(v * 4 + 4); float3 p0 = at(src, v), pi = p0 + me.xyz, corr = 0, avg = 0, tav = 0; float n = 0; int sv = sideOf(v);\n"
 			"	for (uint k = beg; k < end; ++k) { uint2 ab = ring.Load2((count + 1) * 4 + k * 8); [unroll] for (uint q = 0; q < 2; ++q) { uint j = q ? ab.y : ab.x;\n"
 			"		if (sv * sideOf(j) < 0) continue; float3 yj = skinD[count * from + j].xyz, r0 = at(src, j) - p0, d = r0 + yj - me.xyz; float L0 = length(r0), L = max(length(d), 1e-6);\n"
-			"		corr += 0.5 * 0.8 * (L - L0) / L * d; avg += yj; n += 1; } }\n"
+			"		corr += 0.5 * 0.8 * (L - L0) / L * d; avg += yj; tav += skinD[count * 2 + j].xyz; n += 1; } }\n"
 			"	float3 y = me.xyz; if (n > 0) { y += corr / n; y = lerp(y, avg / n, 0.3); }\n"
-			"	float lt = length(T.xyz); if (lt > 1e-3) { float3 tn = T.xyz / lt; float need = dot(T.xyz - y, tn); if (need > 0) y += tn * need; }\n"
+			"	float3 Tf = n > 0 ? lerp(T.xyz, tav / n, 0.5) : T.xyz; float lt = length(Tf); if (lt > 1e-3) { float3 tn = Tf / lt; float need = dot(Tf - y, tn); if (need > 0) y += tn * need; }\n"
 			"	float3 off = y - T.xyz; float lo = length(off); if (lo > 4.0) y = T.xyz + off * (4.0 / lo);\n"
+			// the opening's ring keeps its own shape: relaxed toward rest lengths it was pulled back into the shaft (flips x3, offline)
+			"	y = lerp(y, T.xyz, -T.w);\n"
 			"	skinD[count * to + v] = float4(y, 1);\n"
 			"}\n"
 			"[numthreads(64, 1, 1)]\n"
@@ -1357,6 +1368,7 @@ namespace SoftBody
 					auto in = std::make_shared<Cage::Input>();
 					in->stride = s.stride, in->skinAt = s.skinAt, in->count = s.count;
 					if (SOMBody::Config::Get().xpbd) in->softMaxPoints = SOMBody::Xpbd::kSimPoints;  // simulated as built: a far quicker build
+					in->lean = SOMBody::Config::Get().plainSkin;  // the plain skin solver: the canal's lattice only (taken up again to switch)
 					if (f.part->triList) in->tris.assign(f.part->triList, f.part->triList + f.part->triangles * 3);
 					for (auto b : s.palette) in->boneNames.emplace_back(b < f.skin->skinData->GetBoneCount() && f.skin->bones && f.skin->bones[b] ? f.skin->bones[b]->name.c_str() : "");
 					s.cageIn = std::move(in);
@@ -2306,6 +2318,11 @@ namespace SoftBody
 				for (int j = 0; j < 4; ++j) ps[k].i[j] = r.pointBones[k][j], ps[k].w[j] = r.pointWeights[k][j];
 			MakeStructured(ps, s.cageSkin, s.cageSkinView);
 			s.cagePoints = static_cast<std::uint32_t>(r.points.size());
+			s.lean = r.points.empty();  // the plain skin solver's build: no lattice, only the opening's map and the welds
+			if (s.lean) {
+				logger::info("softbody: {}: no lattice (plain skin solver), the opening's map only", s.name);
+				return;
+			}
 			D3D11_BUFFER_DESC wd{ s.cagePoints * 16, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16 };
 			Device()->CreateBuffer(&wd, nullptr, &s.cageWorld);
 			if (s.cageWorld) Device()->CreateUnorderedAccessView(s.cageWorld, nullptr, &s.cageWorldView);
@@ -2379,7 +2396,7 @@ namespace SoftBody
 		{
 			Shape* body = nullptr;
 			for (auto& s : a_sw.shapes)
-				if (s.cagePoints && s.cageWorldView) body = &s;
+				if ((s.cagePoints && s.cageWorldView) || s.lean) body = &s;  // lean: a body with no lattice still hands on the opening and the weld
 			for (auto& s : a_sw.shapes) {
 				if (&s == body) continue;
 				Drop(s.staging);
@@ -2389,8 +2406,7 @@ namespace SoftBody
 					MakeStructured(em, s.cageEmbed, s.cageEmbedView);
 					for (auto& [on, op] : r.opening)
 						if (on == s.name && op.size() >= std::size_t(s.count) * 3) MakeStructured(op, s.openC, s.openCView), MakeCut(s, op);
-					s.cageWorldView = body->cageWorldView;
-					s.cageWorldView->AddRef();
+					if ((s.cageWorldView = body->cageWorldView)) s.cageWorldView->AddRef();
 					// the body's cage as the per-vertex pass reads it (parts, canal lines, neighbours): read only here. Its state and its passes stay
 					// the body's (a rider has no cageState, which keeps the cage's own passes off it)
 					const auto share = [](ID3D11ShaderResourceView*& a_to, ID3D11ShaderResourceView* a_from) { if (!a_to && a_from) a_to = a_from, a_from->AddRef(); };
@@ -2595,8 +2611,10 @@ namespace SoftBody
 			float           off[6][3]{};  // where the mesh's middle runs at each bone, off the bone (sideways only), in the bone's own frame and units
 			float           tip{ 0.0f };   // how far the mesh's end reaches past the last bone, along the last segment, in its units
 			std::uint32_t   verts{ 0 };
+			std::vector<RE::NiPoint3> pts;  // its vertices as drawn, kept only while a capture runs
 		};
 		std::vector<Shaft> g_shafts;
+		std::uint64_t      g_capStart = 0, g_capUntil = 0;  // the capture's frames (diagnostics, see the capture below)
 
 		float Half(std::uint16_t h)
 		{
@@ -2731,6 +2749,7 @@ namespace SoftBody
 				if (onShaft < 0.5f || wt < 0.5f) continue;
 				pts.push_back(world * (1.0f / wt));
 			}
+			if (g_frame < g_capUntil) a_out.pts = pts;
 			// each vertex to the nearest segment of the line through the joints; by where along the shaft it falls (shared between the two joints
 			// of its segment): the sides' middle (first pass, the line moved onto it sideways) and their distance from it (second pass). The bones
 			// needn't run down the mesh's middle; the round end past the last bone is measured too
@@ -2831,7 +2850,8 @@ namespace SoftBody
 		{
 			auto it = std::ranges::find(g_shafts, a_actor->GetFormID(), &Shaft::actor);
 			if (it == g_shafts.end()) g_shafts.push_back({ a_actor->GetFormID() }), it = g_shafts.end() - 1;
-			if (it->root != a_root || g_frame - it->at >= 60 || it->at == 0) {
+			const bool cap = g_frame >= g_capStart && g_frame < g_capUntil;
+			if (it->root != a_root || g_frame - it->at >= 60 || it->at == 0 || (cap && it->at != g_frame)) {
 				const Shaft before = *it;
 				it->root = a_root, it->at = std::max<std::uint64_t>(g_frame, 1);
 				if (!a_root || !ScanShaftGuarded(a_root, &*it)) {
@@ -2842,6 +2862,18 @@ namespace SoftBody
 						[&] { float m = 0; for (auto& o : it->off) m = std::max(m, std::sqrt(o[0] * o[0] + o[1] * o[1] + o[2] * o[2])); return m; }(), it->tip,
 						it->drawn && !it->fitted ? " (default)" : "");
 			}
+			// the capture: his shaft's vertices this frame, beside her shapes (C:/OCM/capture/seq/shaft_<actor>/fNNNN.bin: count, then x y z each)
+			if (cap && it->at == g_frame && it->drawn && !it->pts.empty()) {
+				const auto     dir = std::filesystem::path("C:/OCM/capture/seq") / std::format("shaft_{:08X}", a_actor->GetFormID());
+				std::error_code ec;
+				std::filesystem::create_directories(dir, ec);
+				if (std::ofstream f(dir / std::format("f{:04}.bin", g_frame - g_capStart), std::ios::binary); f) {
+					const auto n = static_cast<std::uint32_t>(it->pts.size());
+					f.write(reinterpret_cast<const char*>(&n), 4);
+					for (const auto& q : it->pts) f.write(reinterpret_cast<const char*>(&q.x), 12);
+				}
+			}
+			if (!cap) it->pts.clear(), it->pts.shrink_to_fit();
 			return *it;
 		}
 
@@ -3744,7 +3776,9 @@ namespace SoftBody
 			// shafts among them). Blocking readbacks: debug only
 			{
 				constexpr std::uint64_t kCapFrames = 150;
-				static std::uint64_t    capCheck = 0, capStart = 0, capUntil = 0;
+				static std::uint64_t    capCheck = 0;
+				auto&                   capStart = g_capStart;
+				auto&                   capUntil = g_capUntil;
 				if (g_frame - capCheck >= 30) {
 					capCheck = g_frame;
 					std::error_code ec;

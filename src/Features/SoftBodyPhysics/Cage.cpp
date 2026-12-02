@@ -770,6 +770,7 @@ namespace Cage
 		mark_("setup");
 		for (std::size_t pi = 0; pi < kPartCount; ++pi) {
 			const auto& def = kParts[pi];
+			if (a_in.lean) continue;  // the plain skin solver holds the skin, and the opening's map is measured along the pocket's own line
 			const auto& mark = markOf[pi];
 			int         latticeTries = 0;
 			std::vector<std::uint32_t> sel;
@@ -1329,11 +1330,63 @@ namespace Cage
 				if (out.parts[k].name == "canal") pc = static_cast<int>(k);
 			bool anySlit = false;
 			for (float s_ : slitW) anySlit = anySlit || s_ > 0.3f;
-			if (pc >= 0 && out.grids[pc][1] > 1 && anySlit) {
-				const std::uint32_t first = out.grids[pc][0], cnt = out.grids[pc][1];
-				std::vector<V3>     P(cnt);
+			// the middle line: the canal lattice's, or with no lattice (lean) the pocket's own: its walls' middle per half unit along their
+			// main axis, eased, and carried 2.5 units on out of the mouth (the end nearer the slit) so the slit lies on it, not past its end
+			std::vector<V3> P;
+			if (pc >= 0 && out.grids[pc][1] > 1) {
+				const std::uint32_t first = out.grids[pc][0];
+				for (std::uint32_t j = 0; j < out.grids[pc][1]; ++j) P.push_back({ out.points[first + j][0], out.points[first + j][1], out.points[first + j][2] });
+			} else if (a_in.lean && vaginaWall.size() > 8) {
+				V3 m{ 0, 0, 0 };
+				for (const auto& q : vaginaWall) m = m + q;
+				m = m * (1.0f / vaginaWall.size());
+				double cw[3][3]{};
+				for (const auto& q : vaginaWall) {
+					const V3    d = q - m;
+					const float a3[3]{ d.x, d.y, d.z };
+					for (int r = 0; r < 3; ++r)
+						for (int k = 0; k < 3; ++k) cw[r][k] += double(a3[r]) * a3[k];
+				}
+				V3 ax{ 0.3f, 0.5f, 0.8f };
+				for (int it = 0; it < 50; ++it) {
+					const V3    mv{ float(cw[0][0] * ax.x + cw[0][1] * ax.y + cw[0][2] * ax.z), float(cw[1][0] * ax.x + cw[1][1] * ax.y + cw[1][2] * ax.z), float(cw[2][0] * ax.x + cw[2][1] * ax.y + cw[2][2] * ax.z) };
+					const float l = mv.len();
+					if (l < 1e-12f) break;
+					ax = mv * (1.0f / l);
+				}
+				V3       sc{ 0, 0, 0 };
+				unsigned sn = 0;
+				for (std::size_t i = 0; i < extraPos.size(); ++i)
+					if (slitW[i] > 0.3f) sc = sc + extraPos[i], ++sn;
+				float lo = 1e30f, hi = -1e30f;
+				for (const auto& q : vaginaWall) lo = std::min(lo, (q - m).dot(ax)), hi = std::max(hi, (q - m).dot(ax));
+				if (sn && (sc * (1.0f / sn) - m).dot(ax) > 0) ax = ax * -1.0f, std::swap(lo, hi), lo = -lo, hi = -hi;  // the mouth at lo
+				const int nb = std::max(2, int((hi - lo) / 0.5f) + 1);
+				std::vector<V3>       mid(nb, V3{ 0, 0, 0 });
+				std::vector<unsigned> mc(nb, 0);
+				for (const auto& q : vaginaWall) {
+					const int k = std::clamp(int(((q - m).dot(ax) - lo) / 0.5f), 0, nb - 1);
+					mid[k] = mid[k] + q, ++mc[k];
+				}
+				std::vector<V3> line;
+				for (int k = 0; k < nb; ++k)
+					if (mc[k]) line.push_back(mid[k] * (1.0f / mc[k]));
+				for (int pass = 0; pass < 3 && line.size() > 2; ++pass) {
+					std::vector<V3> e = line;
+					for (std::size_t k = 1; k + 1 < line.size(); ++k) e[k] = (line[k - 1] + line[k] * 2.0f + line[k + 1]) * 0.25f;
+					line = e;
+				}
+				if (line.size() > 1) {
+					V3          out_ = line[0] - line[1];
+					const float lo_ = out_.len();
+					if (lo_ > 1e-6f) P.push_back(line[0] + out_ * (2.5f / lo_));
+					P.insert(P.end(), line.begin(), line.end());
+				}
+				logger::info("cage: opening: the pocket's own middle line, {} points, {} wall vertices (no lattice)", P.size(), vaginaWall.size());
+			}
+			if (P.size() > 1 && anySlit) {
+				const std::uint32_t cnt = static_cast<std::uint32_t>(P.size());
 				std::vector<float>  arc(cnt, 0.0f);
-				for (std::uint32_t j = 0; j < cnt; ++j) P[j] = { out.points[first + j][0], out.points[first + j][1], out.points[first + j][2] };
 				for (std::uint32_t j = 1; j < cnt; ++j) arc[j] = arc[j - 1] + (P[j] - P[j - 1]).len();
 				// the nearest place on the middle line: its point, the line's way there, how far along, and how far past an end
 				auto onLine = [&](V3 a_q, V3& a_c, V3& a_dir, float& a_s, float& a_past) {
@@ -1488,7 +1541,7 @@ namespace Cage
 
 		// the cache: a build keyed on everything it comes from (the drawn shape, its triangles and bones, the extras, and
 		// this file's own build: changed code builds afresh)
-		constexpr std::uint32_t kCacheVersion = 17;  // raise when the build changes: the only thing that makes a cached cage stale
+		constexpr std::uint32_t kCacheVersion = 18;  // raise when the build changes: the only thing that makes a cached cage stale
 
 		std::uint64_t InputKey(const Input& a_in)
 		{
@@ -1497,7 +1550,7 @@ namespace Cage
 				const auto* b = static_cast<const std::uint8_t*>(a_p);
 				for (std::size_t i = 0; i < a_n; ++i) h = (h ^ b[i]) * 1099511628211ull;
 			};
-			add(&kCacheVersion, 4), add(&a_in.count, 4), add(&a_in.softMaxPoints, 4);
+			add(&kCacheVersion, 4), add(&a_in.count, 4), add(&a_in.softMaxPoints, 4), add(&a_in.lean, 1);
 			// what the cage is built from, and no more: each vertex's position (to a 200th of a unit, so float noise between two
 			// loads of one shape isn't another shape) and its skin weights and bones. Normals, colours and the rest of the vertex
 			// don't reach the cage, and hashing them made every body miss

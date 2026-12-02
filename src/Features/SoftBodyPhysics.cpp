@@ -199,7 +199,7 @@ void SoftBodyPhysics::DrawSettings()
 		}
 		changed |= ImGui::Checkbox(T(TKEY("plain_skin"), "Plain skin solver"), &settings.PlainSkin);
 		if (auto _tt = Util::HoverTooltipWrapper()) {
-			ImGui::Text("%s", T(TKEY("plain_skin_tooltip"), "Smooths the skin with springs and edge lengths instead of cutting the vulva open around a shaft. A test of a cheaper design: it still runs over the cage."));
+			ImGui::Text("%s", T(TKEY("plain_skin_tooltip"), "Smooths the skin with springs and edge lengths instead of cutting the vulva open around a shaft. Lighter: only the canal's lattice is built, so the breasts, butt and belly don't jiggle yet. Takes effect when a body is next taken up."));
 		}
 		{
 			auto xpbdOnly = Util::DisableGuard(settings.Solver != 1);

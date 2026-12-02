@@ -26,6 +26,7 @@ namespace Cage
 		// the most points a soft (non-canal) part may have: past it its lattice coarsens. The XPBD solver simulates the cage
 		// directly at about 2000, which builds in a fraction of the time of the modal solver's finer cage
 		std::uint32_t softMaxPoints{ 16000 };
+		bool          lean{ false };  // the plain skin solver: only the canal's lattice (the opening's map is measured along its middle line)
 	};
 
 	// one per render vertex: the four cage points of its tetrahedron (global indices), the first three barycentric
