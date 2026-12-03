@@ -1304,12 +1304,21 @@ namespace Cage
 				{  // the body's open edge at this seam, the vertices no weld picked: each to its nearest open-edge vertex of this shape
 					std::vector<char> bodyEdge(n, 0), taken(n, 0);
 					{
+						// edges counted by place, not index: a UV seam stores its vertices twice, and by index every seam edge looked open, so the
+						// body's UV seams near the opening were pinned to follow it (a lip along the seam between the thigh and the labia majora)
+						std::vector<std::uint32_t>                       same(n);
+						std::unordered_map<std::uint64_t, std::uint32_t> at;
+						const auto q = [](float f) { return std::uint64_t(std::int64_t(std::lround(f * 1000.0f)) & 0x1FFFFF); };
+						for (std::uint32_t v = 0; v < n; ++v) same[v] = at.try_emplace(q(pos[v].x) | q(pos[v].y) << 21 | q(pos[v].z) << 42, v).first->second;
 						std::unordered_map<std::uint64_t, int> uses;
 						auto key = [](std::uint32_t a, std::uint32_t b) { return a < b ? (std::uint64_t(a) << 32 | b) : (std::uint64_t(b) << 32 | a); };
 						for (std::size_t t = 0; t + 2 < a_in.tris.size(); t += 3)
-							for (int k = 0; k < 3; ++k) ++uses[key(a_in.tris[t + k], a_in.tris[t + (k + 1) % 3])];
+							for (int k = 0; k < 3; ++k)
+								if (const std::uint32_t a = a_in.tris[t + k], b = a_in.tris[t + (k + 1) % 3]; a < n && b < n && same[a] != same[b]) ++uses[key(same[a], same[b])];
+						std::vector<char> open(n, 0);
 						for (auto [k, u] : uses)
-							if (u == 1 && (k >> 32) < n && std::uint32_t(k) < n) bodyEdge[k >> 32] = bodyEdge[std::uint32_t(k)] = 1;
+							if (u == 1) open[k >> 32] = open[std::uint32_t(k)] = 1;
+						for (std::uint32_t v = 0; v < n; ++v) bodyEdge[v] = open[same[v]];
 					}
 					for (std::uint32_t i = 0; i < x.count; ++i)
 						if (weldOf[at0 + i] != ~0u && weldOf[at0 + i] < n) taken[weldOf[at0 + i]] = 1;
@@ -1567,7 +1576,7 @@ namespace Cage
 
 		// the cache: a build keyed on everything it comes from (the drawn shape, its triangles and bones, the extras, and
 		// this file's own build: changed code builds afresh)
-		constexpr std::uint32_t kCacheVersion = 19;  // raise when the build changes: the only thing that makes a cached cage stale
+		constexpr std::uint32_t kCacheVersion = 20;  // raise when the build changes: the only thing that makes a cached cage stale
 
 		std::uint64_t InputKey(const Input& a_in)
 		{

@@ -125,5 +125,22 @@ def load_shape(folder: Path) -> Shape:
     return shape
 
 
+def load_bones(folder: Path):
+    """the palette's bones, when the capture has them: names, skin-to-bone (n, 13), and per frame world and local (f, n, 2, 13);
+    13 = rotation rows (9), translation (3), scale"""
+    st = folder / "bones.bin"
+    if not st.exists():
+        return None
+    raw = st.read_bytes()
+    (n,) = struct.unpack_from("<I", raw, 0)
+    names, s2b = [], []
+    for k in range(n):
+        o = 4 + k * (64 + 52)
+        names.append(raw[o : o + 64].split(b"\0")[0].decode("utf-8", "replace"))
+        s2b.append(np.frombuffer(raw[o + 64 : o + 116], np.float32))
+    frames = [np.frombuffer(f.read_bytes(), np.float32).reshape(n, 2, 13).astype(np.float64) for f in sorted(folder.glob("b[0-9]*.bin"))]
+    return names, np.array(s2b, np.float64), np.array(frames)
+
+
 def load(root: Path = Path("C:/OCM/capture/seq")) -> dict[str, Shape]:
     return {d.name: load_shape(d) for d in sorted(root.iterdir()) if (d / "static.bin").exists()}
