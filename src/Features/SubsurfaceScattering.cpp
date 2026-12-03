@@ -45,11 +45,11 @@ void SubsurfaceScattering::DrawSettings()
 		}
 	}
 
-	ImGui::RadioButton(T(TKEY("separable_sss"), "Separable SSS"), &settings.SSMode, 0);
+	ImGui::RadioButton(T(TKEY("separable_sss"), "Separable SSS"), &settings.SSMode, kModeSeparable);
 	ImGui::SameLine();
-	ImGui::RadioButton(T(TKEY("burley"), "Burley"), &settings.SSMode, 1);
+	ImGui::RadioButton(T(TKEY("burley"), "Burley"), &settings.SSMode, kModeBurley);
 
-	if (settings.SSMode == 0) {
+	if (GetMode() == kModeSeparable) {
 		ImGui::Spacing();
 		ImGui::Text("%s", T(TKEY("albedo_handling"), "Albedo Handling"));
 		ImGui::RadioButton(T(TKEY("pre_scatter"), "Pre-scatter"), &settings.ScatterMode, kPreScatter);
@@ -68,7 +68,7 @@ void SubsurfaceScattering::DrawSettings()
 		}
 	}
 
-	if (settings.SSMode == 0) {
+	if (GetMode() == kModeSeparable) {
 		ImGui::SeparatorText(T(TKEY("base_profile"), "Base Profile"));
 		ImGui::PushID("BaseProfile");
 		ImGui::SliderFloat(T(TKEY("blur_radius"), "Blur Radius"), &settings.BaseProfile.BlurRadius, 0, 3, "%.2f");
@@ -100,7 +100,7 @@ void SubsurfaceScattering::DrawSettings()
 		updateKernels |= ImGui::ColorEdit3(T(TKEY("strength"), "Strength"), (float*)&settings.HumanProfile.Strength);
 		updateKernels |= ImGui::ColorEdit3(T(TKEY("falloff"), "Falloff"), (float*)&settings.HumanProfile.Falloff);
 		ImGui::PopID();
-	} else if (settings.SSMode == 1) {
+	} else if (GetMode() == kModeBurley) {
 		ImGui::Checkbox(T(TKEY("burley_temporal"), "Temporal Accumulation"), (bool*)&settings.BurleyTemporal);
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("burley_temporal_tooltip"), "Reuses scattering from previous frames, so fewer samples per frame give a smoother result. May lag briefly behind fast lighting changes."));
@@ -152,7 +152,7 @@ void SubsurfaceScattering::DrawSettings()
 	auto drawExtraProfile = [&](const char* a_label, bool a_enabled, DiffusionProfile& a_profile, float4& a_meanFreePath) {
 		if (!a_enabled || !ImGui::TreeNodeEx(a_label))
 			return;
-		if (settings.SSMode == 0) {
+		if (GetMode() == kModeSeparable) {
 			ImGui::SliderFloat(T(TKEY("blur_radius"), "Blur Radius"), &a_profile.BlurRadius, 0, 3, "%.2f");
 			ImGui::SliderFloat(T(TKEY("thickness"), "Thickness"), &a_profile.Thickness, 0, 3, "%.2f");
 			updateKernels |= ImGui::ColorEdit3(T(TKEY("strength"), "Strength"), (float*)&a_profile.Strength);
@@ -271,8 +271,8 @@ void SubsurfaceScattering::DrawSSS()
 	validMaterials = false;
 
 	auto* prepassShader = GetComputeShaderPrepass();
-	auto* firstBlurShader = settings.SSMode == 0 ? GetComputeShaderHorizontalBlur() : GetComputeShaderBurley();
-	auto* secondBlurShader = settings.SSMode == 0 ? GetComputeShaderVerticalBlur() : firstBlurShader;
+	auto* firstBlurShader = GetMode() == kModeSeparable ? GetComputeShaderHorizontalBlur() : GetComputeShaderBurley();
+	auto* secondBlurShader = GetMode() == kModeSeparable ? GetComputeShaderVerticalBlur() : firstBlurShader;
 	if (!prepassShader || !firstBlurShader || !secondBlurShader)
 		return;
 
@@ -281,7 +281,7 @@ void SubsurfaceScattering::DrawSSS()
 	// Temporal Burley falls back to the single-pass path if its shaders or textures are unavailable.
 	ID3D11ComputeShader* temporalSampleShader = nullptr;
 	ID3D11ComputeShader* temporalResolveShader = nullptr;
-	bool temporal = settings.SSMode == 1 && settings.BurleyTemporal;
+	bool temporal = GetMode() == kModeBurley && settings.BurleyTemporal;
 	if (temporal) {
 		temporalSampleShader = GetComputeShaderBurleyTemporalSample();
 		temporalResolveShader = GetComputeShaderBurleyTemporalResolve();
@@ -309,7 +309,7 @@ void SubsurfaceScattering::DrawSSS()
 		blurCBData.BurleySamples = temporal ? settings.BurleyTemporalSamples : settings.BurleySamples;
 		blurCBData.MaxHistoryFrames = historyValid ? settings.BurleyMaxHistory : 0u;
 		// Burley always does full albedo removal/reapply; scatter mode only applies to Separable SSS.
-		blurCBData.ScatterMode = (settings.SSMode == 0) ? (uint)std::clamp(settings.ScatterMode, (int)kPreScatter, (int)kPreAndPostScatter) : (uint)kPostScatter;
+		blurCBData.ScatterMode = (GetMode() == kModeSeparable) ? (uint)std::clamp(settings.ScatterMode, (int)kPreScatter, (int)kPreAndPostScatter) : (uint)kPostScatter;
 
 		blurCBData.MeanFreePath[kProfileBase] = settings.MeanFreePathBase;
 		blurCBData.MeanFreePath[kProfileHuman] = settings.MeanFreePathHuman;
@@ -362,10 +362,10 @@ void SubsurfaceScattering::DrawSSS()
 		views[0] = diffuseNoAlbedoTex->srv.get();
 		context->CSSetShaderResources(0, 1, views);
 
-		if (settings.SSMode == 0)
+		if (GetMode() == kModeSeparable)
 			EnsureBlurHorizontalTemp();
 
-		if (settings.SSMode == 0 && blurHorizontalTemp) {
+		if (GetMode() == kModeSeparable && blurHorizontalTemp) {
 			// Horizontal pass: diffuseNoAlbedoTex -> blurHorizontalTemp
 			{
 				TracyD3D11Zone(globals::state->tracyCtx, "Subsurface Scattering - Horizontal");
@@ -446,7 +446,7 @@ void SubsurfaceScattering::DrawSSS()
 				burleyHistoryWriteIndex = readIndex;
 				lastBurleyTemporalFrame = frameCount;
 			}
-		} else if (settings.SSMode == 1) {
+		} else if (GetMode() == kModeBurley) {
 			// Burley pass: diffuseNoAlbedoTex -> main (SSS pixels only)
 			{
 				TracyD3D11Zone(globals::state->tracyCtx, "Subsurface Scattering - Burley");
@@ -506,7 +506,7 @@ void SubsurfaceScattering::SetupResources()
 		diffuseNoAlbedoTex->CreateUAV(uavDesc);
 	}
 
-	if (settings.SSMode == 0)
+	if (GetMode() == kModeSeparable)
 		EnsureBlurHorizontalTemp();
 }
 
@@ -592,7 +592,7 @@ void SubsurfaceScattering::RestoreDefaultSettings()
 void SubsurfaceScattering::LoadSettings(json& o_json)
 {
 	settings = o_json;
-	settings.SSMode = std::clamp(settings.SSMode, 0, 1);
+	settings.SSMode = std::clamp(settings.SSMode, (int)kModeSeparable, (int)kModeCount - 1);
 	settings.ScatterMode = std::clamp(settings.ScatterMode, (int)kPreScatter, (int)kPreAndPostScatter);
 	settings.BurleySamples = std::clamp(settings.BurleySamples, 1u, 64u);
 	settings.BurleyTemporalSamples = std::clamp(settings.BurleyTemporalSamples, 1u, 32u);
@@ -645,7 +645,7 @@ void SubsurfaceScattering::ClearShaderCache()
 
 ID3D11ComputeShader* SubsurfaceScattering::GetComputeShaderPrepass()
 {
-	if (settings.SSMode == 1) {
+	if (GetMode() == kModeBurley) {
 		if (!prepassBurleySS)
 			prepassBurleySS = (ID3D11ComputeShader*)Util::CompileShader(L"Data\\Shaders\\SubsurfaceScattering\\DiffuseExtractionCS.hlsl", { { "BURLEY", "" } }, "cs_5_0");
 		return prepassBurleySS;

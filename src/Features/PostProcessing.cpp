@@ -472,6 +472,7 @@ void PostProcessing::BuildPipeline()
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::Vignette)] = std::make_shared<Vignette>();
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::Camera)] = std::make_shared<Camera>();
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::Border)] = std::make_shared<Border>();
+	pipeline[static_cast<size_t>(FeaturePipelineIndex::Eyelids)] = std::make_shared<Eyelids>();
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::ArnoldDoF)] = std::make_shared<ArnoldDoF>();
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::SoftLens)] = std::make_shared<SoftLens>();
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::SplitTone)] = std::make_shared<SplitTone>();

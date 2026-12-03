@@ -23,6 +23,14 @@ public:
 		kPreAndPostScatter = 2,
 	};
 
+	/// Screen-space scattering technique. Stored as an int in Settings::SSMode.
+	enum SSSMode : int
+	{
+		kModeSeparable = 0,
+		kModeBurley = 1,
+		kModeCount = 2,
+	};
+
 	enum ProfileIndex : uint32_t
 	{
 		kProfileBase = 0,
@@ -172,6 +180,9 @@ public:
 	/** @brief Releases all cached compute shaders for recompilation. */
 	virtual void ClearShaderCache() override;
 	/** @brief Returns the diffuse extraction prepass compute shader, compiling on first use. */
+	/// The active scattering technique, read from Settings::SSMode.
+	SSSMode GetMode() const { return static_cast<SSSMode>(settings.SSMode); }
+
 	ID3D11ComputeShader* GetComputeShaderPrepass();
 	/** @brief Returns the horizontal separable SSS blur compute shader, compiling on first use. */
 	ID3D11ComputeShader* GetComputeShaderHorizontalBlur();

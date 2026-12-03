@@ -19,6 +19,7 @@
 #include "PostProcessing/MotionBlur.h"
 #include "PostProcessing/PhysicalGlare.h"
 #include "PostProcessing/PhysicalLens.h"
+#include "PostProcessing/Eyelids.h"
 #include "PostProcessing/Vignette.h"
 #include "PostProcessing/ArnoldDoF.h"
 #include "PostProcessing/ArnoldSharpen.h"
@@ -142,6 +143,7 @@ struct PostProcessing : Feature
 		OrtonGlow,
 		FilmPrint,
 		Camera,
+		Eyelids,
 		Border,
 		COUNT
 	};
