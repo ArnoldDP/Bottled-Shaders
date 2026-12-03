@@ -28,7 +28,7 @@ namespace Skin
 		// [1] squint left, right, blink left, right; [2] smile, snarl, shout, sad; [3..6] the 16 lip-sync shapes
 		float4 skinFaceWeights[7];
 		float4 skinDebugParams;   // x: debug view (1 face weights, 2 wrinkle normal change, 3 crease amount, 4 mesh position, 5 shape correction); y: expression blood flow strength
-		float4 skinCondition;     // the actor's skin condition, set by other mods: x flush, y pallor, z frostbite, each 0-1; w how exposed the shape is (hands and feet 1, body 0.2), standing in for a missing subsurface map
+		float4 skinCondition;     // the actor's skin condition, set by other mods: x flush, y pallor, z frostbite, each 0-1; w how exposed the shape is to frostbite (hands and feet 1), standing in for a missing subsurface map
 		float4 skinWrinkleParams; // x: wrinkle strength, 0 when the head has no wrinkle map; y: crease strength; z: crease density; w: detail tiles per mesh unit and UV tile when the slot holds a body's mesh position map, else 0
 	};
 
@@ -87,19 +87,22 @@ namespace Skin
 	// lips and fingers, which is where blood shows most and frostbite starts. `face` is 1 on a head, 0 elsewhere.
 	float3 ApplyCondition(float3 color, float thin, float face)
 	{
-		// Hands and feet have no subsurface map but are where cold bites first.
-		thin = max(thin, skinCondition.w);
+		// Everything that can show across a seam (head to neck, hand to wrist) is the same on every shape:
+		// only the subsurface map, which fades out before the mesh edges, varies it. Per-shape weights
+		// (face, skinCondition.w) would draw a line where two shapes meet.
 		const float luminance = dot(color, float3(0.30f, 0.59f, 0.11f));
-		// Flush: strongest on the face and wherever skin is thin.
-		const float flushed = saturate(skinCondition.x * (lerp(0.25f, 0.6f, face) + 0.5f * thin));
+		// Flush: stronger wherever skin is thin.
+		const float flushed = saturate(skinCondition.x * (0.4f + 0.5f * thin));
 		color *= lerp(1.0f, float3(1.03f, 0.74f, 0.72f), flushed);
 		// Pallor: the red goes, leaving skin lighter and slightly sallow.
-		const float pale = saturate(skinCondition.y * lerp(0.35f, 0.6f, face));
+		const float pale = saturate(skinCondition.y * 0.45f);
 		color = lerp(color, luminance * float3(1.10f, 1.08f, 1.0f), pale);
 		// Frostbite: thin skin turns waxy blue-grey first and the area grows with the amount; skin around it
-		// reddens, as cold skin does before it is damaged.
-		const float bitten = smoothstep(0.0f, 0.35f, thin - (0.85f - 0.75f * skinCondition.z)) * saturate(skinCondition.z * 4.0f);
-		const float nipped = saturate(skinCondition.z * (0.35f + thin) * lerp(0.5f, 1.0f, face)) * (1.0f - bitten);
+		// reddens, as cold skin does before it is damaged. Hands and feet have no subsurface map but are where
+		// cold bites first, so skinCondition.w stands in for it there, for the blue only.
+		const float bitThin = max(thin, skinCondition.w);
+		const float bitten = smoothstep(0.0f, 0.35f, bitThin - (0.85f - 0.75f * skinCondition.z)) * saturate(skinCondition.z * 4.0f);
+		const float nipped = saturate(skinCondition.z * (0.45f + 0.5f * thin)) * (1.0f - bitten);
 		color *= lerp(1.0f, float3(1.04f, 0.78f, 0.78f), nipped * 0.6f);
 		return lerp(color, luminance * float3(0.70f, 0.76f, 0.90f) + float3(0.010f, 0.015f, 0.030f), bitten * 0.75f);
 	}

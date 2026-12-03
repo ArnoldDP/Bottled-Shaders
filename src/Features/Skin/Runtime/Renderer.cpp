@@ -214,7 +214,7 @@ Skin::GeometryEntry& Skin::Observe(RE::BSGeometry* a_geometry, RE::BSShaderPrope
 		entry.extremity = 0;
 		if (actor && !entry.head) {
 			const auto part = SkinSurfaces::Describe(a_geometry, actor).part;
-			entry.extremity = part == SkinSurfaces::Part::Hands || part == SkinSurfaces::Part::Feet ? 1.0f : part == SkinSurfaces::Part::Body ? 0.2f : 0.0f;
+			entry.extremity = part == SkinSurfaces::Part::Hands || part == SkinSurfaces::Part::Feet ? 1.0f : 0.0f;
 		}
 		entry.thickness = SkinSurfaces::HasThickness(a_property);
 		entry.wrinkles = nullptr;

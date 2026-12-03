@@ -192,7 +192,7 @@ private:
 		uint64_t characterRevision = 0;
 		bool ready = false;
 		bool head = false;
-		float extremity = 0;  ///< How exposed the shape's skin is to cold when it has no subsurface map: hands and feet 1, body 0.2.
+		float extremity = 0;  ///< How exposed the shape's skin is to cold when it has no subsurface map: hands and feet 1, else 0. Feeds frostbite only.
 		bool thickness = false;
 	};
 	struct ActorWetnessCacheEntry
