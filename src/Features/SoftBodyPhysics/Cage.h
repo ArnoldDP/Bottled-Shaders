@@ -69,6 +69,10 @@ namespace Cage
 		// [0] count, [1] regions, [2] where the regions' offsets start; then per vertex (count + 1) the start of its welded neighbours (absolute),
 		// the neighbours; then per region (regions + 1) the start of its members, the members
 		std::vector<std::uint32_t>        fleshWords;
+		// per region (as fleshWords' regions): its base's centre (the skin at its rim), how far it stands out from there (w), then which
+		// way it stands out (its normal, w 0). Zero height: no such region. The bone springs scale by it (a flat breast stiff and
+		// sliding, a large one slower and rolling about its base)
+		std::vector<std::array<float, 4>> regionShape;
 		std::vector<Part>                       parts;
 		std::vector<std::array<float, 4>>       points;  // rest position (skin space), w = depth 0 (skin) to 1 (deepest: pinned to bone)
 		std::vector<std::array<std::uint32_t, 4>> tets;

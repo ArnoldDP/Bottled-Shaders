@@ -117,7 +117,11 @@ def load_shape(folder: Path) -> Shape:
             continue
         sk = np.frombuffer(skin, dtype=np.float32)[: count * 12].reshape(count, 3, 4).astype(np.float64)
         shafts, nc = _shafts(params)
-        shape.frames.append(Frame(dt, _positions(drawn, count, stride), sk, shafts, nc))
+        # after the rows (newer captures): each vertex's swing from the bone springs, in the shape's space
+        swing = np.frombuffer(skin, dtype=np.float32)[count * 12 : count * 16].reshape(count, 4)[:, :3].astype(np.float64) if len(skin) >= count * 64 else None
+        fr = Frame(dt, _positions(drawn, count, stride), sk, shafts, nc)
+        fr.swing = swing
+        shape.frames.append(fr)
     return shape
 
 

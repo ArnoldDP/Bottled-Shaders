@@ -1805,6 +1805,38 @@ namespace Cage
 			}
 			for (std::uint32_t i = 0; i < n; ++i)
 				if (region[i] >= 0) members[region[i]].push_back(i);
+			// each region's shape: the rim (its members a quarter as shared as its most, the skin where it meets the body) gives the base's
+			// centre, the share-weighted rest normals which way it stands out, the farthest member along that how far
+			{
+				std::vector<V3> vn(n, V3{ 0, 0, 0 });
+				for (std::size_t t = 0; t + 2 < a_in.tris.size(); t += 3) {
+					const std::uint32_t a = a_in.tris[t], b = a_in.tris[t + 1], c = a_in.tris[t + 2];
+					if (a >= n || b >= n || c >= n) continue;
+					const V3 e1 = pos[b] - pos[a], e2 = pos[c] - pos[a];
+					const V3 fn{ e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x };
+					vn[a] = vn[a] + fn, vn[b] = vn[b] + fn, vn[c] = vn[c] + fn;
+				}
+				r.regionShape.assign(members.size() * 2, { 0, 0, 0, 0 });
+				for (std::size_t g = 0; g < members.size(); ++g) {
+					float mx = 0;
+					for (auto i : members[g]) mx = std::max(mx, share[i]);
+					V3 c{ 0, 0, 0 }, nn{ 0, 0, 0 };
+					int cb = 0;
+					for (auto i : members[g]) {
+						if (share[i] < 0.25f * mx) c = c + pos[i], ++cb;
+						if (const float l = vn[i].len(); l > 1e-12f) nn = nn + vn[i] * (share[i] / l);
+					}
+					const float ln = nn.len();
+					if (!cb || ln < 1e-9f) continue;
+					c = c * (1.0f / cb), nn = nn * (1.0f / ln);
+					float h = 0;
+					for (auto i : members[g]) {
+						const V3 d = pos[i] - c;
+						h = std::max(h, d.x * nn.x + d.y * nn.y + d.z * nn.z);
+					}
+					r.regionShape[g * 2] = { c.x, c.y, c.z, h }, r.regionShape[g * 2 + 1] = { nn.x, nn.y, nn.z, 0 };
+				}
+			}
 			r.flesh.resize(n);
 			for (std::uint32_t i = 0; i < n; ++i) r.flesh[i] = { f[i], float(region[i]), share[i], std::bit_cast<float>(rep[i]) };
 			auto& W = r.fleshWords;

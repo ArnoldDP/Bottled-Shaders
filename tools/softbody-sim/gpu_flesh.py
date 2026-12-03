@@ -26,8 +26,10 @@ from capture import load_shape  # noqa: E402
 from flesh import BB, soft_of, weights  # noqa: E402
 
 CM = 1.428
-P = dict(hz=2.2, zeta=0.25, match=0.1, smooth=0.3, squash=1e-3, gravity=420.0, inward=0.15, volume=0.3, pairs=4, sub_hz=120.0,
-         tr_breast=6.0, tr_butt=4.5, tr_belly=3.5, tr_other=2.5, dense=1.0, firm=0.3, reach=8.0, border=3.0, nsmooth=0, densefree=1.0)
+# the shader's numbers (ea84d2839: the bone springs carry the swing, the skin a local layer on top)
+P = dict(hz=5.0, zeta=0.4, match=0.1, smooth=0.3, squash=3e-4, gravity=0.0, inward=0.15, volume=0.3, pairs=4, sub_hz=120.0, local=0.35,
+         tr_breast=2.0, tr_butt=1.6, tr_belly=1.2, tr_other=1.0, dense=1.0, firm=0.3, reach=8.0, border=3.0, nsmooth=0, densefree=1.0,
+         self_on=1.0, self_thick=0.4, self_ring=0.6, self_k=2.0)  # the shader's kSelf*
 REGIONS = [["L Breast01", "L Breast02", "L Breast03"], ["R Breast01", "R Breast02", "R Breast03"], ["NPC L Butt"], ["NPC R Butt"], ["NPC Belly"]]
 
 
@@ -95,6 +97,33 @@ def build(s, w, ix, p):
     return dict(rep=rep, E=E, held=held, f=f, region=region, share=share, rn=rn, L0=Le)
 
 
+def self_push(p0, y, fl, p, held):
+    from scipy.spatial import cKDTree
+    x = p0 + y
+    pr = cKDTree(x).query_pairs(p["self_thick"], output_type="ndarray")
+    if not len(pr):
+        return y
+    rd = np.linalg.norm(p0[pr[:, 0]] - p0[pr[:, 1]], axis=1)
+    far = rd > p["self_ring"]  # its own neighbours (the one-ring): the edges keep those
+    pr, rd = pr[far], rd[far]
+    if not len(pr):
+        return y
+    d = x[pr[:, 1]] - x[pr[:, 0]]
+    L = np.maximum(np.linalg.norm(d, axis=1), 1e-6)
+    # never nearer than the thickness, or than they were at rest if nearer already (a crease, the closed labia: touching by design)
+    c = np.maximum(np.minimum(p["self_thick"], rd) - L, 0) * 0.5 * p["self_k"]
+    mv = (c / L)[:, None] * d
+    dx = np.zeros_like(y)
+    cnt = np.zeros(len(y))
+    np.add.at(dx, pr[:, 0], -mv)
+    np.add.at(dx, pr[:, 1], mv)
+    np.add.at(cnt, pr.ravel(), 1)
+    dx /= np.maximum(cnt, 1)[:, None]
+    dx[held] = 0
+    fl["_self_pairs"] = fl.get("_self_pairs", 0) + len(pr)
+    return y + dx
+
+
 def inv3(M):
     return np.linalg.inv(M)
 
@@ -111,10 +140,13 @@ def run(s, fl, p, frames=None, keep=()):
     dense = np.clip((0.3 - meanL) / 0.2, 0, 1) * p["dense"]
     trv = np.array([p["tr_breast"], p["tr_breast"], p["tr_butt"], p["tr_butt"], p["tr_belly"], p["tr_other"]])[np.where(reg >= 0, reg, 5)]
     L = trv * np.maximum(f, 0.1)
-    wf = 2 * np.pi * 12.0 * (p["hz"] / 12.0) ** f
-    z = 0.6 + (p["zeta"] - 0.6) * f
+    fs = np.clip(f / 0.15, 0, 1)
+    fs = fs * fs * (3 - 2 * fs)
+    wf = 2 * np.pi * 12.0 * (p["hz"] / 12.0) ** fs
+    z = 0.6 + (p["zeta"] - 0.6) * fs
     y, u = np.zeros((n, 3)), np.zeros((n, 3))
     Rp = None
+    tPrev = None
     out = {}
     FR = s.frames[:frames] if frames else s.frames
     for fi, fr in enumerate(FR):
@@ -127,9 +159,12 @@ def run(s, fl, p, frames=None, keep=()):
         down = np.array([0, 0, -1.0])
         gl = np.einsum("nij,j->ni", Minv, down)
         gl /= np.maximum(np.linalg.norm(gl, axis=1, keepdims=True), 1e-9)
+        tNow = fr.swing.copy() if getattr(fr, "swing", None) is not None else np.zeros((n, 3))
+        tNow[held] = 0
         for k in range(N):
             a0, a1 = k / N, (k + 1) / N
             free = ~held
+            T = tNow if tPrev is None else tPrev + (tNow - tPrev) * a1
             if Rp is not None and fi > 0:
                 A = Rp + (R - Rp) * a0
                 B = Rp + (R - Rp) * a1
@@ -138,10 +173,11 @@ def run(s, fl, p, frames=None, keep=()):
                 lag = np.einsum("nij,nj->ni", Binv, np.einsum("nij,nj->ni", A, qh) - np.einsum("nij,nj->ni", B, qh))
                 un = np.einsum("nij,nj->ni", Binv, np.einsum("nij,nj->ni", A[:, :, :3], u))
                 ok = (np.einsum("ij,ij->i", lag, lag) * N * N < 900) & free
-                y[ok] += lag[ok] * f[ok, None]
-                u[ok] = un[ok] * f[ok, None]
-                y[~ok & free], u[~ok & free] = 0, 0
-            tt = (f * p["gravity"] / wf ** 2)[:, None] * (gl - down)
+                kl = (f * p["local"])[:, None]
+                y[ok] += lag[ok] * kl[ok]
+                u[ok] = u[ok] + (un[ok] - u[ok]) * kl[ok]
+                y[~ok & free], u[~ok & free] = T[~ok & free], 0
+            tt = T + (f * p["gravity"] / wf ** 2)[:, None] * (gl - down)
             if fi == 0 and k == 0:
                 y, u = tt.copy(), np.zeros((n, 3))
             wd = wf * np.sqrt(1 - z * z)
@@ -152,9 +188,8 @@ def run(s, fl, p, frames=None, keep=()):
             y = tt + q2
             y[held], u[held] = 0, 0
             y4 = y.copy()
-            T = np.zeros((n, 3))
             aq = p["squash"] / (h * h)
-            for _ in range(pairs * 2):
+            for it_ in range(pairs * 2):
                 # fleshSum per region
                 goal = np.zeros((n, 3))
                 sink = np.zeros(5)
@@ -180,14 +215,18 @@ def run(s, fl, p, frames=None, keep=()):
                 d = (p0[E[:, 1]] - p0[E[:, 0]]) + y[E[:, 1]] - y[E[:, 0]]
                 Ln = np.maximum(np.linalg.norm(d, axis=1), 1e-6)
                 cc = Ln - L0
-                kk = (cc / (2 + np.where(cc > 0, 0, aq)) / Ln)[:, None] * d
+                wl = 1 / np.maximum(L0, 0.05)
+                kk = (wl * cc / (2 + np.where(cc > 0, 0, aq)) / Ln)[:, None] * d
                 corr = np.zeros((n, 3))
                 np.add.at(corr, E[:, 0], kk)
                 np.add.at(corr, E[:, 1], -kk)
                 lap = np.zeros((n, 3))
-                np.add.at(lap, E[:, 0], y[E[:, 1]] - T[E[:, 1]])
-                np.add.at(lap, E[:, 1], y[E[:, 0]] - T[E[:, 0]])
-                dg = np.maximum(deg, 1)[:, None]
+                np.add.at(lap, E[:, 0], wl[:, None] * (y[E[:, 1]] - T[E[:, 1]]))
+                np.add.at(lap, E[:, 1], wl[:, None] * (y[E[:, 0]] - T[E[:, 0]]))
+                dg = np.zeros(n)
+                np.add.at(dg, E[:, 0], wl)
+                np.add.at(dg, E[:, 1], wl)
+                dg = np.maximum(dg, 1e-9)[:, None]
                 yn = me + np.where(deg[:, None] > 0, corr / dg, 0)[rep]
                 inr = reg >= 0
                 mw = (p["match"] + (1 - p["match"]) * dense) * share
@@ -202,13 +241,23 @@ def run(s, fl, p, frames=None, keep=()):
                 dn = np.einsum("ij,ij->i", yn - T, rn)
                 under = dn < -p["inward"]
                 yn[under] += rn[under] * ((1 - p["densefree"] * dense[under]) * (-p["inward"] - dn[under]))[:, None]
-                yn[held] = 0
+                yn[held] = T[held]
+                if p["self_on"] > 0 and it_ == pairs * 2 - 1:
+                    yn = self_push(p0, yn, fl, p, held)
                 y = yn
             dc = y - y4
             dc -= rn * np.einsum("ij,ij->i", dc, rn)[:, None]
             u = u + dc / h
+            off = y - T
+            lo = np.linalg.norm(off, axis=1)
+            kh = 0.5 * L
+            big = lo > kh
+            on = off[big] / lo[big][:, None]
+            ta = np.clip((lo[big] - kh[big]) / kh[big], 0, 1)
+            u[big] -= on * (np.einsum("ij,ij->i", u[big], on) * ta * ta)[:, None]
             u[held] = 0
         Rp = R
+        tPrev = tNow
         out[fi] = y.copy()
     return out
 
@@ -242,13 +291,21 @@ def measures(s, fl, ys, w, ix, game=False):
             flips.append(int((np.einsum("ij,ij->i", nt, ng) < 0).sum()))
         o = np.array(offs) * CM
         o = o[len(o) // 5 :]
-        res = dict(range=o.max(0) - o.min(0), wobble=np.mean(wob) * CM, tip=np.max(dist) * CM, flips=max(flips))
+        # surfaces through each other: sampled frames, vertex pairs nearer than 0.1 that are apart on the surface at rest
+        pen = 0
+        for fi, y in list(ys.items())[::10]:
+            fr = s.frames[fi]
+            X = fr.drawn_local if game else s.rest_local + y
+            pr = cKDTree(X).query_pairs(0.1, output_type="ndarray")
+            if len(pr):
+                pen += int((np.linalg.norm(s.rest_local[pr[:, 0]] - s.rest_local[pr[:, 1]], axis=1) > 1.5).sum())
+        res = dict(range=o.max(0) - o.min(0), wobble=np.mean(wob) * CM, tip=np.max(dist) * CM, flips=max(flips), pen=pen)
     return res
 
 
 def show(tag, m):
     r = m["range"]
-    print(f"{tag:28} range side {r[0]:5.1f} front {r[1]:5.1f} up {r[2]:5.1f}   wobble {m['wobble']:.2f}   tip {m['tip']:.2f} cm, flips {m['flips']}")
+    print(f"{tag:28} range side {r[0]:5.1f} front {r[1]:5.1f} up {r[2]:5.1f}   wobble {m['wobble']:.2f}   tip {m['tip']:.2f} cm, flips {m['flips']}  touching {m['pen']}")
 
 
 def main():

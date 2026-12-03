@@ -27,7 +27,7 @@ def one(spec: str):
     ys = G.run(s, fl, p)
     m = G.measures(s, fl, ys, w, ix)
     r = m["range"]
-    return f"{spec or '(shipped)':40} side {r[0]:5.1f} front {r[1]:5.1f} up {r[2]:5.1f}   wobble {m['wobble']:.2f}   tip {m['tip']:.2f} cm  flips {m['flips']}"
+    return f"{spec or '(shipped)':40} side {r[0]:5.1f} front {r[1]:5.1f} up {r[2]:5.1f}   wobble {m['wobble']:.2f}   tip {m['tip']:.2f} cm  flips {m['flips']}  touching {m['pen']}"
 
 
 if __name__ == "__main__":
