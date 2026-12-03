@@ -1789,7 +1789,10 @@ namespace Cage
 				for (std::size_t b = 0; b < a_in.boneNames.size(); ++b)
 					for (auto nm : names)
 						if (a_in.boneNames[b] == nm) inR[b] = 1, any = true;
-				if (!any) continue;
+				if (!any) {  // its index kept (the shader's per-area table): an empty region
+					members.emplace_back();
+					continue;
+				}
 				std::vector<float> wr(n, 0.0f);
 				for (std::uint32_t i = 0; i < n; ++i)
 					for (int k = 0; k < 4; ++k)
