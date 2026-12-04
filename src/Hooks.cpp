@@ -19,6 +19,7 @@
 
 #include "CSEditor/SceneManager/WeatherTransition.h"
 #include "Features/Effects11.h"
+#include "Features/ExponentialHeightFog.h"
 #include "Features/GrassLighting.h"
 #include "Features/GrassOptimizations.h"
 #include "Features/HDRDisplay.h"
@@ -486,6 +487,8 @@ namespace PostProcessingExtensions
 			// Effects11 replaces the pass outright; when it does, the vanilla call is skipped
 			// and HandlePostProcessing fixes up the render-target state the pass would have set.
 			// Night Eye grades later, before the interface (NightEye::DrawBeforeInterface).
+			if (!renderToUI)
+				globals::features::exponentialHeightFog.GradeMapWeather(input);
 			if (state->HandlePostProcessing(input, output))
 				return;
 

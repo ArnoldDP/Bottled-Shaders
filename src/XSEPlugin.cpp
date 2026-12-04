@@ -1,5 +1,4 @@
 #include "Deferred.h"
-#include "Features/BloodAndDirt.h"
 #include "Features/Upscaling.h"
 #include "FrameAnnotations.h"
 #include "Globals.h"
@@ -63,12 +62,6 @@ extern "C" DLLEXPORT bool SKSEAPI SKSEPlugin_Load(const SKSE::LoadInterface* a_s
 		Plugin::BUILD_HASH.empty() ? "unknown" : Plugin::BUILD_HASH,
 		Plugin::BUILD_DIRTY ? " (dirty)" : "");
 	SKSE::AllocTrampoline(1 << 11);
-	if (auto serialization = SKSE::GetSerializationInterface()) {
-		serialization->SetUniqueID('BSBD');
-		serialization->SetSaveCallback(BloodAndDirt::OnGameSaved);
-		serialization->SetLoadCallback(BloodAndDirt::OnGameLoaded);
-		serialization->SetRevertCallback(BloodAndDirt::OnRevert);
-	}
 	return Load();
 }
 

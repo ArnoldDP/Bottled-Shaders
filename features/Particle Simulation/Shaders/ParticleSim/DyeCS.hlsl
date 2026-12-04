@@ -1,6 +1,5 @@
 Texture2D<float2> PreviousDye : register(t0);
-Texture2D<uint> Deposits : register(t1);
-Texture2D<float4> FlowMap : register(t2);
+Texture2D<float4> FlowMap : register(t1);
 RWTexture2D<float2> Dye : register(u0);
 SamplerState LinearClamp : register(s0);
 
@@ -20,7 +19,6 @@ cbuffer DyeFrame : register(b0)
 	float4 Blobs[8];
 };
 
-static const float DepositUnit = 256.0;
 static const float MaxDye = 16.0;
 static const float MinDye = 1.0 / 1024.0;
 
@@ -63,21 +61,6 @@ float2 FlowAt(float2 worldPosition)
 	float2 nearby = SamplePrevious(source + float2(TexelSize, 0.0)) + SamplePrevious(source - float2(TexelSize, 0.0)) + SamplePrevious(source + float2(0.0, TexelSize)) + SamplePrevious(source - float2(0.0, TexelSize));
 	float2 diagonal = SamplePrevious(source + float2(TexelSize, TexelSize)) + SamplePrevious(source - float2(TexelSize, TexelSize)) + SamplePrevious(source + float2(TexelSize, -TexelSize)) + SamplePrevious(source + float2(-TexelSize, TexelSize));
 	dye = lerp(dye, (nearby * 4.0 + diagonal) / 20.0, Diffusion);
-
-	int2 shift = int2(round((Centre - PreviousCentre) / TexelSize));
-	float2 deposited = 0.0;
-	[unroll] for (int y = -1; y <= 1; y++)
-	{
-		[unroll] for (int x = -1; x <= 1; x++)
-		{
-			int2 texel = pixel + shift + int2(x, y);
-			if (all(texel >= 0) && all(texel < size)) {
-				uint packed = Deposits.Load(int3(texel, 0));
-				deposited += float2(packed & 0xFFFFu, packed >> 16);
-			}
-		}
-	}
-	dye += deposited / (9.0 * DepositUnit);
 
 	[loop] for (uint blobIndex = 0; blobIndex < min(BlobCount, 8u); blobIndex++)
 	{

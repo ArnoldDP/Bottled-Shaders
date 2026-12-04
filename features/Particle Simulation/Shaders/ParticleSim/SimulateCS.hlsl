@@ -2,25 +2,7 @@
 #include "Common/SharedData.hlsli"
 #include "ParticleSim/Common.hlsli"
 
-#if defined(TERRAIN_BLENDING)
-Texture2D<float> SceneDepth : register(t0);
-#else
-Texture2D<SCENE_DEPTH_FORMAT> SceneDepth : register(t0);
-#endif
-
 RWStructuredBuffer<ParticleSim::Particle> Particles : register(u0);
-RWTexture2D<uint> DyeDeposits : register(u1);
-
-static const uint DyeDepositUnit = 256u;
-
-void DepositDye(float3 position, bool green)
-{
-	uint width, height;
-	DyeDeposits.GetDimensions(width, height);
-	int2 texel = int2(floor((position.xy - ParticleSim::DyeField.xy) / ParticleSim::DyeField.z + float2(width, height) * 0.5));
-	if (all(texel >= 0) && all(texel < int2(width, height)))
-		InterlockedAdd(DyeDeposits[texel], green ? DyeDepositUnit << 16 : DyeDepositUnit);
-}
 
 #if defined(SKYLIGHTING)
 #	include "Skylighting/Skylighting.hlsli"
@@ -51,199 +33,6 @@ bool SolidRoofAt(float3 position, out float roofZ, out float2 roofSlope)
 	return true;
 }
 #endif
-
-float3 ViewPositionAt(float2 uv, float depth)
-{
-	float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-	return float3(ndc.x / FrameBuffer::CameraProj[0][0], ndc.y / FrameBuffer::CameraProj[1][1], 1.0) * depth;
-}
-
-float LinearDepthAt(float2 uv)
-{
-	int2 pixel = int2(FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(saturate(uv)) * SharedData::BufferDim.xy);
-	return SharedData::GetScreenDepth(SceneDepth.Load(int3(pixel, 0)));
-}
-
-bool DepthProbe(float3 position, out float2 uv, out float sceneDepth, out float viewDepth)
-{
-	uv = 0.0;
-	sceneDepth = 0.0;
-	float3 relative = position - FrameBuffer::CameraPosAdjust.xyz;
-	float4 clip = mul(FrameBuffer::CameraViewProj, float4(relative, 1.0));
-	viewDepth = clip.w;
-	float2 ndc = clip.xy / max(clip.w, 1e-3);
-	bool valid = clip.w > 1.0 && all(abs(ndc) < 0.995);
-	if (valid) {
-		uv = ndc * float2(0.5, -0.5) + 0.5;
-		sceneDepth = LinearDepthAt(uv);
-	}
-	return valid;
-}
-
-float3 SurfaceNormalAt(float2 uv, float sceneDepth, float3 relative)
-{
-	float2 texel = 2.0 / max(SharedData::BufferDim.xy * FrameBuffer::DynamicResolutionParams1.xy, 1.0);
-	float2 uvRight = uv + float2(texel.x, 0.0);
-	float2 uvLeft = uv - float2(texel.x, 0.0);
-	float2 uvDown = uv + float2(0.0, texel.y);
-	float2 uvUp = uv - float2(0.0, texel.y);
-	float depthRight = LinearDepthAt(uvRight);
-	float depthLeft = LinearDepthAt(uvLeft);
-	float depthDown = LinearDepthAt(uvDown);
-	float depthUp = LinearDepthAt(uvUp);
-	float3 centre = ViewPositionAt(uv, sceneDepth);
-	float3 across = abs(depthRight - sceneDepth) <= abs(depthLeft - sceneDepth) ? ViewPositionAt(uvRight, depthRight) - centre : centre - ViewPositionAt(uvLeft, depthLeft);
-	float3 along = abs(depthDown - sceneDepth) <= abs(depthUp - sceneDepth) ? ViewPositionAt(uvDown, depthDown) - centre : centre - ViewPositionAt(uvUp, depthUp);
-	float3 viewNormal = cross(across, along);
-	float normalLength = length(viewNormal);
-	if (normalLength < 1e-5)
-		viewNormal = float3(0.0, 0.0, -1.0);
-	else
-		viewNormal /= normalLength;
-	float3 normal = normalize(mul(FrameBuffer::CameraViewInverse, float4(viewNormal, 0.0)).xyz + 1e-5);
-	if (dot(normal, -relative) < 0.0)
-		normal = -normal;
-	return normal;
-}
-
-bool DepthCollision(float3 start, float3 end, out float3 hitPoint, out float3 hitNormal)
-{
-	hitPoint = end;
-	hitNormal = float3(0.0, 0.0, 1.0);
-	uint steps = clamp((uint)ceil(length(end - start) / 4.0), 1u, 12u);
-	float2 uv;
-	float sceneDepth, viewDepth;
-	bool clear = DepthProbe(start, uv, sceneDepth, viewDepth) && viewDepth - sceneDepth < 0.5;
-	float clearTime = 0.0;
-	float hitTime = -1.0;
-	[loop] for (uint step = 1; step <= steps && hitTime < 0.0; step++)
-	{
-		float time = (float)step / (float)steps;
-		bool valid = DepthProbe(lerp(start, end, time), uv, sceneDepth, viewDepth);
-		bool occluded = valid && viewDepth - sceneDepth >= 0.5;
-		if (occluded && clear)
-			hitTime = time;
-		clear = valid && !occluded;
-		if (clear)
-			clearTime = time;
-	}
-	bool hit = hitTime >= 0.0;
-	if (hit) {
-		float low = clearTime;
-		float high = hitTime;
-		[unroll] for (uint refine = 0; refine < 4; refine++)
-		{
-			float middle = (low + high) * 0.5;
-			if (DepthProbe(lerp(start, end, middle), uv, sceneDepth, viewDepth) && viewDepth - sceneDepth >= 0.5)
-				high = middle;
-			else
-				low = middle;
-		}
-		float3 contact = lerp(start, end, high);
-		hit = DepthProbe(contact, uv, sceneDepth, viewDepth) && viewDepth - sceneDepth <= 14.0;
-		if (hit) {
-			float3 relative = contact - FrameBuffer::CameraPosAdjust.xyz;
-			hitPoint = FrameBuffer::CameraPosAdjust.xyz + relative * (sceneDepth / viewDepth);
-			hitNormal = SurfaceNormalAt(uv, sceneDepth, relative);
-		}
-	}
-	return hit;
-}
-
-void StickBlood(inout ParticleSim::Particle particle, uint index, float3 position, float3 normal)
-{
-	float3 tangent = normalize(cross(normal, abs(normal.z) < 0.95 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0)));
-	float3 bitangent = cross(normal, tangent);
-	float3 velocity = particle.Velocity;
-	float speed = length(velocity);
-	float3 slide = velocity - normal * dot(velocity, normal);
-	float elongation = speed > 1.0 ? clamp(speed / max(abs(dot(velocity, normal)), speed * 0.3), 1.0, 3.2) : 1.0;
-	if (abs(normal.z) < 0.6) {
-		float run = ParticleSim::Hash(index, asuint(particle.GroundZ) + 9u);
-		slide = float3(0.0, 0.0, -1.0) + normal * normal.z;
-		elongation = -(1.0 + lerp(0.8, 3.0, run * run) * saturate(particle.Growth / 3.0));
-	}
-	float angle = dot(slide, slide) > 1e-6 ? atan2(dot(slide, bitangent), dot(slide, tangent)) : ParticleSim::Hash(index, asuint(particle.GroundZ) + 11u) * 6.28318530718;
-
-	particle.Position = position + normal * 0.25;
-	particle.Velocity = float3(0.0, angle, elongation);
-	particle.Type |= ParticleSim::FlagBloodStuck;
-	particle.Extra = float4(normal, particle.Age);
-	particle.Lifetime = particle.Age + ParticleSim::BloodStainLifetime() * lerp(0.75, 1.25, ParticleSim::Hash(index, asuint(particle.GroundZ) + 3u));
-}
-
-void ValidateStuckBlood(inout ParticleSim::Particle particle)
-{
-	float3 relative = particle.Position - FrameBuffer::CameraPosAdjust.xyz;
-	float4 clip = mul(FrameBuffer::CameraViewProj, float4(relative, 1.0));
-	if (clip.w <= 1.0)
-		return;
-	float2 ndc = clip.xy / clip.w;
-	if (any(abs(ndc) >= 0.98))
-		return;
-	float sceneDepth = LinearDepthAt(ndc * float2(0.5, -0.5) + 0.5);
-	float gap = sceneDepth - clip.w;
-	float deltaTime = ParticleSim::DeltaTime;
-	if (gap > 4.0)
-		particle.Velocity.x += deltaTime;
-	else if (gap > -2.0)
-		particle.Velocity.x = max(particle.Velocity.x - deltaTime, 0.0);
-	if (particle.Velocity.x <= 0.25)
-		return;
-	if (particle.Type & ParticleSim::FlagBloodDropped) {
-		particle.Lifetime = particle.Age;
-		return;
-	}
-	particle.Type = (particle.Type & ~ParticleSim::FlagBloodStuck) | ParticleSim::FlagBloodDropped;
-	particle.Position -= particle.Extra.xyz * 0.25;
-	particle.Velocity = float3(0.0, 0.0, -60.0);
-	particle.Extra = float4(0.0, 0.0, 1.0, particle.GroundZ - 1.0);
-}
-
-void SimulateBlood(inout ParticleSim::Particle particle, uint index, float3 force)
-{
-	if (particle.Type & ParticleSim::FlagBloodStuck) {
-		if (!(particle.Type & ParticleSim::FlagBloodPuddle))
-			ValidateStuckBlood(particle);
-		return;
-	}
-	float deltaTime = ParticleSim::DeltaTime;
-	if (particle.Type & ParticleSim::FlagBloodPool) {
-		particle.Velocity.xy *= exp(-1.5 * deltaTime);
-		particle.Position.xy += particle.Velocity.xy * deltaTime;
-		return;
-	}
-
-	particle.Velocity += force * 0.4;
-	particle.Velocity.z -= ParticleSim::Gravity * deltaTime;
-	particle.Velocity *= exp(-0.3 * deltaTime);
-	float3 next = particle.Position + particle.Velocity * deltaTime;
-	float waterZ = particle.Extra.w;
-	if (waterZ > particle.GroundZ && next.z <= waterZ && ParticleSim::DyeField.z > 0.0) {
-		DepositDye(next, (particle.Type & ParticleSim::FlagBloodGreen) != 0);
-		particle.Position = float3(next.xy, waterZ);
-		particle.Lifetime = particle.Age;
-		return;
-	}
-	if (waterZ > particle.GroundZ && next.z <= waterZ) {
-		particle.Position = float3(next.xy, waterZ + 0.2);
-		particle.Velocity = float3(particle.Velocity.xy * 0.1, 0.0);
-		particle.Type |= ParticleSim::FlagBloodPool;
-		particle.Extra = float4(0.0, 0.0, 1.0, particle.Age);
-		particle.Lifetime = particle.Age + lerp(5.0, 9.0, ParticleSim::Hash(index, asuint(particle.GroundZ) + 5u));
-		return;
-	}
-	float3 hitPoint, hitNormal;
-	if (particle.Age > 0.1 && DepthCollision(particle.Position, next, hitPoint, hitNormal) && !ParticleSim::InsideCharacter(hitPoint)) {
-		StickBlood(particle, index, hitPoint, hitNormal);
-		return;
-	}
-	if (next.z <= particle.GroundZ) {
-		StickBlood(particle, index, float3(next.xy, particle.GroundZ), float3(0.0, 0.0, 1.0));
-		return;
-	}
-	particle.Position = next;
-}
 
 static const uint kRestingFlag = ParticleSim::FlagResting;
 
@@ -470,7 +259,7 @@ void SimulateLeaf(inout ParticleSim::Particle particle, uint index, float3 force
 
 [numthreads(64, 1, 1)] void main(uint3 dispatchID : SV_DispatchThreadID) {
 	uint index = dispatchID.x;
-	if (index >= ParticleSim::DecalBase() + ParticleSim::DecalMax())
+	if (index >= ParticleSim::LeafBase + ParticleSim::LeafMax)
 		return;
 
 	ParticleSim::Particle particle = Particles[index];
@@ -490,8 +279,6 @@ void SimulateLeaf(inout ParticleSim::Particle particle, uint index, float3 force
 
 	if (type == ParticleSim::TypeLeaf) {
 		SimulateLeaf(particle, index, force);
-	} else if (type == ParticleSim::TypeBlood) {
-		SimulateBlood(particle, index, force);
 	} else if (type == ParticleSim::TypeClod || type == ParticleSim::TypeDroplet) {
 		if (!(particle.Type & kRestingFlag)) {
 			particle.Velocity += force * (type == ParticleSim::TypeClod ? 0.25 : 0.4);
@@ -510,6 +297,22 @@ void SimulateLeaf(inout ParticleSim::Particle particle, uint index, float3 force
 				}
 			}
 		}
+	} else if (type == ParticleSim::TypeSnow && (particle.Type & ParticleSim::FlagDrift)) {
+		float phase = particle.Extra.w * 6.28318530718;
+		float windSpeed = length(ParticleSim::Wind);
+		float2 windDirection = windSpeed > 1e-3 ? ParticleSim::Wind / windSpeed : normalize(particle.Velocity.xy + float2(1e-4, 0.0));
+		float windStrength = saturate(windSpeed / 60.0);
+		float time = ParticleSim::Time;
+		float gust = 0.75 + 0.18 * sin(time * 1.9 + phase) + 0.07 * sin(time * 4.3 + phase * 2.0);
+		float2 across = float2(-windDirection.y, windDirection.x) * 22.0 * sin(time * 2.7 + phase * 3.0);
+		float2 target = windDirection * (100.0 + 260.0 * windStrength) * gust + across;
+		particle.Velocity += force * 0.8;
+		particle.Velocity.xy = lerp(particle.Velocity.xy, target, 1.0 - exp(-1.5 * deltaTime));
+		float surface = particle.GroundZ + dot(particle.Extra.xy, particle.Position.xy);
+		float hover = particle.Extra.z * (0.8 + 0.4 * sin(time * 1.3 + phase * 4.0));
+		particle.Velocity.z = lerp(particle.Velocity.z, (surface + hover - particle.Position.z) * 2.0, 1.0 - exp(-2.0 * deltaTime));
+		particle.Position += particle.Velocity * deltaTime;
+		particle.Position.z = max(particle.Position.z, surface + 0.5);
 	} else {
 		float drag = type == ParticleSim::TypeSnow ? 2.4 : (type == ParticleSim::TypeMist ? 3.5 : (type == ParticleSim::TypeBreath ? 2.2 : 2.8));
 		float lift = type == ParticleSim::TypeSnow ? -45.0 : (type == ParticleSim::TypeMist ? -20.0 : (type == ParticleSim::TypeBreath ? 4.0 : 6.0));

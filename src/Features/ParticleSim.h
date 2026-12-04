@@ -16,7 +16,7 @@ struct ParticleSim : Feature
 
 	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
 	{
-		return { T("feature.particle_sim.description", "GPU particles for the world: dust, snow and splashes from footsteps, cold breath, leaves, seed puffs, fireflies and blood."),
+		return { T("feature.particle_sim.description", "GPU particles for the world: dust, snow and splashes from footsteps, cold breath, leaves, seed puffs and fireflies, plus blood that colours water."),
 			{ T("feature.particle_sim.key_feature_1", "Dust and dirt clods on dirt, gravel, sand and ash"),
 				T("feature.particle_sim.key_feature_2", "Snow powder and clumps on snowy ground, including Snow Cover snow"),
 				T("feature.particle_sim.key_feature_3", "Water splashes in rain puddles from Wetness Effects"),
@@ -26,7 +26,7 @@ struct ParticleSim : Feature
 				T("feature.particle_sim.key_feature_7", "Fallen leaves kicked up in leafy forests; they flutter down, settle on slopes and water, and are stirred again by anyone walking through them or by strong wind"),
 				T("feature.particle_sim.key_feature_8", "Needles and leaves drifting down from the trees in forests, and seed puffs floating over grassland"),
 				T("feature.particle_sim.key_feature_9", "Fireflies blinking over grass and forest floors on calm, dry nights"),
-				T("feature.particle_sim.key_feature_12", "Blood spraying from flesh hits and splatting on the ground, walls and water"),
+				T("feature.particle_sim.key_feature_12", "Wounds and bodies in water colour it with blood that spreads and drifts with the current"),
 				T("feature.particle_sim.key_feature_13", "Power attacks and shield bashes push the leaves and dust around them"),
 				T("feature.particle_sim.key_feature_14", "Pollen drifting in the sunlight over meadows and gnat swarms over water and marsh on warm, calm days") } };
 	}
@@ -49,6 +49,7 @@ struct ParticleSim : Feature
 		float green = 0.0f;
 		float needles = 0.0f;
 		float grass = 0.0f;
+		float snow = 0.0f;
 	};
 
 	enum class Surface : uint32_t
@@ -78,6 +79,7 @@ struct ParticleSim : Feature
 		float SplashIntensity = 1.0f;
 		float WadeIntensity = 1.0f;
 		float BreathIntensity = 1.0f;
+		float SnowDriftIntensity = 1.0f;
 		float LeafIntensity = 1.0f;
 		float LeafSize = 1.0f;
 		float LeafGroundTime = 10.0f;
@@ -92,12 +94,8 @@ struct ParticleSim : Feature
 		float ForceIntensity = 1.0f;
 		float PollenIntensity = 1.0f;
 		float InsectIntensity = 1.0f;
-		float BloodSprayIntensity = 1.0f;
-		float BloodStainTime = 120.0f;
-		bool BloodPools = true;
 		bool BloodInWater = true;
 		bool UndeadBleed = false;
-		bool HideVanillaBlood = true;
 		float ParticleSize = 1.0f;
 		float Lifetime = 1.0f;
 		float Opacity = 1.0f;
@@ -145,7 +143,6 @@ struct ParticleSim : Feature
 
 	static constexpr uint32_t kMaxMovers = 16;
 	static constexpr uint32_t kMaxForces = 8;
-	static constexpr uint32_t kMaxBlockers = 64;
 
 	struct alignas(16) FrameData
 	{
@@ -184,10 +181,8 @@ struct ParticleSim : Feature
 		float4 FireflyParams;
 		float4 Forces[kMaxForces * 2];
 		float4 ForceParams;
-		float4 Blockers[kMaxBlockers];
-		float4 DyeField;
 	};
-	static_assert(sizeof(FrameData) == 2032);
+	static_assert(sizeof(FrameData) == 992);
 
 	struct alignas(16) DyeFrameData
 	{
@@ -226,9 +221,8 @@ struct ParticleSim : Feature
 			pendingHits.clear();
 		}
 		deferredHits.clear();
-		pendingPuddles.clear();
-		waitingPuddles.clear();
-		puddleEndTime = -1000.0f;
+		pendingDeaths.clear();
+		waitingDeaths.clear();
 		recentExactHits.clear();
 	}
 	virtual void DrawSettings() override;
@@ -239,28 +233,20 @@ struct ParticleSim : Feature
 	virtual void RestoreDefaultSettings() override;
 
 	void QueueFootstep(RE::ActorHandle a_actor, const RE::BSFixedString& a_tag);
-	/** @brief Queues a melee hit for blood and blast waves. Called on the game thread from the impact manager's combat impact sink; the hit data is copied. */
+	/** @brief Queues a melee hit for blast waves and blood in water. Called on the game thread from the impact manager's combat impact sink; the hit data is copied. */
 	void QueueCombatImpact(const RE::HitData& a_hit);
 
 	/** @brief Queues a melee hit Precision resolved with real collision: the contact point, the separating normal and the striking point's velocity.
 	 *  Called from Precision's post-hit callback, possibly off the main thread. */
 	void QueuePrecisionHit(const RE::NiPoint3& a_position, const RE::NiPoint3& a_normal, const RE::NiPoint3& a_velocity, const RE::HitData& a_hit);
-	/** @brief Queues a blood pool under an actor that has just died. Called on the game thread from the death event. */
+	/** @brief Queues an actor that has just died, so its blood colours the water if it lies in it. Called on the game thread from the death event. */
 	void QueueDeath(RE::ActorHandle a_actor);
 	/** @brief Logs an effect mesh the engine spawns shortly after a player weapon hit, so an unexplained hit effect can be traced to its model. Called from the temporary particle effect spawner on any thread.
 	 *  @param a_modelName The mesh path the engine is about to load.
 	 *  @param a_position Where the effect is placed, in world space. */
 	void NoteEffectSpawn(const char* a_modelName, const RE::NiPoint3& a_position);
-	/** @brief Turns a blood effect mesh the engine is about to spawn into this feature's blood, which covers arrows, traps and anything else the combat impact sink does not see. Called from the temporary particle effect spawner on the game thread.
-	 *  @param a_modelName The mesh path the engine is about to load.
-	 *  @param a_position Where the effect is placed, in world space.
-	 *  @param a_target The scene object the effect is attached to, if any.
-	 *  @return True when the engine's own mesh should not be spawned. */
-	bool HandleEffectSpawn(const char* a_modelName, const RE::NiPoint3& a_position, RE::NiAVObject* a_target);
 	/** @brief Gives the water shader the blood dye field for the draw being set up. Called on the render thread from the water shader's geometry setup. */
 	void BindWaterDye();
-	/** @brief Hides or restores the game's own blood spray and decals to match the settings. Must run on the game thread: it edits impact records. */
-	void UpdateVanillaBlood();
 	void Render(RE::BSShaderAccumulator* a_accumulator);
 
 private:
@@ -296,7 +282,6 @@ private:
 		uint32_t flags = 0;
 		bool exact = false;
 		bool deferred = false;
-		bool effect = false;
 	};
 
 	struct ForceField
@@ -334,12 +319,15 @@ private:
 		uint32_t hitsLastSecond = 0;
 		uint32_t exactHitsThisSecond = 0;
 		uint32_t exactHitsLastSecond = 0;
-		uint32_t bloodThisSecond = 0;
-		uint32_t bloodLastSecond = 0;
+		uint32_t woundsInWaterThisSecond = 0;
+		uint32_t woundsInWaterLastSecond = 0;
 		uint32_t pollenThisSecond = 0;
 		uint32_t pollenLastSecond = 0;
 		uint32_t gnatsThisSecond = 0;
 		uint32_t gnatsLastSecond = 0;
+		uint32_t driftThisSecond = 0;
+		uint32_t driftLastSecond = 0;
+		float driftWind = 0.0f;
 		uint32_t activeForces = 0;
 		float daylight = 0.0f;
 		std::string lastHit;
@@ -369,11 +357,16 @@ private:
 	void UpdateActorBreath(RE::Actor* a_actor, const RE::NiPoint3& a_cameraPosition, float a_deltaTime);
 	void BuildMovers(const RE::NiPoint3& a_cameraPosition);
 	void BuildAmbientEvents(const RE::NiPoint3& a_cameraPosition, float a_deltaTime);
+	/**
+	 * @brief Queues wind-blown snow drifting low over snowy land ahead of the camera.
+	 * @param a_cameraPosition World eye position.
+	 * @param a_deltaTime Simulation step in seconds.
+	 */
+	void BuildDriftEvents(const RE::NiPoint3& a_cameraPosition, float a_deltaTime);
 	void BuildFireflyEvents(const RE::NiPoint3& a_cameraPosition, float a_deltaTime);
 	float GetFireflyActivity();
 	void GatherNearbyActors(const RE::NiPoint3& a_cameraPosition);
 	void BuildHitEvents(const RE::NiPoint3& a_cameraPosition, float a_deltaTime);
-	void BuildBlockers(FrameData& o_data) const;
 	void BuildLifeEvents(const RE::NiPoint3& a_cameraPosition, float a_deltaTime);
 	void AddForce(const RE::NiPoint3& a_position, const RE::NiPoint3& a_direction, float a_radius, float a_strength, float a_lifetime, uint32_t a_key = 0);
 	void UpdateForces(float a_deltaTime);
@@ -381,9 +374,6 @@ private:
 	const LeafCover& ClassifyLeafTexture(RE::TESLandTexture* a_texture);
 	uint32_t ReserveSlots(uint32_t a_count);
 	uint32_t ReserveLeafSlots(uint32_t a_count);
-	uint32_t ReserveDecalSlots(uint32_t a_count);
-	uint32_t ReservePuddleSlot();
-	void QueueVanillaBloodUpdate();
 	FrameData BuildFrameData(float a_deltaTime, uint32_t a_eventCount) const;
 	void Dispatch(float a_deltaTime, bool a_clear);
 
@@ -415,47 +405,19 @@ private:
 	float diagnosticTimer = 0.0f;
 	std::vector<PendingHit> processingHits;
 	std::vector<PendingHit> deferredHits;
-	struct PendingPuddle
+	struct PendingDeath
 	{
 		RE::ActorHandle actor;
 		float readyTime = -1.0f;
 	};
-	struct SilencedImpact
-	{
-		RE::BGSImpactData* impact = nullptr;
-		RE::BSFixedString model;
-		RE::BGSTextureSet* decal = nullptr;
-		RE::BGSTextureSet* decal2 = nullptr;
-		REX::EnumSet<RE::BGSImpactData::IMPACT_DATA_DATA::Flag, std::uint8_t> flags;
-	};
-	std::vector<PendingPuddle> pendingPuddles;
-	std::vector<PendingPuddle> waitingPuddles;
-	std::vector<SilencedImpact> silencedImpacts;
-	float puddleEndTime = -1000.0f;
-	bool dataLoaded = false;
-	bool vanillaBloodHidden = false;
-	bool vanillaBloodUpdateQueued = false;
-	bool effectHookInstalled = false;
-	bool bloodModelsBuilt = false;
-	std::mutex bloodModelMutex;
-	std::unordered_set<std::string> bloodModels;
-	std::atomic_bool suppressBloodMeshes{ false };
-	struct RecentBurst
-	{
-		RE::NiPoint3 position;
-		RE::ActorHandle target;
-		float time = 0.0f;
-		bool melee = false;
-	};
-	std::vector<RecentBurst> recentBursts;
-	std::vector<PendingHit> deferredEffectHits;
-	void BuildBloodModels();
-	bool WantsVanillaBloodHidden() const { return loaded && settings.Enabled && settings.HideVanillaBlood && settings.BloodSprayIntensity > 0.0f; }
-	void BuildPuddleEvents(const RE::NiPoint3& a_cameraPosition, float a_deltaTime);
+	std::vector<PendingDeath> pendingDeaths;
+	std::vector<PendingDeath> waitingDeaths;
+	void BuildDeathLeaks(const RE::NiPoint3& a_cameraPosition, float a_deltaTime);
 	std::vector<std::pair<uint64_t, uint32_t>> recentExactHits;
 	bool precisionFound = false;
 	std::vector<ForceField> forces;
 	float pollenBudget = 0.0f;
+	float driftBudget = 0.0f;
 	float gnatBudget = 0.0f;
 	std::vector<SpawnEvent> frameEvents;
 	std::unordered_map<RE::FormID, WadeTravel> wadeTravel;
@@ -484,10 +446,11 @@ private:
 		RE::NiPoint3 position;
 		float start = 0.0f;
 		float radius = 0.0f;
+		float duration = 1.0f;
+		float rate = 0.0f;
 		bool green = false;
 	};
 	eastl::unique_ptr<Texture2D> dyeTextures[2];
-	eastl::unique_ptr<Texture2D> dyeDeposits;
 	eastl::unique_ptr<ConstantBuffer> dyeConstants;
 	eastl::unique_ptr<ConstantBuffer> dyeWaterConstants;
 	winrt::com_ptr<ID3D11ComputeShader> dyeCS;
@@ -507,10 +470,6 @@ private:
 
 	uint32_t nextSlot = 0;
 	uint32_t nextLeafSlot = 0;
-	uint32_t nextDecalSlot = 0;
-	uint32_t nextPuddleSlot = 0;
-	float lastBloodTime = -1000.0f;
-	RE::NiPoint3 lastBloodPosition{};
 	uint32_t eventSeed = 0x1234567u;
 	float simulationTime = 0.0f;
 	float lastSpawnTime = -1000.0f;

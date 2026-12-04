@@ -562,80 +562,20 @@ void SpawnLeaf(ParticleSim::SpawnEvent footstep, uint localIndex)
 	Particles[slot] = particle;
 }
 
-float3 RandomDirection(float a, float b)
+void PlanDrift(ParticleSim::SpawnEvent drift)
 {
-	float z = a * 2.0 - 1.0;
-	float radius = sqrt(saturate(1.0 - z * z));
-	float phi = b * Math::TAU;
-	return float3(radius * cos(phi), radius * sin(phi), z);
-}
+	[unroll] for (uint i = 0; i < ParticleSim::TypeCount; i++)
+		gsCounts[i] = 0;
+	gsCounts[ParticleSim::TypeSnow] = min(drift.SlotCount, ParticleSim::SlotsPerEvent);
 
-void SpawnBlood(ParticleSim::SpawnEvent hit, uint localIndex)
-{
-	if (ParticleSim::DecalMax() == 0)
-		return;
-	uint slot = ParticleSim::DecalBase() + (hit.FirstSlot + localIndex) % ParticleSim::DecalMax();
-	uint seed = hit.Seed * 0x9E3779B9u + localIndex * 0x632BE5ABu + 0xB1u;
-	float r0 = ParticleSim::Hash(seed, 0);
-	float r1 = ParticleSim::Hash(seed, 1);
-	float r2 = ParticleSim::Hash(seed, 2);
-	float r3 = ParticleSim::Hash(seed, 3);
-	float r4 = ParticleSim::Hash(seed, 4);
-	float r5 = ParticleSim::Hash(seed, 5);
-	float r6 = ParticleSim::Hash(seed, 6);
-	float r7 = ParticleSim::Hash(seed, 7);
-
-	float scale = clamp(hit.Scale, 0.25, 4.0);
-	float3 aim = ParticleSim::EventAim(hit);
-	float3 direction = RandomDirection(r0, r1);
-	float3 spray = normalize(-aim * 0.5 + direction * 0.8 + float3(0.0, 0.0, 0.4) + 1e-4);
-	float groundZ = asfloat(hit.LeafSlot);
-	float waterZ = hit.WaterZ;
-	bool green = hit.LeafCount == 1u;
-	float3 albedo = Color::Albedo(ColorManagement::DiffuseToWorking(green ? float3(0.1, 0.15, 0.02) : float3(0.16, 0.006, 0.006))) * lerp(0.8, 1.1, r6);
-
-	ParticleSim::Particle particle = (ParticleSim::Particle)0;
-	particle.Position = hit.Position + direction * r2 * 2.0 * scale;
-	particle.GroundZ = groundZ;
-	particle.Opacity = 1.0;
-	if (r3 < 0.3) {
-		particle.Velocity = spray * lerp(26.0, 78.0, r4);
-		particle.Lifetime = lerp(0.4, 0.8, r5);
-		particle.Color = albedo;
-		particle.Size = lerp(2.0, 4.25, r7) * scale;
-		particle.Growth = 2.2;
-		particle.Opacity = saturate(lerp(0.45, 0.65, r5) * ParticleSim::Opacity);
-		particle.Type = ParticleSim::TypeMist;
-		slot = (hit.Surface + localIndex) % ParticleSim::MaxParticles;
-	} else {
-		particle.Velocity = spray * lerp(40.0, 420.0, r4 * r4);
-		particle.Lifetime = 2.5;
-		particle.Color = albedo;
-		particle.Size = lerp(0.3, 0.7, r7) * scale;
-		particle.Growth = (r5 < 0.55 ? lerp(1.1, 2.2, r5 / 0.55) : (r5 < 0.85 ? lerp(2.2, 4.0, (r5 - 0.55) / 0.3) : lerp(4.0, 6.5, (r5 - 0.85) / 0.15))) * scale;
-		particle.Type = ParticleSim::TypeBlood | (green ? ParticleSim::FlagBloodGreen : 0u);
-		particle.Extra = float4(0.0, 0.0, 0.0, waterZ);
-	}
-	Particles[slot] = particle;
-}
-
-void SpawnPuddle(ParticleSim::SpawnEvent puddle, uint localIndex)
-{
-	if (ParticleSim::DecalMax() == 0)
-		return;
-	uint slot = ParticleSim::DecalBase() + (puddle.FirstSlot + localIndex) % ParticleSim::DecalMax();
-
-	ParticleSim::Particle particle = (ParticleSim::Particle)0;
-	particle.Position = puddle.Position;
-	particle.Velocity = float3(0.0, ParticleSim::Hash(puddle.Seed, 3u) * Math::TAU, 1.0);
-	particle.Lifetime = max(puddle.Strength, 1.0);
-	particle.Size = 1.0;
-	particle.Type = ParticleSim::TypeBlood | ParticleSim::FlagBloodStuck | ParticleSim::FlagBloodPuddle | (puddle.LeafCount == 1u ? ParticleSim::FlagBloodGreen : 0u);
-	particle.GroundZ = puddle.Position.z;
-	particle.Growth = clamp(puddle.Scale, 8.0, 160.0);
-	particle.Opacity = 1.0;
-	particle.Extra = float4(normalize(float3(-puddle.LandSlope, 1.0)), 0.0);
-	Particles[slot] = particle;
+	float3 snow = Color::Albedo(ColorManagement::DiffuseToWorking(float3(0.74, 0.76, 0.8)));
+	gsGroundColor = snow;
+	gsSnowColor = snow;
+	gsWaterColor = snow;
+	gsSnowWeight = 1.0;
+	gsWetness = 0.0;
+	gsSurfaceZ = drift.Position.z;
+	gsLeafCount = 0;
 }
 
 uint ResolveType(uint localIndex, out bool alive)
@@ -661,21 +601,15 @@ uint ResolveType(uint localIndex, out bool alive)
 		return;
 
 	ParticleSim::SpawnEvent footstep = Events[eventIndex];
-	if (footstep.Flags & ParticleSim::EventFlagDecal) {
-		if (localIndex < footstep.SlotCount) {
-			if ((footstep.LeafKind & 0xFFu) == ParticleSim::DecalStyleBlood)
-				SpawnBlood(footstep, localIndex);
-			else if ((footstep.LeafKind & 0xFFu) == ParticleSim::DecalStylePuddle)
-				SpawnPuddle(footstep, localIndex);
-		}
-		return;
-	}
 
 	bool wade = (footstep.Flags & ParticleSim::EventFlagWade) != 0;
 	bool breath = (footstep.Flags & ParticleSim::EventFlagBreath) != 0;
+	bool drift = (footstep.Flags & ParticleSim::EventFlagDrift) != 0;
 
 	if (localIndex == 0) {
-		if (wade)
+		if (drift)
+			PlanDrift(footstep);
+		else if (wade)
 			PlanWade(footstep);
 		else if (breath)
 			PlanBreath(footstep);
@@ -697,7 +631,7 @@ uint ResolveType(uint localIndex, out bool alive)
 	bool alive;
 	uint type = ResolveType(localIndex, alive);
 	if (!alive) {
-		if (!wade && !breath)
+		if (!wade && !breath && !drift)
 			Particles[slot] = particle;
 		return;
 	}
@@ -729,9 +663,28 @@ uint ResolveType(uint localIndex, out bool alive)
 	float lifetime = 1.0;
 	float opacity = 1.0;
 	float groundZ = footstep.Position.z;
+	float4 extra = 0.0;
 	uint flags = 0;
 
-	if (breath) {
+	if (drift) {
+		float2 slope = (footstep.LeafEventFlags & ParticleSim::LeafEventLandSlope) ? footstep.LandSlope : 0.0;
+		float plane = footstep.Position.z - dot(slope, footstep.Position.xy);
+		float2 windDirection = footstep.Forward;
+		float2 across = float2(-windDirection.y, windDirection.x);
+		float windStrength = saturate(length(ParticleSim::Wind) / 60.0);
+		float hover = lerp(1.5, 22.0, r2 * r2);
+		position.xy = footstep.Position.xy + windDirection * lerp(-90.0, 90.0, r1) + across * lerp(-140.0, 140.0, r3);
+		position.z = plane + dot(slope, position.xy) + hover;
+		velocity = float3(windDirection * (100.0 + 260.0 * windStrength) * lerp(0.6, 1.0, r4), 0.0);
+		size = lerp(5.0, 11.0, r5);
+		growth = lerp(1.3, 1.8, r6);
+		lifetime = min(lerp(1.4, 2.2, r7), 420.0 / max(length(velocity.xy), 1.0));
+		opacity = lerp(0.045, 0.1, r0) * clamp(footstep.Strength, 0.0, 3.0);
+		color = gsSnowColor * lerp(0.94, 1.0, r1);
+		flags = ParticleSim::FlagDrift;
+		groundZ = plane;
+		extra = float4(slope, hover, r6);
+	} else if (breath) {
 		position = footstep.Position + float3(radial * r1 * 0.8, r2 - 0.5) * scale;
 		velocity = float3(footstep.Velocity.xy * 0.6 + footstep.Forward * lerp(18.0, 46.0, r3) + radial * lerp(2.0, 8.0, r4), lerp(-8.0, 2.0, r5));
 		size = lerp(1.0, 1.8, r6) * scale;
@@ -809,6 +762,7 @@ uint ResolveType(uint localIndex, out bool alive)
 	particle.GroundZ = groundZ;
 	particle.Growth = growth;
 	particle.Opacity = saturate(opacity * ParticleSim::Opacity);
+	particle.Extra = extra;
 
 	Particles[slot] = particle;
 }

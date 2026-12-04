@@ -13,18 +13,9 @@ namespace ParticleSim
 	static const uint TypeBreath = 5;
 	static const uint TypeCount = 6;
 	static const uint TypeLeaf = 7;
-	static const uint TypeBlood = 9;
-
-	static const uint FlagBloodStuck = 0x100u;
-	static const uint FlagBloodPool = 0x200u;
-	static const uint FlagBloodGreen = 0x400u;
-	static const uint FlagBloodPuddle = 0x800u;
-	static const uint FlagBloodDropped = 0x1000u;
-
-	static const uint DecalStyleBlood = 0;
-	static const uint DecalStylePuddle = 1;
 
 	static const uint FlagSnowy = 0x100u;
+	static const uint FlagDrift = 0x200u;
 	static const uint FlagNeedle = 0x100u;
 	static const uint FlagResting = 0x200u;
 	static const uint FlagFloating = 0x400u;
@@ -72,7 +63,7 @@ namespace ParticleSim
 	static const uint EventFlagLanding = 1u << 0;
 	static const uint EventFlagWade = 1u << 1;
 	static const uint EventFlagBreath = 1u << 2;
-	static const uint EventFlagDecal = 1u << 3;
+	static const uint EventFlagDrift = 1u << 4;
 
 	struct Particle
 	{
@@ -113,7 +104,6 @@ namespace ParticleSim
 
 	static const uint MaxMovers = 16;
 	static const uint MaxForces = 8;
-	static const uint MaxBlockers = 64;
 
 	cbuffer ParticleFrame : register(b0)
 	{
@@ -152,8 +142,6 @@ namespace ParticleSim
 		float4 FireflyParams;
 		float4 Forces[MaxForces * 2];
 		float4 ForceParams;
-		float4 Blockers[MaxBlockers];
-		float4 DyeField;
 	};
 
 	float Hash(uint seed)
@@ -169,13 +157,6 @@ namespace ParticleSim
 	float Hash(uint seed, uint salt)
 	{
 		return Hash(seed * 0x9E3779B9u + salt * 0x85EBCA6Bu + 0x68E31DA4u);
-	}
-
-	float3 EventAim(SpawnEvent spawnEvent)
-	{
-		float3 aim = float3(spawnEvent.Forward, spawnEvent.LeafPad);
-		float aimLength = length(aim);
-		return aimLength > 1e-3 ? aim / aimLength : float3(0.0, 0.0, 1.0);
 	}
 
 	float3 ForceAcceleration(float3 position)
@@ -198,37 +179,6 @@ namespace ParticleSim
 			acceleration += (direction + float3(0.0, 0.0, 0.35)) * push.w * falloff * falloff;
 		}
 		return acceleration;
-	}
-
-	bool InsideCharacter(float3 position)
-	{
-		bool inside = false;
-		uint count = min((uint)(ForceParams.w + 0.5), MaxBlockers);
-		[loop] for (uint i = 0; i < count; i++)
-		{
-			float4 blocker = Blockers[i];
-			float3 offset = position - blocker.xyz;
-			if (blocker.w > 0.0)
-				offset.z *= 0.45;
-			if (dot(offset, offset) < blocker.w * blocker.w)
-				inside = true;
-		}
-		return inside;
-	}
-
-	float BloodStainLifetime()
-	{
-		return ForceParams.y;
-	}
-
-	uint DecalMax()
-	{
-		return (uint)(ForceParams.z + 0.5);
-	}
-
-	uint DecalBase()
-	{
-		return LeafBase + LeafMax;
 	}
 
 	bool IsHoverer(uint type)

@@ -3,7 +3,6 @@
 #include "CSEditor/SceneManager/SceneManager.h"
 #include "FeatureIssues.h"
 #include "FeatureVersions.h"
-#include "Features/BloodAndDirt.h"
 #include "Features/CSEditor.h"
 #include "Features/CameraFX.h"
 #include "Features/CapsuleShadows.h"
@@ -270,7 +269,6 @@ const std::vector<Feature*>& Feature::GetFeatureList()
 		&globals::features::skin,
 		&globals::features::snowCover,
 		&globals::features::particleSim,
-		&globals::features::bloodAndDirt,
 		&globals::features::proceduralLightning,
 		&globals::features::proceduralNightSky,
 		&globals::features::heatHaze,

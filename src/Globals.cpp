@@ -3,7 +3,6 @@
 #include "CSEditor/SceneManager/SceneManager.h"
 #include "CSEditor/SceneManager/SceneSettingsManager.h"
 #include "Deferred.h"
-#include "Features/BloodAndDirt.h"
 #include "Features/CSEditor.h"
 #include "Features/CameraFX.h"
 #include "Features/CapsuleShadows.h"
@@ -137,7 +136,6 @@ namespace globals
 		Skin skin{};
 		SnowCover snowCover{};
 		ParticleSim particleSim{};
-		BloodAndDirt bloodAndDirt{};
 		ProceduralLightning proceduralLightning{};
 		ProceduralNightSky proceduralNightSky{};
 		HeatHaze heatHaze{};

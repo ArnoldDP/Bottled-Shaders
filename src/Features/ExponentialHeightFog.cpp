@@ -65,6 +65,21 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	interiorFogBrightness,
 	interiorFogTint)
 
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
+	ExponentialHeightFog::MapFogSettings,
+	enabled,
+	strength,
+	weatherInfluence,
+	hazeHeight,
+	mistHeight,
+	mistAmount,
+	sunScattering,
+	horizonHaze,
+	brightness,
+	weatherDesaturation,
+	weatherTint,
+	weatherDarkening)
+
 namespace
 {
 	constexpr float kMinimumFogRange = 1.0f;
@@ -77,6 +92,29 @@ namespace
 
 	constexpr float kMinDistanceHazeFadeDistance = 1.0f;
 	constexpr float kMaxDistanceHazeDistance = 200000.0f;
+
+	constexpr float kMapHeightLimit = 60000.0f;
+	constexpr float kMapHazeFalloff = 0.15f;
+	constexpr float kMapHazeDensity = 0.08f;
+	constexpr float kMapWeatherHazeBoost = 3.0f;
+	constexpr float kMapMistFalloff = 0.6f;
+	constexpr float kMapMistDensity = 0.6f;
+	constexpr float kMapClearMist = 0.15f;
+	constexpr float kMapSunAnisotropy = 0.3f;
+	constexpr float kMapHorizonHazeStart = 60000.0f;
+	constexpr float kMapHorizonHazeFade = 140000.0f;
+	constexpr float kMapHorizonColorBlend = 0.35f;
+	constexpr float kMapClearFogFar = 40000.0f;
+	constexpr float kMapDenseFogFar = 6000.0f;
+
+	float4 SanitizeColor(const RE::NiColor& a_color, const float4& a_fallback)
+	{
+		return float4{
+			std::max(std::isfinite(a_color.red) ? a_color.red : a_fallback.x, 0.0f),
+			std::max(std::isfinite(a_color.green) ? a_color.green : a_fallback.y, 0.0f),
+			std::max(std::isfinite(a_color.blue) ? a_color.blue : a_fallback.z, 0.0f), 1.0f
+		};
+	}
 
 	float ClampFinite(float a_value, float a_min, float a_max, float a_default)
 	{
@@ -95,6 +133,98 @@ namespace
 		a_settings.interiorFogBrightness = ClampFinite(a_settings.interiorFogBrightness, 0.0f, 4.0f, defaults.interiorFogBrightness);
 		for (int i = 0; i < 4; ++i)
 			(&a_settings.interiorFogTint.x)[i] = ClampFinite((&a_settings.interiorFogTint.x)[i], 0.0f, 1.0f, (&defaults.interiorFogTint.x)[i]);
+	}
+
+	void ClampMapFogSettings(ExponentialHeightFog::MapFogSettings& a_map)
+	{
+		const ExponentialHeightFog::MapFogSettings defaults{};
+		a_map.strength = ClampFinite(a_map.strength, 0.0f, 4.0f, defaults.strength);
+		a_map.weatherInfluence = ClampFinite(a_map.weatherInfluence, 0.0f, 2.0f, defaults.weatherInfluence);
+		a_map.hazeHeight = ClampFinite(a_map.hazeHeight, -kMapHeightLimit, kMapHeightLimit, defaults.hazeHeight);
+		a_map.mistHeight = ClampFinite(a_map.mistHeight, -kMapHeightLimit, kMapHeightLimit, defaults.mistHeight);
+		a_map.mistAmount = ClampFinite(a_map.mistAmount, 0.0f, 2.0f, defaults.mistAmount);
+		a_map.sunScattering = ClampFinite(a_map.sunScattering, 0.0f, 4.0f, defaults.sunScattering);
+		a_map.horizonHaze = ClampFinite(a_map.horizonHaze, 0.0f, 1.0f, defaults.horizonHaze);
+		a_map.brightness = ClampFinite(a_map.brightness, 0.0f, 4.0f, defaults.brightness);
+		a_map.weatherDesaturation = ClampFinite(a_map.weatherDesaturation, 0.0f, 1.0f, defaults.weatherDesaturation);
+		a_map.weatherTint = ClampFinite(a_map.weatherTint, 0.0f, 1.0f, defaults.weatherTint);
+		a_map.weatherDarkening = ClampFinite(a_map.weatherDarkening, 0.0f, 1.0f, defaults.weatherDarkening);
+	}
+
+	float WeatherFogginess(const RE::TESWeather* a_weather)
+	{
+		if (!a_weather)
+			return 0.0f;
+		using Flag = RE::TESWeather::WeatherDataFlag;
+		const auto& flags = a_weather->data.flags;
+		float score = 0.0f;
+		if (flags.any(Flag::kRainy))
+			score = 0.65f;
+		else if (flags.any(Flag::kSnow))
+			score = 0.55f;
+		else if (flags.any(Flag::kCloudy))
+			score = 0.3f;
+		const float fogFar = a_weather->fogData.dayFar;
+		if (std::isfinite(fogFar) && fogFar > 0.0f)
+			score = std::max(score, std::clamp(std::log2(kMapClearFogFar / fogFar) / std::log2(kMapClearFogFar / kMapDenseFogFar), 0.0f, 1.0f));
+		return score;
+	}
+
+	float MapWeatherFogginess(const RE::Sky* a_sky)
+	{
+		if (!a_sky)
+			return 0.0f;
+		const float current = WeatherFogginess(a_sky->currentWeather);
+		if (!a_sky->lastWeather)
+			return current;
+		const float pct = std::clamp(std::isfinite(a_sky->currentWeatherPct) ? a_sky->currentWeatherPct : 1.0f, 0.0f, 1.0f);
+		return std::lerp(WeatherFogginess(a_sky->lastWeather), current, pct);
+	}
+
+	float4 MapFogColor(const RE::Sky* a_sky)
+	{
+		if (!a_sky)
+			return kFallbackFogColor;
+		const float4 fogFar = SanitizeColor(a_sky->skyColor[static_cast<uint32_t>(RE::TESWeather::ColorTypes::kFogFar)], kFallbackFogColor);
+		const float4 horizon = SanitizeColor(a_sky->skyColor[static_cast<uint32_t>(RE::TESWeather::ColorTypes::kHorizon)], kFallbackFogColor);
+		return float4{ std::lerp(fogFar.x, horizon.x, kMapHorizonColorBlend), std::lerp(fogFar.y, horizon.y, kMapHorizonColorBlend),
+			std::lerp(fogFar.z, horizon.z, kMapHorizonColorBlend), 1.0f };
+	}
+
+	void ApplyMapFog(ExponentialHeightFog::Settings& a_data, ExponentialHeightFog::MapFogSettings a_map)
+	{
+		ClampMapFogSettings(a_map);
+		const auto* sky = globals::game::sky;
+		const float weather = MapWeatherFogginess(sky) * a_map.weatherInfluence;
+
+		a_data.useVanillaFogSettings = 0;
+		a_data.disableVanillaFog = 1;
+		a_data.startDistance = 0.0f;
+		a_data.volumetricFogEnabled = 0;
+		a_data.useSkyIBL = 0;
+		a_data.originalFogColorAmount = 0.0f;
+		a_data.sunlightAttenuationAmount = 0.0f;
+		a_data.vanillaFogDensity = 0.0f;
+
+		a_data.fogHeight = a_map.hazeHeight;
+		a_data.fogHeightFalloff = kMapHazeFalloff;
+		a_data.fogDensity = kMapHazeDensity * a_map.strength * (1.0f + kMapWeatherHazeBoost * weather);
+		a_data.fogHeight2 = a_map.mistHeight;
+		a_data.fogHeightFalloff2 = kMapMistFalloff;
+		a_data.fogDensity2 = kMapMistDensity * a_map.strength * a_map.mistAmount * std::lerp(kMapClearMist, 1.0f, weather);
+
+		a_data.directionalInscatteringMultiplier = a_map.sunScattering;
+		a_data.directionalInscatteringAnisotropy = kMapSunAnisotropy;
+		a_data.distanceHazeMaxOpacity = a_map.horizonHaze;
+		a_data.distanceHazeStartDistance = kMapHorizonHazeStart;
+		a_data.distanceHazeFadeDistance = kMapHorizonHazeFade;
+
+		float4 color = MapFogColor(sky);
+		color.x *= a_map.brightness;
+		color.y *= a_map.brightness;
+		color.z *= a_map.brightness;
+		globals::features::linearLighting.SRGBToWorking(&color.x);
+		a_data.fogInscatteringColor = color;
 	}
 
 	void ApplyInteriorFog(ExponentialHeightFog::Settings& a_data)
@@ -180,17 +310,23 @@ namespace
 void ExponentialHeightFog::RestoreDefaultSettings()
 {
 	settings = {};
+	mapFog = {};
 }
 
 void ExponentialHeightFog::LoadSettings(json& o_json)
 {
 	settings = o_json;
 	ClampFollowAndHazeSettings(settings);
+	mapFog = {};
+	if (const auto it = o_json.find("WorldMap"); it != o_json.end() && it->is_object())
+		mapFog = *it;
+	ClampMapFogSettings(mapFog);
 }
 
 void ExponentialHeightFog::SaveSettings(json& o_json)
 {
 	o_json = settings;
+	o_json["WorldMap"] = mapFog;
 }
 
 ExponentialHeightFog::Settings ExponentialHeightFog::GetCommonBufferData() const
@@ -210,6 +346,10 @@ ExponentialHeightFog::Settings ExponentialHeightFog::GetCommonBufferData() const
 		data.disableVanillaFog = 0;
 		return data;
 	}
+	if (globals::state->isMapMenuOpen) {
+		ApplyMapFog(data, mapFog);
+		return data;
+	}
 
 	const auto* sky = globals::game::sky;
 	const bool hasUnboundedFogRange = sky && (sky->fogNear == std::numeric_limits<float>::infinity() || sky->fogFar == std::numeric_limits<float>::infinity());
@@ -225,15 +365,8 @@ ExponentialHeightFog::Settings ExponentialHeightFog::GetCommonBufferData() const
 	data.vanillaFogNearColor = kFallbackFogColor;
 	data.vanillaFogFarColor = kFallbackFogColor;
 	if (sky) {
-		auto sanitizeColor = [](const RE::NiColor& color, const float4& fallback) {
-			return float4{
-				std::max(std::isfinite(color.red) ? color.red : fallback.x, 0.0f),
-				std::max(std::isfinite(color.green) ? color.green : fallback.y, 0.0f),
-				std::max(std::isfinite(color.blue) ? color.blue : fallback.z, 0.0f), 1.0f
-			};
-		};
-		data.vanillaFogFarColor = sanitizeColor(sky->skyColor[static_cast<uint32_t>(RE::TESWeather::ColorTypes::kFogFar)], kFallbackFogColor);
-		data.vanillaFogNearColor = sanitizeColor(sky->skyColor[static_cast<uint32_t>(RE::TESWeather::ColorTypes::kFogNear)], kFallbackFogColor);
+		data.vanillaFogFarColor = SanitizeColor(sky->skyColor[static_cast<uint32_t>(RE::TESWeather::ColorTypes::kFogFar)], kFallbackFogColor);
+		data.vanillaFogNearColor = SanitizeColor(sky->skyColor[static_cast<uint32_t>(RE::TESWeather::ColorTypes::kFogNear)], kFallbackFogColor);
 		const auto& tint = settings.originalFogColorOverride;
 		const float tintLuminance = 0.2126f * tint.x + 0.7152f * tint.y + 0.0722f * tint.z;
 		if (data.useVanillaFogSettings && !Util::IsInterior() && tint.w > 0.0f && tintLuminance > 0.0f) {
@@ -260,8 +393,7 @@ ExponentialHeightFog::Settings ExponentialHeightFog::GetCommonBufferData() const
 
 bool ExponentialHeightFog::IsSuppressed() const
 {
-	// The world/local map keeps its vanilla fog; height fog tuned for eye level washes it out
-	return globals::state->isMapMenuOpen;
+	return globals::state->isMapMenuOpen && !mapFog.enabled;
 }
 
 void ExponentialHeightFog::DrawSettings()
@@ -282,7 +414,47 @@ void ExponentialHeightFog::DrawSettings()
 		ImGui::EndDisabled();
 		ImGui::EndTabItem();
 	}
+	if (ImGui::BeginTabItem(T(TKEY("tab_world_map"), "World Map"))) {
+		ImGui::BeginDisabled(settings.enabled == 0);
+		DrawMapFogSettings();
+		ImGui::EndDisabled();
+		ImGui::EndTabItem();
+	}
 	ImGui::EndTabBar();
+}
+
+void ExponentialHeightFog::DrawMapFogSettings()
+{
+	ImGui::Checkbox(T(TKEY("map_fog_enabled"), "Enable World Map Fog"), &mapFog.enabled);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("map_fog_enabled_tooltip"), "Replaces the map's vanilla fog with low ground haze and valley mist that follow the current weather."));
+	}
+	auto _ = Util::DisableGuard(!mapFog.enabled);
+	ImGui::SliderFloat(T(TKEY("map_fog_strength"), "Fog Strength"), &mapFog.strength, 0.0f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+	ImGui::SliderFloat(T(TKEY("map_fog_weather_influence"), "Weather Influence"), &mapFog.weatherInfluence, 0.0f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("map_fog_weather_influence_tooltip"), "How much cloudy, rainy, snowy and foggy weather thickens the haze and mist."));
+	}
+	ImGui::SliderFloat(T(TKEY("map_fog_haze_height"), "Ground Haze Height"), &mapFog.hazeHeight, -kMapHeightLimit, kMapHeightLimit, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+	ImGui::SliderFloat(T(TKEY("map_fog_mist_height"), "Valley Mist Height"), &mapFog.mistHeight, -kMapHeightLimit, kMapHeightLimit, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("map_fog_mist_height_tooltip"), "World height the mist fills up to. Sea level is about -14000."));
+	}
+	ImGui::SliderFloat(T(TKEY("map_fog_mist_amount"), "Valley Mist Amount"), &mapFog.mistAmount, 0.0f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+	ImGui::SliderFloat(T(TKEY("map_fog_sun_scattering"), "Sun Scattering"), &mapFog.sunScattering, 0.0f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+	ImGui::SliderFloat(T(TKEY("map_fog_horizon_haze"), "Horizon Haze"), &mapFog.horizonHaze, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+	ImGui::SliderFloat(T(TKEY("map_fog_brightness"), "Fog Brightness"), &mapFog.brightness, 0.0f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+
+	ImGui::SeparatorText(T(TKEY("map_weather_colour"), "Weather Colour"));
+	ImGui::SliderFloat(T(TKEY("map_weather_desaturation"), "Desaturation"), &mapFog.weatherDesaturation, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("map_weather_desaturation_tooltip"), "Drains colour from the map in overcast, rainy, snowy and foggy weather. Clear weather is untouched."));
+	}
+	ImGui::SliderFloat(T(TKEY("map_weather_tint"), "Fog Tint"), &mapFog.weatherTint, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("map_weather_tint_tooltip"), "Shifts the map toward the weather's fog colour in bad weather."));
+	}
+	ImGui::SliderFloat(T(TKEY("map_weather_darkening"), "Darkening"), &mapFog.weatherDarkening, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 }
 
 void ExponentialHeightFog::DrawHeightFogSettings()
@@ -477,10 +649,15 @@ void ExponentialHeightFog::SetupResources()
 	Util::SetResourceName(shadowSampler.get(), "ExponentialHeightFog::ShadowSampler");
 
 	volumetricFogCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<VolumetricFogCB>(), "ExponentialHeightFog::VolumetricFogCB");
+	mapGradeCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<MapGradeCB>(), "ExponentialHeightFog::MapGradeCB");
 }
 
 void ExponentialHeightFog::ClearShaderCache()
 {
+	if (mapGradeCS) {
+		mapGradeCS->Release();
+		mapGradeCS = nullptr;
+	}
 	if (materialSetupCS) {
 		materialSetupCS->Release();
 		materialSetupCS = nullptr;
@@ -784,6 +961,89 @@ ID3D11ComputeShader* ExponentialHeightFog::GetFogIBLColorCS()
 	return fogIBLColorCS;
 }
 
+ID3D11ComputeShader* ExponentialHeightFog::GetMapGradeCS()
+{
+	if (!mapGradeCS)
+		mapGradeCS = static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ExponentialHeightFog\\MapWeatherGradeCS.hlsl", {}, "cs_5_0"));
+	return mapGradeCS;
+}
+
+void ExponentialHeightFog::GradeMapWeather(RE::RENDER_TARGET a_target)
+{
+	auto* state = globals::state;
+	if (!loaded || !settings.enabled || !mapFog.enabled || !state || !state->isMapMenuOpen || !mapGradeCB || lastMapGradeFrame == state->frameCount)
+		return;
+
+	auto map = mapFog;
+	ClampMapFogSettings(map);
+	const auto* sky = globals::game::sky;
+	const float weather = MapWeatherFogginess(sky) * map.weatherInfluence;
+	const float saturation = std::max(1.0f - map.weatherDesaturation * weather, 0.0f);
+	const float tintAmount = std::clamp(map.weatherTint * weather, 0.0f, 1.0f);
+	const float brightness = std::max(1.0f - map.weatherDarkening * weather, 0.0f);
+	if (saturation > 0.999f && tintAmount < 0.001f && brightness > 0.999f)
+		return;
+
+	auto& target = globals::game::renderer->GetRuntimeData().renderTargets[a_target];
+	if (!target.texture || !target.UAV)
+		return;
+	auto* shader = GetMapGradeCS();
+	if (!shader)
+		return;
+
+	D3D11_TEXTURE2D_DESC desc{};
+	target.texture->GetDesc(&desc);
+	D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+	target.UAV->GetDesc(&uavDesc);
+	if (desc.SampleDesc.Count != 1 || desc.ArraySize != 1 || uavDesc.ViewDimension != D3D11_UAV_DIMENSION_TEXTURE2D || uavDesc.Texture2D.MipSlice != 0)
+		return;
+
+	D3D11_TEXTURE2D_DESC copyDesc{};
+	if (mapGradeCopy)
+		mapGradeCopy->resource->GetDesc(&copyDesc);
+	if (!mapGradeCopy || copyDesc.Width != desc.Width || copyDesc.Height != desc.Height || copyDesc.Format != desc.Format || copyDesc.MipLevels != desc.MipLevels) {
+		copyDesc = desc;
+		copyDesc.Usage = D3D11_USAGE_DEFAULT;
+		copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		copyDesc.CPUAccessFlags = 0;
+		copyDesc.MiscFlags = 0;
+		mapGradeCopy = std::make_unique<Texture2D>(copyDesc, "ExponentialHeightFog::MapGradeSceneCopy");
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+		srvDesc.Format = uavDesc.Format;
+		srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+		srvDesc.Texture2D.MipLevels = 1;
+		mapGradeCopy->CreateSRV(srvDesc);
+	}
+	lastMapGradeFrame = state->frameCount;
+
+	float4 tint = MapFogColor(sky);
+	globals::features::linearLighting.SRGBToWorking(&tint.x);
+	tint.w = tintAmount;
+	mapGradeCB->Update(MapGradeCB{ tint, { saturation, brightness, static_cast<float>(desc.Width), static_cast<float>(desc.Height) } });
+
+	auto* context = globals::d3d::context;
+	state->BeginPerfEvent("ExponentialHeightFog::MapWeatherGrade");
+	context->CopyResource(mapGradeCopy->resource.get(), target.texture);
+
+	ID3D11ShaderResourceView* srv = mapGradeCopy->srv.get();
+	ID3D11UnorderedAccessView* uav = target.UAV;
+	ID3D11Buffer* cb = mapGradeCB->CB();
+	context->CSSetShaderResources(0, 1, &srv);
+	context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+	context->CSSetConstantBuffers(0, 1, &cb);
+	context->CSSetShader(shader, nullptr, 0);
+	context->Dispatch((desc.Width + 7) / 8, (desc.Height + 7) / 8, 1);
+
+	ID3D11ShaderResourceView* nullSRV = nullptr;
+	ID3D11UnorderedAccessView* nullUAV = nullptr;
+	ID3D11Buffer* nullCB = nullptr;
+	context->CSSetShaderResources(0, 1, &nullSRV);
+	context->CSSetUnorderedAccessViews(0, 1, &nullUAV, nullptr);
+	context->CSSetConstantBuffers(0, 1, &nullCB);
+	context->CSSetShader(nullptr, nullptr, 0);
+	state->EndPerfEvent();
+}
+
 void ExponentialHeightFog::UpdateFogIBLColor()
 {
 	auto* shader = GetFogIBLColorCS();
@@ -846,7 +1106,7 @@ void ExponentialHeightFog::UpdateFogIBLColor()
 
 void ExponentialHeightFog::Prepass()
 {
-	if (settings.enabled && !settings.useVanillaFogSettings && settings.originalFogColorAmount > 0.0f && globals::features::ibl.loaded && !IsSuppressed())
+	if (settings.enabled && !settings.useVanillaFogSettings && settings.originalFogColorAmount > 0.0f && globals::features::ibl.loaded && !globals::state->isMapMenuOpen)
 		UpdateFogIBLColor();
 
 	const auto& quality = globals::features::viewAtmosphere.settings;
@@ -860,7 +1120,7 @@ void ExponentialHeightFog::Prepass()
 		return;
 	}
 
-	if (IsSuppressed())
+	if (globals::state->isMapMenuOpen)
 		return;
 
 	const auto cameraData = Util::GetCameraData();

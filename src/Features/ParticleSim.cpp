@@ -1,7 +1,6 @@
 #include "ParticleSim.h"
 
 #include "Deferred.h"
-#include "Features/BloodAndDirt.h"
 #include "Features/CloudShadows.h"
 #include "Features/Effects11.h"
 #include "Features/ExponentialHeightFog.h"
@@ -39,6 +38,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	SplashIntensity,
 	WadeIntensity,
 	BreathIntensity,
+	SnowDriftIntensity,
 	LeafIntensity,
 	LeafSize,
 	LeafGroundTime,
@@ -53,12 +53,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	ForceIntensity,
 	PollenIntensity,
 	InsectIntensity,
-	BloodSprayIntensity,
-	BloodStainTime,
-	BloodPools,
 	BloodInWater,
 	UndeadBleed,
-	HideVanillaBlood,
 	ParticleSize,
 	Lifetime,
 	Opacity,
@@ -94,10 +90,7 @@ namespace
 	constexpr float kBreathEmitInterval = 0.09f;
 	constexpr float kBreathSnowThreshold = 0.15f;
 	constexpr uint32_t kMaxLeaves = 16384;
-	constexpr uint32_t kMaxDecals = 4096;
-	constexpr uint32_t kMaxPuddles = 64;
-	constexpr uint32_t kSprayDecals = kMaxDecals - kMaxPuddles;
-	constexpr uint32_t kMaxBuffered = kMaxParticles + kMaxLeaves + kMaxDecals;
+	constexpr uint32_t kMaxBuffered = kMaxParticles + kMaxLeaves;
 	constexpr uint32_t kMaxLeavesPerEvent = 24;
 	constexpr float kLeavesPerStep = 9.0f;
 	constexpr float kLeafFlightTime = 6.0f;
@@ -113,6 +106,13 @@ namespace
 	constexpr float kDyeLeakTime = 9.0f;
 	constexpr float kDyeLeakRate = 0.8f;
 	constexpr float kDyeLeakRadius = 30.0f;
+	constexpr float kDyeWoundTime = 2.0f;
+	constexpr float kDyeWoundRate = 2.5f;
+	constexpr float kDyeWoundRadius = 24.0f;
+	constexpr float kDyeWoundReach = 16.0f;
+	constexpr uint32_t kMaxDyeLeaks = 8;
+	constexpr float kDeathLeakDelay = 2.5f;
+	constexpr float kDeathBoneClearance = 3.0f;
 	constexpr uint32_t kDyeTextureSlot = 13;
 	constexpr uint32_t kLeafFlagReact = 1u << 0;
 	constexpr uint32_t kLeafFlagHighlight = 1u << 1;
@@ -146,12 +146,6 @@ namespace
 	constexpr float kPollenFar = 500.0f;
 	constexpr float kGnatNear = 60.0f;
 	constexpr float kGnatFar = 650.0f;
-	constexpr float kBlockerStandingRadius = 0.27f;
-	constexpr float kBlockerRagdollShrink = 0.75f;
-	constexpr float kBoneBlockerReach = 260.0f;
-	constexpr float kBoneBlockerWindow = 4.0f;
-	constexpr uint32_t kBoneBlockerActors = 2;
-
 	bool GetNodePosition(RE::NiAVObject* a_root, const RE::BSFixedString& a_name, RE::NiPoint3& o_position)
 	{
 		const auto node = a_root ? a_root->GetObjectByName(a_name) : nullptr;
@@ -197,17 +191,12 @@ namespace
 	constexpr uint32_t kEventFlagLanding = 1u << 0;
 	constexpr uint32_t kEventFlagWade = 1u << 1;
 	constexpr uint32_t kEventFlagBreath = 1u << 2;
-	constexpr uint32_t kEventFlagDecal = 1u << 3;
-	constexpr uint32_t kDecalStyleBlood = 0;
-	constexpr uint32_t kDecalStylePuddle = 1;
-
-	constexpr float kPuddleDelay = 2.5f;
-	constexpr float kPuddleBoneClearance = 3.0f;
-	constexpr float kPuddleMinSize = 34.0f;
-	constexpr float kPuddleMaxSize = 50.0f;
-	constexpr float kPuddleMinLifetime = 90.0f;
-	constexpr float kBloodDropletsPerHit = 48.0f;
-	constexpr float kMinEmitterLod = 0.2f;
+	constexpr uint32_t kEventFlagDrift = 1u << 4;
+	constexpr float kDriftProbesPerSecond = 12.0f;
+	constexpr uint32_t kDriftSlots = 16;
+	constexpr uint32_t kMaxDriftPerFrame = 3;
+	constexpr float kDriftNear = 150.0f;
+	constexpr float kDriftFar = 1200.0f;
 
 	enum class HitBody
 	{
@@ -215,20 +204,6 @@ namespace
 		Flesh,
 		Other
 	};
-
-	std::string NormalizeModelPath(std::string_view a_path)
-	{
-		std::string path(a_path);
-		for (auto& character : path)
-			character = character == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
-		while (!path.empty() && path.front() == '\\')
-			path.erase(0, 1);
-		if (path.starts_with("data\\"))
-			path.erase(0, 5);
-		if (path.starts_with("meshes\\"))
-			path.erase(0, 7);
-		return path;
-	}
 
 	HitBody ClassifyHitBody(const RE::BGSMaterialType* a_material)
 	{
@@ -315,12 +290,6 @@ namespace
 		if (body == HitBody::Unknown && race->data.flags.any(RE::RACE_DATA::Flag::kDontShowBloodSpray))
 			return BloodType::None;
 		return BloodType::Red;
-	}
-
-	float EmitterLod(const RE::NiPoint3& a_cameraPosition, const RE::NiPoint3& a_position, float a_maxDistance)
-	{
-		const float distance = a_cameraPosition.GetDistance(a_position);
-		return std::clamp(1.0f - 0.8f * distance / std::max(a_maxDistance, 1.0f), kMinEmitterLod, 1.0f);
 	}
 
 	bool IsFinite(const RE::NiPoint3& a_point)
@@ -443,10 +412,7 @@ namespace
 	{
 		static RE::BSTempEffectParticle* thunk(RE::TESObjectCELL* a_cell, float a_lifetime, const char* a_modelName, const RE::NiMatrix3& a_rotation, const RE::NiPoint3& a_position, float a_scale, uint32_t a_flags, RE::NiAVObject* a_target)
 		{
-			auto& feature = globals::features::particleSim;
-			feature.NoteEffectSpawn(a_modelName, a_position);
-			if (feature.HandleEffectSpawn(a_modelName, a_position, a_target))
-				return nullptr;
+			globals::features::particleSim.NoteEffectSpawn(a_modelName, a_position);
 			return func(a_cell, a_lifetime, a_modelName, a_rotation, a_position, a_scale, a_flags, a_target);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -725,10 +691,15 @@ namespace
 			return std::any_of(a_keys.begin(), a_keys.end(), [&a_path](std::string_view a_key) { return a_path.find(a_key) != std::string::npos; });
 		};
 
-		if (has({ "snow", "glacier", "frost", "road", "cobble", "street", "paving", "brick", "tile" }))
+		const bool rocky = has({ "rock", "stone", "gravel", "cliff", "boulder", "pebble" });
+		const bool paved = has({ "road", "cobble", "street", "paving", "brick", "tile" });
+		if (has({ "snow", "glacier", "frost" })) {
+			cover.snow = paved ? 0.0f : (rocky ? 0.6f : 1.0f);
+			return cover;
+		}
+		if (paved)
 			return cover;
 
-		const bool rocky = has({ "rock", "stone", "gravel", "cliff", "boulder", "pebble" });
 		const bool leafy = has({ "leaves", "leaf", "litter" });
 		if (!has({ "moss" })) {
 			if (has({ "grass", "meadow", "hay" }))
@@ -834,6 +805,7 @@ ParticleSim::LeafCover ParticleSim::GetLeafCover(RE::TESObjectCELL* a_cell, cons
 		cover.autumn += weights[slot] * texture.autumn;
 		cover.green += weights[slot] * texture.green;
 		cover.grass += weights[slot] * texture.grass;
+		cover.snow += weights[slot] * texture.snow;
 		needleWeight += weights[slot] * texture.green * texture.needles;
 		if (dominant < 0 || weights[slot] > weights[dominant])
 			dominant = slot;
@@ -841,6 +813,7 @@ ParticleSim::LeafCover ParticleSim::GetLeafCover(RE::TESObjectCELL* a_cell, cons
 	cover.autumn = std::clamp(cover.autumn, 0.0f, 1.0f);
 	cover.green = std::clamp(cover.green, 0.0f, 1.0f);
 	cover.grass = std::clamp(cover.grass, 0.0f, 1.0f);
+	cover.snow = std::clamp(cover.snow, 0.0f, 1.0f);
 	cover.needles = cover.green > 1e-4f ? std::clamp(needleWeight / cover.green, 0.0f, 1.0f) : 0.0f;
 
 	if (o_dominant && dominant >= 0) {
@@ -914,12 +887,6 @@ void ParticleSim::SetupResources()
 			dyeTextures[i]->CreateSRV(srvDesc);
 			dyeTextures[i]->CreateUAV(uavDesc);
 		}
-		dyeDesc.Format = DXGI_FORMAT_R32_UINT;
-		srvDesc.Format = dyeDesc.Format;
-		uavDesc.Format = dyeDesc.Format;
-		dyeDeposits = eastl::make_unique<Texture2D>(dyeDesc, "ParticleSim::DyeDeposits");
-		dyeDeposits->CreateSRV(srvDesc);
-		dyeDeposits->CreateUAV(uavDesc);
 	}
 	dyeActive = false;
 
@@ -1022,14 +989,12 @@ ID3D11ComputeShader* ParticleSim::GetDyeCS()
 
 bool ParticleSim::PrepareWaterDye()
 {
-	const bool wanted = settings.BloodInWater && settings.BloodSprayIntensity > 0.0f && simulationTime < dyeEndTime && dyeTextures[0] && dyeTextures[1] && dyeDeposits && GetDyeCS();
+	const bool wanted = settings.BloodInWater && simulationTime < dyeEndTime && dyeTextures[0] && dyeTextures[1] && GetDyeCS();
 	if (wanted && !dyeActive) {
 		auto context = globals::d3d::context;
 		const float clearDye[4]{};
-		const UINT clearDeposits[4]{};
 		context->ClearUnorderedAccessViewFloat(dyeTextures[0]->uav.get(), clearDye);
 		context->ClearUnorderedAccessViewFloat(dyeTextures[1]->uav.get(), clearDye);
-		context->ClearUnorderedAccessViewUint(dyeDeposits->uav.get(), clearDeposits);
 		const auto& frame = globals::game::frameBufferCached.data;
 		dyeCentre = { std::round(frame.CameraPosAdjust.x / kDyeSnap) * kDyeSnap, std::round(frame.CameraPosAdjust.y / kDyeSnap) * kDyeSnap };
 		dyeCurrent = 0;
@@ -1071,33 +1036,31 @@ void ParticleSim::UpdateWaterDye(float a_deltaTime)
 		else
 			flowmap = nullptr;
 	}
-	std::erase_if(dyeLeaks, [this](const DyeLeak& a_leak) { return simulationTime - a_leak.start > kDyeLeakTime; });
+	std::erase_if(dyeLeaks, [this](const DyeLeak& a_leak) { return simulationTime - a_leak.start > a_leak.duration; });
 	for (const auto& leak : dyeLeaks) {
-		if (data.BlobCount >= 8)
+		if (data.BlobCount >= kMaxDyeLeaks)
 			break;
-		const float amount = kDyeLeakRate * a_deltaTime * (1.0f - (simulationTime - leak.start) / kDyeLeakTime);
+		const float amount = leak.rate * a_deltaTime * (1.0f - (simulationTime - leak.start) / leak.duration);
 		data.Blobs[data.BlobCount++] = { leak.position.x, leak.position.y, leak.radius, leak.green ? -amount : amount };
 	}
 	dyeConstants->Update(data);
 
 	const uint32_t next = 1 - dyeCurrent;
 	ID3D11Buffer* constants = dyeConstants->CB();
-	ID3D11ShaderResourceView* resources[3] = { dyeTextures[dyeCurrent]->srv.get(), dyeDeposits->srv.get(), flowmap };
+	ID3D11ShaderResourceView* resources[2] = { dyeTextures[dyeCurrent]->srv.get(), flowmap };
 	ID3D11UnorderedAccessView* output = dyeTextures[next]->uav.get();
 	ID3D11SamplerState* sampler = linearSampler.get();
 	context->CSSetConstantBuffers(0, 1, &constants);
-	context->CSSetShaderResources(0, 3, resources);
+	context->CSSetShaderResources(0, 2, resources);
 	context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
 	context->CSSetSamplers(0, 1, &sampler);
 	context->CSSetShader(dyeCS.get(), nullptr, 0);
 	context->Dispatch(kDyeSize / 8, kDyeSize / 8, 1);
-	ID3D11ShaderResourceView* nullResources[3] = {};
+	ID3D11ShaderResourceView* nullResources[2] = {};
 	ID3D11UnorderedAccessView* nullOutput = nullptr;
-	context->CSSetShaderResources(0, 3, nullResources);
+	context->CSSetShaderResources(0, 2, nullResources);
 	context->CSSetUnorderedAccessViews(0, 1, &nullOutput, nullptr);
 
-	const UINT clearDeposits[4]{};
-	context->ClearUnorderedAccessViewUint(dyeDeposits->uav.get(), clearDeposits);
 	dyeCurrent = next;
 	dyeCentre = centre;
 	dyeWaterConstants->Update(float4{ centre.x, centre.y, kDyeExtent, 1.0f });
@@ -1152,10 +1115,8 @@ void ParticleSim::PostPostLoad()
 	stl::detour_thunk<BSShaderAccumulator_RenderEffects>(REL::RelocationID(99940, 106585));
 	stl::write_vfunc<0x1, BGSImpactManager_ProcessCombatImpact>(RE::VTABLE_BGSImpactManager[1]);
 	stl::write_vfunc<0x6, BSWaterShader_SetupGeometry>(RE::VTABLE_BSWaterShader[0]);
-	if (!REL::Module::IsVR()) {
+	if (!REL::Module::IsVR())
 		stl::detour_thunk<BSTempEffectParticle_Spawn>(REL::RelocationID(29219, 30072));
-		effectHookInstalled = true;
-	}
 	logger::info("[ParticleSim] Installed hooks");
 }
 
@@ -1171,14 +1132,12 @@ void ParticleSim::DataLoaded()
 			precisionFound = result == PrecisionInterop::APIResult::OK || result == PrecisionInterop::APIResult::AlreadyRegistered;
 			logger::info("[ParticleSim] Precision post-hit callback {}", precisionFound ? "registered" : "rejected");
 		} else {
-			logger::info("[ParticleSim] Precision.dll found but its API is unavailable; blood uses estimated contact points");
+			logger::info("[ParticleSim] Precision.dll found but its API is unavailable; hits use estimated contact points");
 		}
 	}
 
 	if (auto holder = RE::ScriptEventSourceHolder::GetSingleton())
 		holder->AddEventSink<RE::TESDeathEvent>(DeathEventSink::GetSingleton());
-	dataLoaded = true;
-	UpdateVanillaBlood();
 
 	if (auto manager = RE::BGSFootstepManager::GetSingleton()) {
 		manager->AddEventSink(FootstepEventSink::GetSingleton());
@@ -1371,22 +1330,6 @@ uint32_t ParticleSim::ReserveSlots(uint32_t a_count)
 	return first;
 }
 
-uint32_t ParticleSim::ReserveDecalSlots(uint32_t a_count)
-{
-	if (nextDecalSlot + a_count > kSprayDecals)
-		nextDecalSlot = 0;
-	const uint32_t first = nextDecalSlot;
-	nextDecalSlot += a_count;
-	return first;
-}
-
-uint32_t ParticleSim::ReservePuddleSlot()
-{
-	const uint32_t slot = kSprayDecals + nextPuddleSlot;
-	nextPuddleSlot = (nextPuddleSlot + 1) % kMaxPuddles;
-	return slot;
-}
-
 uint32_t ParticleSim::ReserveLeafSlots(uint32_t a_count)
 {
 	const uint32_t first = nextLeafSlot;
@@ -1535,6 +1478,85 @@ void ParticleSim::BuildAmbientEvents(const RE::NiPoint3& a_cameraPosition, float
 		++emitted;
 		lastLeafTime = simulationTime;
 		debug.ambientThisSecond += count;
+	}
+}
+
+void ParticleSim::BuildDriftEvents(const RE::NiPoint3& a_cameraPosition, float a_deltaTime)
+{
+	auto tes = globals::game::tes;
+	auto camera = RE::Main::WorldRootCamera();
+	auto sky = globals::game::sky;
+	if (settings.SnowDriftIntensity <= 0.0f || !tes || !camera || !sky || Util::IsInterior()) {
+		driftBudget = 0.0f;
+		return;
+	}
+	if (a_deltaTime <= 0.0f)
+		return;
+
+	auto random = [this]() {
+		eventSeed = eventSeed * 1664525u + 1013904223u;
+		return static_cast<float>((eventSeed >> 8) & 0xFFFFu) / 65535.0f;
+	};
+	auto smoothstep = [](float a_edge0, float a_edge1, float a_value) {
+		const float t = std::clamp((a_value - a_edge0) / (a_edge1 - a_edge0), 0.0f, 1.0f);
+		return t * t * (3.0f - 2.0f * t);
+	};
+
+	const float windStrength = std::clamp(sky->windSpeed, 0.0f, 1.0f);
+	debug.driftWind = windStrength;
+	const float windFactor = smoothstep(0.15f, 0.6f, windStrength);
+	if (windFactor <= 0.0f) {
+		driftBudget = 0.0f;
+		return;
+	}
+	const float windAngle = sky->windAngle;
+	const RE::NiPoint3 windDirection{ std::cos(windAngle), std::sin(windAngle), 0.0f };
+	const bool snowing = sky->currentWeather && sky->currentWeather->data.flags.any(RE::TESWeather::WeatherDataFlag::kSnow);
+	const auto& rotate = camera->world.rotate;
+	const float cameraYaw = std::atan2(rotate.entry[1][0], rotate.entry[0][0]);
+	const float farDistance = std::clamp(settings.AmbientDistance * 1.3f, kDriftNear * 2.0f, kDriftFar);
+	const float rangeScale = farDistance / kDriftFar;
+
+	driftBudget = std::min(driftBudget + kDriftProbesPerSecond * settings.SnowDriftIntensity * rangeScale * a_deltaTime, static_cast<float>(kMaxDriftPerFrame) * 1.5f);
+	for (uint32_t emitted = 0; driftBudget >= 1.0f && emitted < kMaxDriftPerFrame && frameEvents.size() < kMaxEventsPerFrame;) {
+		driftBudget -= 1.0f;
+		const float angle = cameraYaw + (random() * 2.0f - 1.0f) * 1.1f;
+		const float distance = kDriftNear + (farDistance - kDriftNear) * std::sqrt(random());
+		RE::NiPoint3 point{ a_cameraPosition.x + std::cos(angle) * distance, a_cameraPosition.y + std::sin(angle) * distance, a_cameraPosition.z };
+		point -= windDirection * std::min(distance * 0.4f, 350.0f);
+
+		float landZ = 0.0f;
+		auto cell = tes->GetLandHeight(point, landZ) && std::isfinite(landZ) ? tes->GetCell(RE::NiPoint3{ point.x, point.y, landZ }) : nullptr;
+		if (!cell || !cell->IsExteriorCell())
+			continue;
+		point.z = landZ;
+		float waterHeight = 0.0f;
+		if (cell->GetWaterHeight(point, waterHeight) && std::isfinite(waterHeight) && waterHeight > landZ)
+			continue;
+
+		const float snow = std::max(GetLeafCover(cell, point, nullptr).snow, snowing ? 0.7f : 0.0f);
+		const auto count = std::min(kDriftSlots, static_cast<uint32_t>(std::lround(static_cast<float>(kDriftSlots) * snow * windFactor * (0.6f + 0.6f * random()))));
+		if (count < 3)
+			continue;
+
+		eventSeed = eventSeed * 1664525u + 1013904223u;
+		SpawnEvent driftEvent{};
+		driftEvent.Position = { point.x, point.y, point.z };
+		driftEvent.FirstSlot = ReserveSlots(count);
+		driftEvent.Forward = { windDirection.x, windDirection.y };
+		driftEvent.Strength = settings.SnowDriftIntensity;
+		driftEvent.Scale = 1.0f;
+		driftEvent.Seed = eventSeed;
+		driftEvent.Flags = kEventFlagDrift;
+		driftEvent.SlotCount = count;
+		float2 slope{ 0.0f, 0.0f };
+		if (GetLandSlope(tes, point, slope)) {
+			driftEvent.LandSlope = slope;
+			driftEvent.LeafEventFlags = kLeafEventLandSlope;
+		}
+		frameEvents.push_back(driftEvent);
+		++emitted;
+		debug.driftThisSecond += count;
 	}
 }
 
@@ -1888,101 +1910,6 @@ void ParticleSim::GatherNearbyActors(const RE::NiPoint3& a_cameraPosition)
 	}
 }
 
-void ParticleSim::BuildBlockers(FrameData& o_data) const
-{
-	uint32_t count = 0;
-	uint32_t boneActors = 0;
-	const bool bloodActive = simulationTime - lastBloodTime < kBoneBlockerWindow;
-	auto addBones = [&](RE::Actor* a_actor, RE::NiAVObject* a_root) {
-		struct Sphere
-		{
-			uint8_t from;
-			uint8_t to;
-			float radius;
-		};
-		static const RE::BSFixedString names[16]{ "NPC Head [Head]", "NPC Spine2 [Spn2]", "NPC Spine [Spn0]", "NPC Pelvis [Pelv]", "NPC L Thigh [LThg]", "NPC L Calf [LClf]", "NPC L Foot [Lft ]", "NPC R Thigh [RThg]",
-			"NPC R Calf [RClf]", "NPC R Foot [Rft ]", "NPC L UpperArm [LUar]", "NPC L Forearm [LLar]", "NPC L Hand [LHnd]", "NPC R UpperArm [RUar]", "NPC R Forearm [RLar]", "NPC R Hand [RHnd]" };
-		static constexpr std::array<Sphere, 24> spheres{ { { 0, 0, 12.0f }, { 1, 1, 17.0f }, { 2, 2, 16.0f }, { 3, 3, 16.0f }, { 4, 4, 11.0f }, { 4, 5, 11.0f }, { 5, 5, 10.0f }, { 5, 6, 9.0f }, { 6, 6, 8.0f }, { 7, 7, 11.0f }, { 7, 8, 11.0f },
-			{ 8, 8, 10.0f }, { 8, 9, 9.0f }, { 9, 9, 8.0f }, { 10, 10, 9.0f }, { 10, 11, 9.0f }, { 11, 11, 8.0f }, { 11, 12, 8.0f }, { 12, 12, 7.0f }, { 13, 13, 9.0f }, { 13, 14, 9.0f }, { 14, 14, 8.0f }, { 14, 15, 8.0f }, { 15, 15, 7.0f } } };
-		if (count + spheres.size() > kMaxBlockers)
-			return false;
-		std::array<RE::NiPoint3, 16> positions{};
-		std::array<bool, 16> found{};
-		uint32_t foundCount = 0;
-		for (size_t i = 0; i < std::size(names); ++i) {
-			found[i] = GetNodePosition(a_root, names[i], positions[i]) && IsFinite(positions[i]);
-			foundCount += found[i] ? 1u : 0u;
-		}
-		if (foundCount < 8)
-			return false;
-		const float height = a_actor->GetHeight();
-		const float scale = std::clamp((std::isfinite(height) && height > 16.0f ? height : 128.0f) / 128.0f, 0.5f, 3.0f);
-		for (const auto& sphere : spheres) {
-			if (!found[sphere.from] || !found[sphere.to])
-				continue;
-			const RE::NiPoint3 centre = (positions[sphere.from] + positions[sphere.to]) * 0.5f;
-			o_data.Blockers[count++] = { centre.x, centre.y, centre.z, -sphere.radius * scale };
-		}
-		return true;
-	};
-	std::array<RE::Actor*, kBoneBlockerActors> boneCandidates{};
-	if (bloodActive) {
-		std::array<float, kBoneBlockerActors> boneDistances;
-		boneDistances.fill(kBoneBlockerReach);
-		auto consider = [&](RE::Actor* a_actor) {
-			if (!a_actor || !a_actor->Is3DLoaded() || a_actor->IsDisabled())
-				return;
-			float distance = a_actor->GetPosition().GetDistance(lastBloodPosition);
-			if (!(distance < boneDistances.back()))
-				return;
-			size_t slot = kBoneBlockerActors - 1;
-			while (slot > 0 && distance < boneDistances[slot - 1]) {
-				boneDistances[slot] = boneDistances[slot - 1];
-				boneCandidates[slot] = boneCandidates[slot - 1];
-				--slot;
-			}
-			boneDistances[slot] = distance;
-			boneCandidates[slot] = a_actor;
-		};
-		consider(globals::game::player);
-		for (const auto& actor : nearbyActors) {
-			if (actor.get() != globals::game::player)
-				consider(actor.get());
-		}
-	}
-	auto add = [&](RE::Actor* a_actor) {
-		if (count >= kMaxBlockers || !a_actor || !a_actor->Is3DLoaded() || a_actor->IsDisabled())
-			return;
-		const auto root = a_actor->Get3D(false);
-		if (!root)
-			return;
-		if (boneActors < kBoneBlockerActors && std::ranges::find(boneCandidates, a_actor) != boneCandidates.end() && addBones(a_actor, root)) {
-			++boneActors;
-			return;
-		}
-		if (a_actor->IsDead()) {
-			const auto& bound = root->worldBound;
-			if (!IsFinite(bound.center) || !std::isfinite(bound.radius) || bound.radius <= 1.0f)
-				return;
-			o_data.Blockers[count++] = { bound.center.x, bound.center.y, bound.center.z, -bound.radius * kBlockerRagdollShrink };
-			return;
-		}
-		const RE::NiPoint3 position = a_actor->GetPosition();
-		const float height = a_actor->GetHeight();
-		const float tall = std::isfinite(height) && height > 16.0f ? height : 128.0f;
-		if (!IsFinite(position))
-			return;
-		o_data.Blockers[count++] = { position.x, position.y, position.z + tall * 0.5f, tall * kBlockerStandingRadius };
-	};
-	if (globals::game::player)
-		add(globals::game::player);
-	for (const auto& actor : nearbyActors) {
-		if (actor.get() != globals::game::player)
-			add(actor.get());
-	}
-	o_data.ForceParams.w = static_cast<float>(count);
-}
-
 void ParticleSim::NoteWeaponHit(const RE::HitData& a_hit)
 {
 	if (!spdlog::should_log(spdlog::level::debug))
@@ -2047,33 +1974,10 @@ void ParticleSim::NoteEffectSpawn(const char* a_modelName, const RE::NiPoint3& a
 	logger::debug("[ParticleSim] Effect mesh '{}' spawned {:.2f} s after a player weapon hit, {:.0f} units from the hit point", a_modelName, seconds, distance);
 }
 
-bool ParticleSim::HandleEffectSpawn(const char* a_modelName, const RE::NiPoint3& a_position, RE::NiAVObject* a_target)
-{
-	if (!a_modelName || !a_modelName[0])
-		return false;
-	{
-		std::scoped_lock lock(bloodModelMutex);
-		if (bloodModels.empty() || !bloodModels.contains(NormalizeModelPath(a_modelName)))
-			return false;
-	}
-	const bool suppress = suppressBloodMeshes.load(std::memory_order_relaxed);
-	if (!loaded || !settings.Enabled || (settings.BloodSprayIntensity <= 0.0f && !globals::features::bloodAndDirt.WantsHits()) || !IsFinite(a_position))
-		return suppress;
-	RE::ActorHandle target;
-	if (const auto owner = a_target ? a_target->GetUserData() : nullptr) {
-		if (const auto actor = owner->As<RE::Actor>())
-			target = actor->GetHandle();
-	}
-	std::scoped_lock lock(hitMutex);
-	if (pendingHits.size() < kMaxPendingHits)
-		pendingHits.push_back({ a_position, {}, {}, target, {}, 0, false, false, true });
-	return suppress;
-}
-
 void ParticleSim::QueueCombatImpact(const RE::HitData& a_hit)
 {
 	NoteWeaponHit(a_hit);
-	if (!loaded || !settings.Enabled || (settings.ForceIntensity <= 0.0f && settings.BloodSprayIntensity <= 0.0f && !globals::features::bloodAndDirt.WantsHits()) || !IsFinite(a_hit.hitPosition))
+	if (!loaded || !settings.Enabled || (settings.ForceIntensity <= 0.0f && !settings.BloodInWater) || !IsFinite(a_hit.hitPosition))
 		return;
 	std::scoped_lock lock(hitMutex);
 	if (pendingHits.size() >= kMaxPendingHits)
@@ -2083,7 +1987,7 @@ void ParticleSim::QueueCombatImpact(const RE::HitData& a_hit)
 
 void ParticleSim::QueuePrecisionHit(const RE::NiPoint3& a_position, const RE::NiPoint3& a_normal, const RE::NiPoint3& a_velocity, const RE::HitData& a_hit)
 {
-	if (!loaded || !settings.Enabled || (settings.ForceIntensity <= 0.0f && settings.BloodSprayIntensity <= 0.0f && !globals::features::bloodAndDirt.WantsHits()) || !IsFinite(a_position) || !a_hit.target)
+	if (!loaded || !settings.Enabled || (settings.ForceIntensity <= 0.0f && !settings.BloodInWater) || !IsFinite(a_position) || !a_hit.target)
 		return;
 	RE::NiPoint3 into{};
 	if (IsFinite(a_velocity) && a_velocity.Length() > 1.0f) {
@@ -2133,51 +2037,8 @@ void ParticleSim::BuildHitEvents(const RE::NiPoint3& a_cameraPosition, float a_d
 	}
 	if (a_deltaTime <= 0.0f) {
 		deferredHits.clear();
-		deferredEffectHits.clear();
 		return;
 	}
-
-	std::erase_if(recentBursts, [this](const RecentBurst& a_burst) { return simulationTime - a_burst.time > 1.0f; });
-	for (const auto& hit : processingHits) {
-		if (!hit.effect)
-			recentBursts.push_back({ hit.position, hit.target, simulationTime, true });
-	}
-	std::vector<PendingHit> effectHits;
-	for (auto& hit : deferredEffectHits) {
-		if (!hit.target) {
-			float nearest = 200.0f;
-			const auto consider = [&](RE::Actor* a_actor) {
-				if (!a_actor || !a_actor->Is3DLoaded() || a_actor->IsDisabled())
-					return;
-				const float distance = GetTorsoPosition(a_actor).GetDistance(hit.position);
-				if (distance < nearest) {
-					nearest = distance;
-					hit.target = a_actor->GetHandle();
-				}
-			};
-			consider(globals::game::player);
-			if (const auto lists = RE::ProcessLists::GetSingleton()) {
-				for (auto& handle : lists->highActorHandles)
-					consider(handle.get().get());
-			}
-		}
-		const bool duplicate = std::ranges::any_of(recentBursts, [&](const RecentBurst& a_burst) {
-			const bool sameTarget = hit.target && a_burst.target == hit.target;
-			const float distance = a_burst.position.GetDistance(hit.position);
-			const float age = simulationTime - a_burst.time;
-			return a_burst.melee ? (age < 0.5f && (sameTarget || distance < 160.0f)) : (age < 0.2f && distance < 48.0f);
-		});
-		if (duplicate)
-			continue;
-		recentBursts.push_back({ hit.position, hit.target, simulationTime, false });
-		effectHits.push_back(hit);
-	}
-	deferredEffectHits.clear();
-	std::erase_if(processingHits, [this](const PendingHit& a_hit) {
-		if (a_hit.effect)
-			deferredEffectHits.push_back(a_hit);
-		return a_hit.effect;
-	});
 
 	const uint32_t frame = globals::state->frameCount;
 	for (const auto& hit : processingHits) {
@@ -2206,7 +2067,6 @@ void ParticleSim::BuildHitEvents(const RE::NiPoint3& a_cameraPosition, float a_d
 			return false;
 		});
 	}
-	processingHits.insert(processingHits.end(), effectHits.begin(), effectHits.end());
 	if (processingHits.empty())
 		return;
 
@@ -2215,19 +2075,14 @@ void ParticleSim::BuildHitEvents(const RE::NiPoint3& a_cameraPosition, float a_d
 	static const RE::BSFixedString rightHandNode{ "NPC R Hand [RHnd]" };
 	static const RE::BSFixedString leftHandNode{ "NPC L Hand [LHnd]" };
 	const auto player = globals::game::player;
-	auto& bloodAndDirt = globals::features::bloodAndDirt;
-	const bool stainsWanted = bloodAndDirt.WantsHits();
-	const float sprayDistanceSquared = settings.MaxDistance * settings.MaxDistance;
-	const float stainDistanceSquared = bloodAndDirt.settings.MaxDistance * bloodAndDirt.settings.MaxDistance;
+	const float maxDistanceSquared = settings.MaxDistance * settings.MaxDistance;
 	for (const auto& hit : processingHits) {
 		const auto target = hit.target.get();
 		if (!target || !target->Is3DLoaded())
 			continue;
 		const auto aggressor = hit.aggressor.get();
 		const RE::NiPoint3 targetPosition = target->GetPosition();
-		const float cameraDistanceSquared = a_cameraPosition.GetSquaredDistance(targetPosition);
-		const bool sprayWanted = (hit.effect || settings.IncludeNPCs || target.get() == player || aggressor.get() == player) && cameraDistanceSquared <= sprayDistanceSquared;
-		if (!sprayWanted && !(stainsWanted && cameraDistanceSquared <= stainDistanceSquared))
+		if (!(settings.IncludeNPCs || target.get() == player || aggressor.get() == player) || a_cameraPosition.GetSquaredDistance(targetPosition) > maxDistanceSquared)
 			continue;
 
 		const auto flags = REX::EnumSet<RE::HitData::Flag, std::uint32_t>(static_cast<RE::HitData::Flag>(hit.flags));
@@ -2263,14 +2118,8 @@ void ParticleSim::BuildHitEvents(const RE::NiPoint3& a_cameraPosition, float a_d
 			continue;
 
 		const bool heavy = flags.any(RE::HitData::Flag::kPowerAttack, RE::HitData::Flag::kBash);
-		if (heavy && sprayWanted)
+		if (heavy)
 			AddForce(position, {}, 110.0f, 450.0f, 0.2f);
-		RE::NiPoint3 direction = hit.direction;
-		if (hit.effect)
-			direction = GetTorsoPosition(target.get()) - position;
-		else if (direction.Length() < 1e-3f)
-			direction = position - attackerPoint;
-		const RE::NiPoint3 aim = Normalized(direction, { 0.0f, 0.0f, -1.0f });
 
 		if (diagnosticTimer >= 1.0f) {
 			diagnosticTimer = 0.0f;
@@ -2278,86 +2127,58 @@ void ParticleSim::BuildHitEvents(const RE::NiPoint3& a_cameraPosition, float a_d
 			const char* raceName = race ? race->GetFormEditorID() : nullptr;
 			const char* materialName = raceMaterial ? raceMaterial->materialName.c_str() : nullptr;
 			debug.lastHit = std::format("target '{}' race '{}' blood material '{}' ({}), {}{}{}", target->GetName() ? target->GetName() : "", raceName ? raceName : "none", materialName ? materialName : "none",
-				raceMaterial ? static_cast<uint32_t>(raceMaterial->materialID) : 0u, bleeds ? "bleeds" : "no blood", blocked ? ", blocked" : "", hit.exact ? ", Precision contact" : hit.effect ? ", from an engine blood effect" : "");
+				raceMaterial ? static_cast<uint32_t>(raceMaterial->materialID) : 0u, bleeds ? "bleeds" : "no blood", blocked ? ", blocked" : "", hit.exact ? ", Precision contact" : "");
 			logger::debug("[ParticleSim] Hit: {}", debug.lastHit);
-		}
-		if (!bleeds)
-			continue;
-
-		if (blood == BloodType::Red && stainsWanted)
-			bloodAndDirt.AddHit(target.get(), aggressor.get(), position, aim, heavy, !hit.source && !hit.effect);
-		if (sprayWanted && settings.BloodSprayIntensity > 0.0f && frameEvents.size() < kMaxEventsPerFrame) {
-			const uint32_t count = std::min(kSlotsPerEvent, static_cast<uint32_t>(std::lround(kBloodDropletsPerHit * settings.BloodSprayIntensity * (heavy ? 1.5f : 1.0f) * EmitterLod(a_cameraPosition, position, settings.MaxDistance))));
-			if (count > 0) {
-				float waterZ = kNoWater;
-				float waterHeight = 0.0f;
-				if (const auto cell = target->GetParentCell(); cell && cell->GetWaterHeight(position, waterHeight) && std::isfinite(waterHeight) && waterHeight > target->GetPositionZ() - 400.0f) {
-					waterZ = waterHeight;
-					if (settings.BloodInWater && waterHeight > target->GetPositionZ() - 150.0f)
-						dyeEndTime = std::max(dyeEndTime, simulationTime + kDyeLifetime);
-				}
-				eventSeed = eventSeed * 1664525u + 1013904223u;
-				SpawnEvent bloodEvent{};
-				bloodEvent.Position = { position.x, position.y, position.z };
-				bloodEvent.FirstSlot = ReserveDecalSlots(count);
-				bloodEvent.Surface = ReserveSlots(count);
-				bloodEvent.Forward = { aim.x, aim.y };
-				bloodEvent.LeafPad = aim.z;
-				bloodEvent.Strength = 1.0f;
-				bloodEvent.Scale = std::clamp(target->GetHeight() / 128.0f, 0.5f, 3.0f);
-				bloodEvent.Seed = eventSeed;
-				bloodEvent.Flags = kEventFlagDecal;
-				bloodEvent.SlotCount = count;
-				bloodEvent.Clearance = 1.0f;
-				bloodEvent.LeafKind = kDecalStyleBlood;
-				bloodEvent.LeafCount = blood == BloodType::Green ? 1u : 0u;
-				bloodEvent.LeafSlot = std::bit_cast<uint32_t>(target->GetPositionZ());
-				bloodEvent.LandSlope = { position.x, position.y };
-				bloodEvent.WaterZ = waterZ;
-				frameEvents.push_back(bloodEvent);
-				lastBloodTime = simulationTime;
-				lastBloodPosition = position;
-				debug.bloodThisSecond += count;
-			}
 		}
 		++debug.hitsThisSecond;
 		if (hit.exact)
 			++debug.exactHitsThisSecond;
+
+		float waterHeight = 0.0f;
+		if (!bleeds || !settings.BloodInWater || dyeLeaks.size() >= kMaxDyeLeaks)
+			continue;
+		const auto cell = target->GetParentCell();
+		if (!cell || !cell->GetWaterHeight(position, waterHeight) || !std::isfinite(waterHeight) || waterHeight < target->GetPositionZ() - kDyeWoundReach)
+			continue;
+		const float scale = std::clamp(target->GetHeight() / 128.0f, 0.5f, 3.0f);
+		dyeLeaks.push_back({ { position.x, position.y, waterHeight }, simulationTime, kDyeWoundRadius * (std::isfinite(scale) ? scale : 1.0f), kDyeWoundTime, kDyeWoundRate * (heavy ? 1.5f : 1.0f), blood == BloodType::Green });
+		dyeEndTime = std::max(dyeEndTime, simulationTime + kDyeWoundTime + kDyeLifetime);
+		++debug.woundsInWaterThisSecond;
 	}
 }
 
 void ParticleSim::QueueDeath(RE::ActorHandle a_actor)
 {
-	if (!loaded || !settings.Enabled || !settings.BloodPools || settings.BloodSprayIntensity <= 0.0f)
+	if (!loaded || !settings.Enabled || !settings.BloodInWater)
 		return;
 	std::scoped_lock lock(hitMutex);
-	if (pendingPuddles.size() < kMaxPendingHits)
-		pendingPuddles.push_back({ a_actor, -1.0f });
+	if (pendingDeaths.size() < kMaxPendingHits)
+		pendingDeaths.push_back({ a_actor, -1.0f });
 }
 
-void ParticleSim::BuildPuddleEvents(const RE::NiPoint3& a_cameraPosition, float a_deltaTime)
+void ParticleSim::BuildDeathLeaks(const RE::NiPoint3& a_cameraPosition, float a_deltaTime)
 {
 	{
 		std::scoped_lock lock(hitMutex);
-		for (auto& pending : pendingPuddles) {
-			pending.readyTime = simulationTime + kPuddleDelay;
-			waitingPuddles.push_back(pending);
+		for (auto& pending : pendingDeaths) {
+			pending.readyTime = simulationTime + kDeathLeakDelay;
+			waitingDeaths.push_back(pending);
 		}
-		pendingPuddles.clear();
+		pendingDeaths.clear();
 	}
 	if (a_deltaTime <= 0.0f)
 		return;
 
 	static const RE::BSFixedString bones[]{ "NPC Pelvis [Pelv]", "NPC Spine2 [Spn2]", "NPC Head [Head]", "NPC L Hand [LHnd]", "NPC R Hand [RHnd]", "NPC L Foot [Lft ]", "NPC R Foot [Rft ]" };
 	const float maxDistanceSquared = settings.MaxDistance * settings.MaxDistance;
-	for (auto it = waitingPuddles.begin(); it != waitingPuddles.end();) {
+	for (auto it = waitingDeaths.begin(); it != waitingDeaths.end();) {
 		if (simulationTime < it->readyTime) {
 			++it;
 			continue;
 		}
 		const auto actor = it->actor.get();
-		it = waitingPuddles.erase(it);
-		if (!actor || !actor->Is3DLoaded() || !actor->IsDead() || frameEvents.size() >= kMaxEventsPerFrame)
+		it = waitingDeaths.erase(it);
+		if (!settings.BloodInWater || dyeLeaks.size() >= kMaxDyeLeaks || !actor || !actor->Is3DLoaded() || !actor->IsDead())
 			continue;
 		const BloodType blood = ClassifyBlood(actor.get(), settings.UndeadBleed);
 		if (blood == BloodType::None)
@@ -2375,119 +2196,15 @@ void ParticleSim::BuildPuddleEvents(const RE::NiPoint3& a_cameraPosition, float 
 				lowest = std::min(lowest, bonePosition.z);
 		}
 		if (lowest < std::numeric_limits<float>::max())
-			groundZ = lowest - kPuddleBoneClearance;
+			groundZ = lowest - kDeathBoneClearance;
 		float waterHeight = 0.0f;
-		if (const auto cell = actor->GetParentCell(); cell && cell->GetWaterHeight(torso, waterHeight) && std::isfinite(waterHeight) && waterHeight > groundZ) {
-			if (settings.BloodInWater && dyeLeaks.size() < 8) {
-				const float height = actor->GetHeight();
-				dyeLeaks.push_back({ torso, simulationTime, kDyeLeakRadius * std::clamp((std::isfinite(height) && height > 16.0f ? height : 128.0f) / 128.0f, 0.5f, 3.0f), blood == BloodType::Green });
-				dyeEndTime = std::max(dyeEndTime, simulationTime + kDyeLeakTime + kDyeLifetime);
-			}
+		const auto cell = actor->GetParentCell();
+		if (!cell || !cell->GetWaterHeight(torso, waterHeight) || !std::isfinite(waterHeight) || waterHeight <= groundZ)
 			continue;
-		}
-
 		const float height = actor->GetHeight();
-		const float scale = std::clamp((std::isfinite(height) && height > 16.0f ? height : 128.0f) / 128.0f, 0.5f, 3.0f);
-		eventSeed = eventSeed * 1664525u + 1013904223u;
-		const float pick = static_cast<float>((eventSeed >> 8) & 0xFFFFu) / 65535.0f;
-		const float lifetime = std::max(settings.BloodStainTime * 2.0f, kPuddleMinLifetime);
-
-		SpawnEvent puddleEvent{};
-		puddleEvent.Position = { torso.x, torso.y, groundZ };
-		puddleEvent.FirstSlot = ReservePuddleSlot();
-		if (const auto tes = globals::game::tes) {
-			float landZ = 0.0f;
-			float2 slope{ 0.0f, 0.0f };
-			const RE::NiPoint3 ground{ torso.x, torso.y, groundZ };
-			if (tes->GetLandHeight(ground, landZ) && std::isfinite(landZ) && std::abs(landZ - groundZ) < 16.0f && GetLandSlope(tes, ground, slope))
-				puddleEvent.LandSlope = slope;
-		}
-		puddleEvent.Strength = lifetime;
-		puddleEvent.Scale = (kPuddleMinSize + (kPuddleMaxSize - kPuddleMinSize) * pick) * scale;
-		puddleEvent.Seed = eventSeed;
-		puddleEvent.Flags = kEventFlagDecal;
-		puddleEvent.SlotCount = 1;
-		puddleEvent.LeafKind = kDecalStylePuddle;
-		puddleEvent.LeafCount = blood == BloodType::Green ? 1u : 0u;
-		frameEvents.push_back(puddleEvent);
-		puddleEndTime = std::max(puddleEndTime, simulationTime + lifetime);
+		dyeLeaks.push_back({ torso, simulationTime, kDyeLeakRadius * std::clamp((std::isfinite(height) && height > 16.0f ? height : 128.0f) / 128.0f, 0.5f, 3.0f), kDyeLeakTime, kDyeLeakRate, blood == BloodType::Green });
+		dyeEndTime = std::max(dyeEndTime, simulationTime + kDyeLeakTime + kDyeLifetime);
 	}
-}
-
-void ParticleSim::BuildBloodModels()
-{
-	bloodModelsBuilt = true;
-	const auto dataHandler = RE::TESDataHandler::GetSingleton();
-	if (!dataHandler || !effectHookInstalled)
-		return;
-	std::unordered_set<std::string> flesh;
-	std::unordered_set<std::string> other;
-	for (const auto set : dataHandler->GetFormArray<RE::BGSImpactDataSet>()) {
-		if (!set)
-			continue;
-		for (const auto& [material, impact] : set->impactMap) {
-			if (!material || !impact || impact->model.empty())
-				continue;
-			(ClassifyHitBody(material) == HitBody::Flesh ? flesh : other).insert(NormalizeModelPath(impact->model.c_str()));
-		}
-	}
-	std::erase_if(flesh, [&other](const std::string& a_model) { return other.contains(a_model); });
-	logger::info("[ParticleSim] Blood effect meshes: {} are used only by flesh impacts and now drive this feature's blood", flesh.size());
-	uint32_t listed = 0;
-	for (const auto& model : flesh) {
-		if (listed++ < 12)
-			logger::info("[ParticleSim]   blood mesh '{}'", model);
-	}
-	std::scoped_lock lock(bloodModelMutex);
-	bloodModels = std::move(flesh);
-}
-
-void ParticleSim::UpdateVanillaBlood()
-{
-	vanillaBloodUpdateQueued = false;
-	if (!bloodModelsBuilt)
-		BuildBloodModels();
-	const bool hide = WantsVanillaBloodHidden();
-	if (hide == vanillaBloodHidden)
-		return;
-	vanillaBloodHidden = hide;
-	suppressBloodMeshes.store(hide, std::memory_order_relaxed);
-
-	if (!hide) {
-		for (auto& silenced : silencedImpacts) {
-			silenced.impact->model = silenced.model;
-			silenced.impact->decalTextureSet = silenced.decal;
-			silenced.impact->decalTextureSet2 = silenced.decal2;
-			silenced.impact->data.flags = silenced.flags;
-		}
-		logger::info("[ParticleSim] Vanilla blood restored on {} impact records", silencedImpacts.size());
-		silencedImpacts.clear();
-		return;
-	}
-
-	const auto dataHandler = RE::TESDataHandler::GetSingleton();
-	if (!dataHandler)
-		return;
-	uint32_t blanked = 0;
-	for (const auto set : dataHandler->GetFormArray<RE::BGSImpactDataSet>()) {
-		if (!set)
-			continue;
-		for (const auto& [material, impact] : set->impactMap) {
-			if (!material || !impact || ClassifyHitBody(material) != HitBody::Flesh)
-				continue;
-			if (std::ranges::any_of(silencedImpacts, [impact](const SilencedImpact& a_entry) { return a_entry.impact == impact; }))
-				continue;
-			silencedImpacts.push_back({ impact, impact->model, impact->decalTextureSet, impact->decalTextureSet2, impact->data.flags });
-			if (!impact->model.empty() && !bloodModels.contains(NormalizeModelPath(impact->model.c_str()))) {
-				impact->model = "";
-				++blanked;
-			}
-			impact->decalTextureSet = nullptr;
-			impact->decalTextureSet2 = nullptr;
-			impact->data.flags.set(RE::BGSImpactData::IMPACT_DATA_DATA::Flag::kNoDecalData);
-		}
-	}
-	logger::info("[ParticleSim] Vanilla blood hidden: {} flesh impact records lose their decals, {} of them also lose a mesh they share with other surfaces, the rest have their mesh replaced when it spawns", silencedImpacts.size(), blanked);
 }
 
 void ParticleSim::BuildLifeEvents(const RE::NiPoint3& a_cameraPosition, float a_deltaTime)
@@ -2709,7 +2426,6 @@ ParticleSim::FrameData ParticleSim::BuildFrameData(float a_deltaTime, uint32_t a
 		data.Movers[i * 2 + 1] = { mover.velocity.x, mover.velocity.y, mover.velocity.z, mover.height };
 	}
 	data.FireflyParams = { settings.FireflyBrightness, 0.0f, 0.0f, 0.0f };
-	BuildBlockers(data);
 
 	if (settings.ForceIntensity > 0.0f && !forces.empty()) {
 		std::array<const ForceField*, kMaxForceSources> nearest{};
@@ -2730,8 +2446,6 @@ ParticleSim::FrameData ParticleSim::BuildFrameData(float a_deltaTime, uint32_t a
 		}
 		data.ForceParams.x = static_cast<float>(count);
 	}
-	data.ForceParams.y = settings.BloodStainTime;
-	data.ForceParams.z = static_cast<float>(kMaxDecals);
 
 	if (auto sky = globals::game::sky; sky && !(data.FrameFlags & kFrameFlagInterior)) {
 		const float windSpeed = std::clamp(sky->windSpeed, 0.0f, 1.0f) * 60.0f;
@@ -2806,12 +2520,14 @@ void ParticleSim::Render(RE::BSShaderAccumulator* a_accumulator)
 		debug.hitsThisSecond = 0;
 		debug.exactHitsLastSecond = debug.exactHitsThisSecond;
 		debug.exactHitsThisSecond = 0;
-		debug.bloodLastSecond = debug.bloodThisSecond;
-		debug.bloodThisSecond = 0;
+		debug.woundsInWaterLastSecond = debug.woundsInWaterThisSecond;
+		debug.woundsInWaterThisSecond = 0;
 		debug.pollenLastSecond = debug.pollenThisSecond;
 		debug.pollenThisSecond = 0;
 		debug.gnatsLastSecond = debug.gnatsThisSecond;
 		debug.gnatsThisSecond = 0;
+		debug.driftLastSecond = debug.driftThisSecond;
+		debug.driftThisSecond = 0;
 		debug.secondTimer = 0.0f;
 	}
 
@@ -2825,9 +2541,10 @@ void ParticleSim::Render(RE::BSShaderAccumulator* a_accumulator)
 	GatherNearbyActors(cameraPosition);
 	BuildEvents(cameraPosition);
 	BuildHitEvents(cameraPosition, deltaTime);
-	BuildPuddleEvents(cameraPosition, deltaTime);
+	BuildDeathLeaks(cameraPosition, deltaTime);
 	BuildWadeEvents(cameraPosition, deltaTime);
 	BuildBreathEvents(cameraPosition, deltaTime);
+	BuildDriftEvents(cameraPosition, deltaTime);
 	BuildAmbientEvents(cameraPosition, deltaTime);
 	BuildFireflyEvents(cameraPosition, deltaTime);
 	BuildLifeEvents(cameraPosition, deltaTime);
@@ -2841,8 +2558,7 @@ void ParticleSim::Render(RE::BSShaderAccumulator* a_accumulator)
 	else
 		movers.clear();
 
-	const bool bloodAlive = (simulationTime - lastBloodTime) < settings.BloodStainTime * 1.25f + 3.0f || simulationTime < puddleEndTime + 1.0f;
-	const bool active = !frameEvents.empty() || leavesAlive || bloodAlive || simulationTime < dyeEndTime || (simulationTime - lastSpawnTime) < kMaxParticleLifetime * std::max(settings.Lifetime, 0.1f) + 0.5f;
+	const bool active = !frameEvents.empty() || leavesAlive || simulationTime < dyeEndTime || (simulationTime - lastSpawnTime) < kMaxParticleLifetime * std::max(settings.Lifetime, 0.1f) + 0.5f;
 	if (active || clear)
 		Dispatch(deltaTime, clear);
 	nearbyActors.clear();
@@ -2900,8 +2616,6 @@ void ParticleSim::Dispatch(float a_deltaTime, bool a_clear)
 	}
 	const bool dye = PrepareWaterDye();
 	auto frameData = BuildFrameData(a_deltaTime, eventCount);
-	if (dye)
-		frameData.DyeField = { dyeCentre.x, dyeCentre.y, kDyeExtent / static_cast<float>(kDyeSize), 0.0f };
 	frameData.RenderHeight = resolution.y;
 	if (surface.blanket) {
 		frameData.FrameFlags |= kFrameFlagBlanket;
@@ -2933,7 +2647,6 @@ void ParticleSim::Dispatch(float a_deltaTime, bool a_clear)
 	ID3D11Buffer* sharedBuffers[2] = { globals::state->sharedDataCB->CB(), globals::state->featureDataCB->CB() };
 	ID3D11SamplerState* sampler = linearSampler.get();
 	ID3D11UnorderedAccessView* particleUAV = particleBuffer->uav.get();
-	ID3D11UnorderedAccessView* depositUAV = dye ? dyeDeposits->uav.get() : nullptr;
 
 	context->CSSetConstantBuffers(0, 1, &frameBuffer);
 	context->CSSetConstantBuffers(5, 2, sharedBuffers);
@@ -2960,16 +2673,15 @@ void ParticleSim::Dispatch(float a_deltaTime, bool a_clear)
 		context->CSSetShaderResources(0, kCSResourceSlots, nullResources);
 	}
 
-	ID3D11ShaderResourceView* simulateResources[2] = { sceneDepth, skylighting.loaded && skylighting.texZenithOcclusion ? skylighting.texZenithOcclusion->srv.get() : nullptr };
-	context->CSSetShaderResources(0, 2, simulateResources);
-	context->CSSetUnorderedAccessViews(1, 1, &depositUAV, nullptr);
+	ID3D11ShaderResourceView* zenithOcclusion = skylighting.loaded && skylighting.texZenithOcclusion ? skylighting.texZenithOcclusion->srv.get() : nullptr;
+	context->CSSetShaderResources(1, 1, &zenithOcclusion);
 	context->CSSetShader(simulate, nullptr, 0);
 	context->Dispatch(kMaxBuffered / 64, 1, 1);
-	ID3D11ShaderResourceView* nullSimulateResources[2] = {};
-	context->CSSetShaderResources(0, 2, nullSimulateResources);
+	ID3D11ShaderResourceView* nullSimulateResource = nullptr;
+	context->CSSetShaderResources(1, 1, &nullSimulateResource);
 
-	ID3D11UnorderedAccessView* nullUAVs[2] = {};
-	context->CSSetUnorderedAccessViews(0, 2, nullUAVs, nullptr);
+	ID3D11UnorderedAccessView* nullUAV = nullptr;
+	context->CSSetUnorderedAccessViews(0, 1, &nullUAV, nullptr);
 	if (dye && a_deltaTime > 0.0f)
 		UpdateWaterDye(a_deltaTime);
 
@@ -3031,6 +2743,10 @@ void ParticleSim::DrawSettings()
 		if (auto _tt = Util::HoverTooltipWrapper())
 			ImGui::TextWrapped("%s", T(TKEY("breath_intensity_tooltip"), "Visible breath outdoors in snowy weather, on snow and above the Snow Cover snow line. Undead, daedra, automatons and vampires don't breathe. 0 turns it off."));
 
+		ImGui::SliderFloat(T(TKEY("snow_drift_intensity"), "Blowing Snow"), &settings.SnowDriftIntensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("snow_drift_intensity_tooltip"), "Faint wisps of snow carried low over snowy ground by the wind, and over any ground while it snows. Calm weather has none. 0 turns it off."));
+
 		ImGui::BeginDisabled(!globals::features::snowCover.loaded);
 		ImGui::Checkbox(T(TKEY("use_snow_cover"), "Snow Cover Kicks Up Snow"), &settings.UseSnowCover);
 		ImGui::EndDisabled();
@@ -3083,24 +2799,12 @@ void ParticleSim::DrawSettings()
 	}
 
 	if (ImGui::TreeNodeEx(T(TKEY("combat"), "Combat"), ImGuiTreeNodeFlags_DefaultOpen)) {
-		ImGui::SliderFloat(T(TKEY("blood_spray_intensity"), "Blood Spray"), &settings.BloodSprayIntensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::TextWrapped("%s", T(TKEY("blood_spray_intensity_tooltip"), "Blood sprays from flesh hits and splats where it lands: on the ground, on walls and on anything else in view, or spreads into water. With Precision installed it comes from where the weapon actually touched. 0 turns it off; Blood and Dirt still stains the characters."));
-		ImGui::SliderFloat(T(TKEY("blood_stain_time"), "Blood Stain Time"), &settings.BloodStainTime, 10.0f, 600.0f, "%.0f s", ImGuiSliderFlags_AlwaysClamp);
-		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::TextWrapped("%s", T(TKEY("blood_stain_time_tooltip"), "How long blood splats stay on the ground and walls before fading. They start wet and glossy and dry darker within a minute."));
-		ImGui::Checkbox(T(TKEY("blood_pools"), "Blood Pools"), &settings.BloodPools);
-		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::TextWrapped("%s", T(TKEY("blood_pools_tooltip"), "A pool of blood spreads under a body a few seconds after it dies and stays about twice as long as the splats. Spiders and chaurus leave green pools."));
 		ImGui::Checkbox(T(TKEY("blood_in_water"), "Blood Dyes Water"), &settings.BloodInWater);
 		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::TextWrapped("%s", T(TKEY("blood_in_water_tooltip"), "Blood that lands in water, and a body that dies in it, colours the water. The colour spreads, drifts with the current where the water flows, and fades within a minute or two. Off shows a small floating patch per drop instead."));
+			ImGui::TextWrapped("%s", T(TKEY("blood_in_water_tooltip"), "A wound struck on someone standing in water, and a body that dies in it, colours the water. The colour spreads, drifts with the current where the water flows, and fades within a minute or two. Spiders and chaurus bleed green."));
 		ImGui::Checkbox(T(TKEY("undead_bleed"), "Undead Bleed"), &settings.UndeadBleed);
 		if (auto _tt = Util::HoverTooltipWrapper())
 			ImGui::TextWrapped("%s", T(TKEY("undead_bleed_tooltip"), "Draugr and other undead creatures bleed when struck. Skeletons, ghosts and dwarven machines never do; vampires always do."));
-		ImGui::Checkbox(T(TKEY("hide_vanilla_blood"), "Hide Vanilla Blood"), &settings.HideVanillaBlood);
-		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::TextWrapped("%s", T(TKEY("hide_vanilla_blood_tooltip"), "Removes the game's own blood spray and blood decals from hits on flesh so only this feature's blood shows. Hit sounds are kept. Turn it off if another blood mod should draw the blood."));
 		ImGui::SliderFloat(T(TKEY("force_intensity"), "Blast Waves"), &settings.ForceIntensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		if (auto _tt = Util::HoverTooltipWrapper())
 			ImGui::TextWrapped("%s", T(TKEY("force_intensity_tooltip"), "Power attacks and shield bashes push the leaves, dust and insects around them, and blow landed leaves off the ground. 0 turns it off."));
@@ -3122,18 +2826,6 @@ void ParticleSim::DrawSettings()
 		ImGui::SliderFloat(T(TKEY("lifetime"), "Lifetime"), &settings.Lifetime, 0.25f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		ImGui::SliderFloat(T(TKEY("opacity"), "Opacity"), &settings.Opacity, 0.0f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		ImGui::TreePop();
-	}
-
-	QueueVanillaBloodUpdate();
-}
-
-void ParticleSim::QueueVanillaBloodUpdate()
-{
-	if (!dataLoaded || vanillaBloodUpdateQueued || WantsVanillaBloodHidden() == vanillaBloodHidden)
-		return;
-	if (const auto tasks = SKSE::GetTaskInterface()) {
-		vanillaBloodUpdateQueued = true;
-		tasks->AddTask([] { globals::features::particleSim.UpdateVanillaBlood(); });
 	}
 }
 
@@ -3177,10 +2869,11 @@ void ParticleSim::DrawDebugSection()
 	ImGui::Text("%s: %s", T(TKEY("player_texture"), "Player ground texture"), debug.lastPlayerTexture.empty() ? "-" : debug.lastPlayerTexture.c_str());
 	ImGui::Text("%s: %u", T(TKEY("movers"), "Actors stirring leaves"), static_cast<uint32_t>(movers.size()));
 	ImGui::Text("%s: %s", T(TKEY("last_hit"), "Last hit"), debug.lastHit.empty() ? "-" : debug.lastHit.c_str());
-	ImGui::Text(T(TKEY("hit_status"), "Hits drawing blood per second: %u, active blast waves: %u"), debug.hitsLastSecond, debug.activeForces);
-	ImGui::Text(T(TKEY("blood_status"), "Blood droplets per second: %u"), debug.bloodLastSecond);
+	ImGui::Text(T(TKEY("hit_status"), "Hits per second: %u, active blast waves: %u"), debug.hitsLastSecond, debug.activeForces);
+	ImGui::Text(T(TKEY("water_blood_status"), "Wounds dyeing water per second: %u, water dye active: %s"), debug.woundsInWaterLastSecond, dyeActive ? T(TKEY("water_dye_on"), "yes") : T(TKEY("water_dye_off"), "no"));
 	ImGui::Text(T(TKEY("precision_status"), "Precision contact points: %s, exact hits per second: %u"), precisionFound ? T(TKEY("precision_active"), "in use") : T(TKEY("precision_missing"), "not found"), debug.exactHitsLastSecond);
 	ImGui::Text(T(TKEY("life_status"), "Pollen per second: %u, gnats per second: %u (daylight %.2f)"), debug.pollenLastSecond, debug.gnatsLastSecond, debug.daylight);
+	ImGui::Text(T(TKEY("drift_status"), "Blowing snow per second: %u (wind %.2f)"), debug.driftLastSecond, debug.driftWind);
 	ImGui::Text("%s: %llu", T(TKEY("rendered_frames"), "Rendered frames"), debug.renderedFrames);
 }
 
@@ -3197,6 +2890,7 @@ void ParticleSim::LoadSettings(json& o_json)
 	sanitize(settings.SplashIntensity, defaults.SplashIntensity, 0.0f, 3.0f);
 	sanitize(settings.WadeIntensity, defaults.WadeIntensity, 0.0f, 3.0f);
 	sanitize(settings.BreathIntensity, defaults.BreathIntensity, 0.0f, 3.0f);
+	sanitize(settings.SnowDriftIntensity, defaults.SnowDriftIntensity, 0.0f, 3.0f);
 	sanitize(settings.LeafIntensity, defaults.LeafIntensity, 0.0f, 3.0f);
 	sanitize(settings.LeafSize, defaults.LeafSize, 0.5f, 2.0f);
 	sanitize(settings.LeafGroundTime, defaults.LeafGroundTime, 2.0f, 30.0f);
@@ -3205,8 +2899,6 @@ void ParticleSim::LoadSettings(json& o_json)
 	sanitize(settings.AmbientDistance, defaults.AmbientDistance, 200.0f, 3000.0f);
 	sanitize(settings.FireflyIntensity, defaults.FireflyIntensity, 0.0f, 3.0f);
 	sanitize(settings.FireflyBrightness, defaults.FireflyBrightness, 0.1f, 4.0f);
-	sanitize(settings.BloodSprayIntensity, defaults.BloodSprayIntensity, 0.0f, 3.0f);
-	sanitize(settings.BloodStainTime, defaults.BloodStainTime, 10.0f, 600.0f);
 	sanitize(settings.ForceIntensity, defaults.ForceIntensity, 0.0f, 3.0f);
 	sanitize(settings.PollenIntensity, defaults.PollenIntensity, 0.0f, 3.0f);
 	sanitize(settings.InsectIntensity, defaults.InsectIntensity, 0.0f, 3.0f);
@@ -3215,7 +2907,6 @@ void ParticleSim::LoadSettings(json& o_json)
 	sanitize(settings.Opacity, defaults.Opacity, 0.0f, 2.0f);
 	if (settings.SurfaceOverride > static_cast<uint>(Surface::Count))
 		settings.SurfaceOverride = 0;
-	QueueVanillaBloodUpdate();
 }
 
 void ParticleSim::SaveSettings(json& o_json)
@@ -3227,7 +2918,6 @@ void ParticleSim::RestoreDefaultSettings()
 {
 	settings = {};
 	clearRequested = true;
-	QueueVanillaBloodUpdate();
 }
 
 #undef I18N_KEY_PREFIX

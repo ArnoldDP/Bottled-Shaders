@@ -1,4 +1,3 @@
-#include "Common/BRDF.hlsli"
 #include "Common/ColorManagement.hlsli"
 #include "Common/FrameBuffer.hlsli"
 #include "Common/Math.hlsli"
@@ -82,11 +81,9 @@ struct PS_INPUT
 	float ViewDepth : TEXCOORD4;
 	float2 SphereCoord : TEXCOORD5;
 	nointerpolation float3 Normal : NORMAL0;
-	nointerpolation float4 DecalCenter : TEXCOORD6;
-	nointerpolation float3 DecalAxis : TEXCOORD7;
 };
 
-float3 GetPointLighting(float3 positionWS, float2 screenPosition, float3 surfaceNormal, bool surface)
+float3 GetPointLighting(float3 positionWS, float2 screenPosition)
 {
 	float3 lighting = 0.0;
 #if defined(LIGHT_LIMIT_FIX)
@@ -109,8 +106,7 @@ float3 GetPointLighting(float3 positionWS, float2 screenPosition, float3 surface
 			float attenuation = LightLimitFix::GetAttenuation(lightDistance, light);
 			[branch] if (attenuation > 1e-5 && localShadow)
 				attenuation *= LightLimitFix::GetLocalShadowWithLightFade(LinearSampler, light.localShadowIndex, positionWS, FrameBuffer::CameraPosAdjust.xyz, lightDirection, false, noise);
-			float response = surface ? saturate(dot(surfaceNormal, lightDirection)) * Color::BRDFScale : 0.5 * Color::EffectLightingScale;
-			lighting += Color::PointLight(light.color.xyz) * attenuation * light.fade * response;
+			lighting += Color::PointLight(light.color.xyz) * attenuation * light.fade * 0.5 * Color::EffectLightingScale;
 		}
 	}
 #endif
@@ -336,7 +332,7 @@ float4 ShadeLeaf(PS_INPUT input, float aaWidth)
 #endif
 
 	float2 screenUV = FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(input.Position.xy * FrameBuffer::DynamicResolutionParams2.xy * SharedData::BufferDim.zw);
-	float shadow = ShadowMaskTexture.SampleLevel(LinearSampler, screenUV, 0).x;
+	float shadow = ShadowSampling::HasDirectionalShadows() ? ShadowMaskTexture.SampleLevel(LinearSampler, screenUV, 0).x : 1.0;
 	shadow *= ShadowSampling::GetWorldShadow(positionWS, FrameBuffer::CameraPosAdjust.xyz);
 
 #if defined(EXP_HEIGHT_FOG)
@@ -364,7 +360,7 @@ float4 ShadeLeaf(PS_INPUT input, float aaWidth)
 	}
 	float3 transmitted = albedo * saturate(albedo * 2.2);
 
-	float3 color = albedo * (ambient + directional * shadow * diffuse + GetPointLighting(positionWS, input.Position.xy, normal, false)) + transmitted * directional * shadow * transmission;
+	float3 color = albedo * (ambient + directional * shadow * diffuse + GetPointLighting(positionWS, input.Position.xy)) + transmitted * directional * shadow * transmission;
 	float sheen = pow(saturate(dot(reflect(viewDirection, normal), lightDirection)), 24.0) * 0.05;
 	float backGlow = pow(saturate(dot(viewDirection, lightDirection)), 6.0) * seedFibre * (1.0 - seedBody);
 	float3 highlight = directional * shadow * (sheen + wingGlint * 0.8 + backGlow);
@@ -372,214 +368,9 @@ float4 ShadeLeaf(PS_INPUT input, float aaWidth)
 	return Finish(input, color, highlight, alpha, coverage);
 }
 
-float BloodSmoothMin(float a, float b, float k)
-{
-	float h = saturate(0.5 + 0.5 * (b - a) / k);
-	return lerp(b, a, h) - k * h * (1.0 - h);
-}
-
-float BloodDrop(float distance, float radius, float edge, inout float thickness)
-{
-	float drop = saturate((radius - distance) / edge);
-	thickness = max(thickness, drop * (0.35 + 0.5 * sqrt(saturate(1.0 - distance / radius))));
-	return drop;
-}
-
-float BloodStain(float2 uv, float seed, float elongation, bool running, float edge, out float thickness)
-{
-	uint id = asuint(seed);
-	float x = uv.x * elongation + (elongation - 1.0);
-	float y = uv.y;
-	float stretch = 1.0 + 0.35 * (elongation - 1.0);
-	float2 stainPoint = float2(x, y);
-	float2 bodyPoint = float2(x / stretch, y);
-	float spread = length(bodyPoint);
-	bodyPoint += 0.045 * float2(Random::perlinNoise(float3(bodyPoint * 2.2, seed * 41.0)), Random::perlinNoise(float3(bodyPoint * 2.2, seed * 41.0 + 9.0)));
-
-	float bodyDistance = 1e3;
-	[unroll] for (uint i = 0; i < 3; i++)
-	{
-		float h0 = ParticleSim::Hash(id, 20u + i * 3u);
-		float h1 = ParticleSim::Hash(id, 21u + i * 3u);
-		float h2 = ParticleSim::Hash(id, 22u + i * 3u);
-		float s, c;
-		sincos(h0 * Math::TAU, s, c);
-		float2 centre = float2(c, s) * (i == 0 ? 0.0 : lerp(0.12, 0.28, h1));
-		float radius = i == 0 ? lerp(0.2, 0.3, h2) : lerp(0.1, 0.2, h2);
-		bodyDistance = BloodSmoothMin(bodyDistance, length(bodyPoint - centre) - radius, 0.1);
-	}
-	float cover = saturate(-bodyDistance / edge);
-	thickness = cover * (0.4 + 0.6 * sqrt(saturate(-bodyDistance / 0.22)));
-
-	[unroll] for (uint j = 0; j < 9; j++)
-	{
-		float h0 = ParticleSim::Hash(id, 40u + j * 4u);
-		float h1 = ParticleSim::Hash(id, 41u + j * 4u);
-		float h2 = ParticleSim::Hash(id, 42u + j * 4u);
-		float h3 = ParticleSim::Hash(id, 43u + j * 4u);
-		float s, c;
-		sincos(h0 * Math::TAU, s, c);
-		float reach = lerp(0.42, 0.88, h1);
-		float2 centre = float2(c * reach * (c > 0.0 ? stretch : 1.0) + (elongation - 1.0) * h3 * 1.2, s * reach);
-		cover = max(cover, BloodDrop(length(stainPoint - centre), lerp(0.02, 0.09, h2 * h2), edge, thickness));
-	}
-
-	if (running) {
-		float reach = 2.0 * elongation - 1.15;
-		float along = saturate((x - 0.2) / max(reach - 0.2, 1e-3));
-		float wobble = Random::perlinNoise(float3(x * 0.9, 0.0, seed * 23.0)) * 0.1 * along;
-		float width = lerp(0.2, 0.13, along) * (0.85 + 0.3 * Random::perlinNoise(float3(x * 1.3, 0.0, seed * 7.0)));
-		float run = saturate((width - abs(y - wobble)) / edge) * step(0.2, x) * step(x, reach);
-		float bead = saturate((0.2 - length(float2(x - (reach - 0.06), y - Random::perlinNoise(float3(reach * 0.9, 0.0, seed * 23.0)) * 0.1))) / edge);
-		cover = max(cover, max(run, bead));
-		thickness = max(thickness, max(run * 0.55, bead * 0.9));
-	} else if (elongation > 1.12) {
-		float reach = 2.0 * elongation - 1.15;
-		[unroll] for (uint k = 0; k < 5; k++)
-		{
-			float travel = (float(k) + ParticleSim::Hash(id, 80u + k * 2u)) / 5.0;
-			float2 centre = float2(lerp(0.45, reach, travel), (ParticleSim::Hash(id, 81u + k * 2u) - 0.5) * 0.12);
-			cover = max(cover, BloodDrop(length(float2((x - centre.x) / 1.9, y - centre.y)), lerp(0.12, 0.035, travel), edge, thickness));
-		}
-	}
-
-	float2 grid = stainPoint * 6.0;
-	float2 cell = floor(grid);
-	uint cellId = id + (uint)(int)(cell.x + 64.0) * 73856093u + (uint)(int)(cell.y + 64.0) * 19349663u;
-	float chance = 0.85 * (1.0 - smoothstep(0.3, 0.98, spread));
-	float2 jitter = float2(ParticleSim::Hash(cellId, 2u), ParticleSim::Hash(cellId, 3u)) - 0.5;
-	float speckSize = ParticleSim::Hash(cellId, 4u);
-	float speck = saturate((lerp(0.1, 0.3, speckSize * speckSize) - length(frac(grid) - 0.5 - jitter * 0.4)) / (edge * 6.0)) * step(ParticleSim::Hash(cellId, 1u), chance);
-	cover = max(cover, speck * 0.9);
-	thickness = max(thickness, speck * 0.3);
-
-	float border = 1.0 - smoothstep(0.92, 1.0, max(abs(uv.x), abs(uv.y)));
-	thickness = saturate(thickness) * border;
-	return cover * border;
-}
-
-float BloodPuddle(float2 uv, float seed, float reveal, float edge, out float thickness)
-{
-	uint id = asuint(seed);
-	float2 spot = uv + 0.07 * float2(Random::perlinNoise(float3(uv * 1.6, seed * 31.0)), Random::perlinNoise(float3(uv * 1.6, seed * 31.0 + 7.0)));
-	float distance = length(spot) - 0.36;
-	[unroll] for (uint i = 0; i < 5; i++)
-	{
-		float h0 = ParticleSim::Hash(id, 60u + i * 3u);
-		float h1 = ParticleSim::Hash(id, 61u + i * 3u);
-		float h2 = ParticleSim::Hash(id, 62u + i * 3u);
-		float s, c;
-		sincos(h0 * Math::TAU, s, c);
-		distance = BloodSmoothMin(distance, length(spot - float2(c, s) * lerp(0.25, 0.5, h1)) - lerp(0.14, 0.3, h2), 0.14);
-	}
-	distance += (1.0 - reveal) * 0.75;
-	float cover = saturate(-distance / edge) * (1.0 - smoothstep(0.92, 1.0, max(abs(uv.x), abs(uv.y))));
-	thickness = cover * (0.55 + 0.45 * saturate(-distance / 0.12));
-	return cover;
-}
-
-static const float BloodF0 = 0.025;
-
-float4 ShadeBlood(PS_INPUT input, float2 uvWidth)
-{
-	bool stuck = (input.Type & ParticleSim::FlagBloodStuck) != 0;
-	bool pool = (input.Type & ParticleSim::FlagBloodPool) != 0;
-	bool puddle = (input.Type & ParticleSim::FlagBloodPuddle) != 0;
-	bool green = (input.Type & ParticleSim::FlagBloodGreen) != 0;
-	float sceneDepth = SharedData::GetScreenDepth(SceneDepth.Load(int3(input.Position.xy, 0)));
-	float3 planeNormal = normalize(input.Normal);
-	float3 scenePoint = input.WorldPosition * (sceneDepth / max(input.ViewDepth, 1e-3));
-	float3 decalLocal = scenePoint - input.DecalCenter.xyz;
-	float elongation = puddle ? 1.0 : max(input.SphereCoord.x, 1.0);
-	float2 planar = float2(dot(decalLocal, input.DecalAxis), dot(decalLocal, cross(planeNormal, input.DecalAxis))) / max(input.DecalCenter.w, 1e-3);
-	float2 decalUV = float2((planar.x - (elongation - 1.0)) / elongation, planar.y);
-	float2 decalWidth = min(fwidth(decalUV), 0.25);
-
-	float2 uv = stuck ? decalUV : input.TexCoord;
-	float radius = length(uv);
-	if (!stuck && radius >= 1.0)
-		discard;
-
-	float coverage;
-	float surfaceFit = 1.0;
-	float thickness = 0.0;
-	if (stuck) {
-		if (max(abs(uv.x), abs(uv.y)) >= 1.0)
-			discard;
-		float height = dot(decalLocal, planeNormal);
-		surfaceFit = smoothstep(puddle ? -16.0 : -7.0, puddle ? -12.0 : -4.5, height) * (1.0 - smoothstep(2.5, 4.0, height));
-		if (surfaceFit <= 0.0)
-			discard;
-		float edge = max(0.02, max(decalWidth.x * elongation, decalWidth.y) * 1.2);
-		if (puddle)
-			coverage = BloodPuddle(uv, input.Seed, input.SphereCoord.x, edge, thickness) * surfaceFit;
-		else
-			coverage = BloodStain(uv, input.Seed, elongation, input.SphereCoord.y > 0.5, edge, thickness) * surfaceFit;
-	} else if (pool) {
-		float cloud = 0.6 + 0.4 * Random::perlinNoise(float3(uv * 1.8, input.Seed * 29.0));
-		coverage = pow(saturate(1.0 - radius), 1.5) * cloud * saturate((sceneDepth - input.ViewDepth) / 4.0);
-	} else {
-		coverage = saturate((1.0 - radius * radius) * 2.5) * saturate((sceneDepth - input.ViewDepth) / 2.0);
-	}
-	float alpha = saturate(coverage * input.Color.a * (stuck ? lerp(puddle ? 0.8 : 0.62, 0.96, thickness) : 1.0));
-	if (alpha <= 0.002)
-		discard;
-
-	float3 positionWS = stuck ? scenePoint : input.WorldPosition;
-	float3 viewDirection = normalize(positionWS);
-	float3 lightDirection = SharedData::DirLightDirection.xyz;
-	float3 directional = GetSunlight(positionWS);
-	float2 screenUV = FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(input.Position.xy * FrameBuffer::DynamicResolutionParams2.xy * SharedData::BufferDim.zw);
-	float shadow = ShadowMaskTexture.SampleLevel(LinearSampler, screenUV, 0).x * ShadowSampling::GetWorldShadow(positionWS, FrameBuffer::CameraPosAdjust.xyz);
-
-	float3 surfaceNormal = planeNormal;
-	float3 ambient = GetSkyAmbient(positionWS, stuck ? surfaceNormal : float3(0.0, 0.0, 1.0));
-
-#if defined(EFFECTS11)
-	if (!stuck && SharedData::enbSettings.EnableParticle) {
-		directional *= SharedData::enbSettings.ParticleLightingInfluence;
-		ambient *= SharedData::enbSettings.ParticleAmbientInfluence;
-	}
-#endif
-#if defined(EXP_HEIGHT_FOG)
-	if (SharedData::exponentialHeightFogSettings.enabled)
-		directional *= ExponentialHeightFog::GetSunlightFogAttenuation(positionWS, FrameBuffer::CameraPosAdjust.xyz);
-#endif
-
-	float wet = saturate(input.Softness);
-	float3 positionDdx = ddx(positionWS);
-	float3 positionDdy = ddy(positionWS);
-	float3 crossX = cross(positionDdy, surfaceNormal);
-	float3 crossY = cross(surfaceNormal, positionDdx);
-	float determinant = dot(positionDdx, crossX);
-	float3 relief = (ddx(thickness) * crossX + ddy(thickness) * crossY) * (sign(determinant) / max(abs(determinant), 1e-8));
-	float3 normal = normalize(surfaceNormal - relief * 0.15 * wet);
-
-	float3 albedo = input.Color.rgb;
-	if (stuck) {
-		float3 thin = lerp(Color::Albedo(ColorManagement::DiffuseToWorking(green ? float3(0.09, 0.11, 0.03) : float3(0.11, 0.02, 0.013))), Color::Albedo(ColorManagement::DiffuseToWorking(green ? float3(0.11, 0.16, 0.02) : float3(0.15, 0.006, 0.006))), wet);
-		float3 deep = lerp(Color::Albedo(ColorManagement::DiffuseToWorking(green ? float3(0.06, 0.08, 0.015) : float3(0.075, 0.008, 0.006))), Color::Albedo(ColorManagement::DiffuseToWorking(green ? float3(0.075, 0.105, 0.015) : float3(0.1, 0.002, 0.002))), wet);
-		albedo = lerp(thin, deep, thickness) * lerp(0.85, 1.1, frac(input.Seed * 7.1));
-	}
-	float diffuse = saturate(dot(normal, lightDirection)) * 0.85 + 0.15;
-	float3 color = albedo * (ambient + directional * shadow * diffuse + GetPointLighting(positionWS, input.Position.xy, normal, stuck));
-	float3 toView = -viewDirection;
-	float3 halfVector = normalize(lightDirection + toView);
-	float NdotL = saturate(dot(normal, lightDirection));
-	float NdotV = saturate(abs(dot(normal, toView)) + 1e-4);
-	float roughness = stuck ? lerp(0.5, puddle ? 0.14 : 0.2, wet) : 0.3;
-	float layer = stuck ? saturate(0.4 + 0.6 * thickness) : 0.3;
-	float specular = BRDF::D_GGX(roughness, saturate(dot(normal, halfVector))) * BRDF::Vis_SmithJointApprox(roughness, NdotV, NdotL) * BRDF::F_Schlick(BloodF0.xxx, saturate(dot(toView, halfVector))).x * NdotL * layer;
-	float3 sheen = ambient * BRDF::F_Schlick(BloodF0.xxx, NdotV).x * (stuck ? wet * thickness * 0.5 : 0.0);
-	return Finish(input, color, directional * shadow * specular + sheen, alpha, coverage);
-}
-
 float4 main(PS_INPUT input) : SV_Target
 {
 	float2 uvWidth = fwidth(input.TexCoord);
-	if ((input.Type & 0xFFu) == ParticleSim::TypeBlood)
-		return ShadeBlood(input, uvWidth);
-
 	if ((input.Type & 0xFFu) == ParticleSim::TypeLeaf)
 		return ShadeLeaf(input, max(max(uvWidth.x, uvWidth.y), 1e-3));
 
@@ -599,6 +390,11 @@ float4 main(PS_INPUT input) : SV_Target
 		shape = saturate((edge - sqrt(radiusSquared)) * (snowy ? 3.5 : 6.0));
 	} else if (type == ParticleSim::TypeDroplet) {
 		shape = saturate((1.0 - radiusSquared) * 2.5);
+	} else if (type == ParticleSim::TypeSnow && (input.Type & ParticleSim::FlagDrift)) {
+		float streaks = Random::perlinNoise(float3(uv.x * 3.2, uv.y * 0.8, input.Seed * 17.0));
+		float clumps = Random::perlinNoise(float3(uv * 1.4, input.Seed * 29.0 + 5.0));
+		float falloff = 1.0 - radiusSquared;
+		shape = falloff * sqrt(falloff) * saturate(0.45 + streaks * 1.1 + clumps * 0.5);
 	} else {
 		float noise = Random::perlinNoise(float3(uv * 1.7, input.Seed * 17.0)) * 0.5 + 0.5;
 		float falloff = 1.0 - radiusSquared;
@@ -607,6 +403,8 @@ float4 main(PS_INPUT input) : SV_Target
 
 	float sceneDepth = SharedData::GetScreenDepth(SceneDepth.Load(int3(input.Position.xy, 0)));
 	float softness = saturate((sceneDepth - input.ViewDepth) / max(input.Softness, 0.5));
+	if (type == ParticleSim::TypeSnow && (input.Type & ParticleSim::FlagDrift))
+		softness *= 1.0 - smoothstep(300.0, 900.0, sceneDepth - input.ViewDepth);
 	float coverage = saturate(shape * softness);
 	float alpha = saturate(coverage * input.Color.a);
 	if (alpha <= 0.002)
@@ -627,7 +425,7 @@ float4 main(PS_INPUT input) : SV_Target
 #endif
 
 	float2 screenUV = FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(input.Position.xy * FrameBuffer::DynamicResolutionParams2.xy * SharedData::BufferDim.zw);
-	float shadow = ShadowMaskTexture.SampleLevel(LinearSampler, screenUV, 0).x;
+	float shadow = ShadowSampling::HasDirectionalShadows() ? ShadowMaskTexture.SampleLevel(LinearSampler, screenUV, 0).x : 1.0;
 	shadow *= ShadowSampling::GetWorldShadow(positionWS, FrameBuffer::CameraPosAdjust.xyz);
 
 #if defined(EXP_HEIGHT_FOG)
@@ -639,7 +437,7 @@ float4 main(PS_INPUT input) : SV_Target
 	float3 up = FrameBuffer::ViewToWorld(float3(0.0, 1.0, 0.0), false);
 	float3 sphereNormal = normalize(right * input.SphereCoord.x + up * input.SphereCoord.y - viewDirection * sqrt(saturate(1.0 - radiusSquared)));
 
-	float3 pointLighting = GetPointLighting(positionWS, input.Position.xy, sphereNormal, false);
+	float3 pointLighting = GetPointLighting(positionWS, input.Position.xy);
 	float3 color;
 	float3 highlight = 0.0;
 

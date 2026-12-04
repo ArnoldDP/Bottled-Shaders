@@ -51,7 +51,6 @@ struct ScreenshotFeature;
 struct Skin;
 struct SnowCover;
 struct ParticleSim;
-struct BloodAndDirt;
 struct ProceduralLightning;
 struct ProceduralNightSky;
 struct HeatHaze;
@@ -171,7 +170,6 @@ namespace globals
 		extern Skin skin;
 		extern SnowCover snowCover;
 		extern ParticleSim particleSim;
-		extern BloodAndDirt bloodAndDirt;
 		extern ProceduralLightning proceduralLightning;
 		extern ProceduralNightSky proceduralNightSky;
 		extern HeatHaze heatHaze;

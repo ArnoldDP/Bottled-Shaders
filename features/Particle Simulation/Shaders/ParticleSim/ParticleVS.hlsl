@@ -18,8 +18,6 @@ struct VS_OUTPUT
 	float ViewDepth : TEXCOORD4;
 	float2 SphereCoord : TEXCOORD5;
 	nointerpolation float3 Normal : NORMAL0;
-	nointerpolation float4 DecalCenter : TEXCOORD6;
-	nointerpolation float3 DecalAxis : TEXCOORD7;
 };
 
 float4 GetFogParam(float3 positionWS)
@@ -148,95 +146,6 @@ VS_OUTPUT LeafVertex(ParticleSim::Particle particle, uint vertexID, uint instanc
 	return output;
 }
 
-VS_OUTPUT BloodVertex(ParticleSim::Particle particle, uint vertexID, uint instanceID)
-{
-	VS_OUTPUT output = (VS_OUTPUT)0;
-	bool stuck = (particle.Type & ParticleSim::FlagBloodStuck) != 0;
-	bool pool = (particle.Type & ParticleSim::FlagBloodPool) != 0;
-	float seed = ParticleSim::Hash(instanceID, asuint(particle.GroundZ));
-	float2 corner = float2(vertexID & 1u, vertexID >> 1u) * 2.0 - 1.0;
-	float3 center = particle.Position - FrameBuffer::CameraPosAdjust.xyz;
-	float3 viewDirection = normalize(center);
-	float settled = max(particle.Age - particle.Extra.w, 0.0);
-
-	float3 positionWS;
-	float3 normal = -viewDirection;
-	float alpha = 1.0;
-	float wet = 1.0;
-	float3 color = particle.Color;
-	float2 stain = corner;
-	if (stuck || pool) {
-		normal = normalize(particle.Extra.xyz + 1e-5);
-		float3 tangent = normalize(cross(normal, abs(normal.z) < 0.95 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0)));
-		float3 bitangent = cross(normal, tangent);
-		float angle = seed * Math::TAU;
-		float elongation = 1.0;
-		float running = 0.0;
-		if (stuck) {
-			angle = particle.Velocity.y;
-			running = particle.Velocity.z < 0.0 ? 1.0 : 0.0;
-			elongation = running > 0.5 ? lerp(1.0, -particle.Velocity.z, smoothstep(0.3, 9.0, settled)) : max(particle.Velocity.z, 1.0);
-			stain = float2(elongation, running);
-		}
-		float s, c;
-		sincos(angle, s, c);
-		float3 alongAxis = tangent * c + bitangent * s;
-		float3 acrossAxis = cross(normal, alongAxis);
-		bool puddle = stuck && (particle.Type & ParticleSim::FlagBloodPuddle) != 0;
-		float size = puddle ? particle.Growth : (stuck ? lerp(particle.Size * 2.0, particle.Growth, saturate(settled / 0.25)) : particle.Growth * lerp(0.6, 1.8, saturate(settled / 4.0)));
-		positionWS = center + (alongAxis * (corner.x * elongation + (elongation - 1.0)) + acrossAxis * corner.y) * size;
-		alpha = stuck ? 1.0 - smoothstep(particle.Lifetime - particle.Extra.w - 8.0, particle.Lifetime - particle.Extra.w, settled) : 0.35 * (1.0 - smoothstep(0.5, 1.0, saturate(settled / max(particle.Lifetime - particle.Extra.w, 0.1))));
-		wet = stuck ? 1.0 - (puddle ? smoothstep(60.0, 180.0, settled) : smoothstep(5.0, 40.0, settled)) : 1.0;
-		color *= stuck ? lerp(0.55, 1.0, wet) : 0.8;
-		if (puddle) {
-			float spread = 1.0 - saturate(settled / 10.0);
-			stain = float2(1.0 - spread * spread * spread, 0.0);
-		}
-		if (stuck) {
-			float3 right = FrameBuffer::ViewToWorld(float3(1.0, 0.0, 0.0), false);
-			float3 up = FrameBuffer::ViewToWorld(float3(0.0, 1.0, 0.0), false);
-			float3 boundCentre = center + alongAxis * (elongation - 1.0) * size;
-			float footprint = size * (elongation + 0.45) * 1.2;
-			float depthReach = puddle ? 16.0 : 7.0;
-			float boundRadius = sqrt(footprint * footprint + depthReach * depthReach);
-			positionWS = boundCentre + (right * corner.x + up * corner.y) * boundRadius;
-			if (length(boundCentre) < boundRadius * 3.0) {
-				float3 forward = normalize(cross(right, up));
-				if (mul(FrameBuffer::CameraViewProj, float4(forward, 1.0)).w < 0.0)
-					forward = -forward;
-				positionWS = forward * 64.0 + (right * corner.x + up * corner.y) * 256.0;
-			}
-			output.DecalCenter = float4(center, size);
-			output.DecalAxis = alongAxis;
-		}
-	} else {
-		float3 right = FrameBuffer::ViewToWorld(float3(1.0, 0.0, 0.0), false);
-		float3 up = FrameBuffer::ViewToWorld(float3(0.0, 1.0, 0.0), false);
-		float3 offset = (right * corner.x + up * corner.y) * particle.Size;
-		float3 axis = particle.Velocity - dot(particle.Velocity, viewDirection) * viewDirection;
-		float axisLength = length(axis);
-		if (axisLength > 1e-3) {
-			axis /= axisLength;
-			float3 side = normalize(cross(axis, viewDirection));
-			offset = side * corner.x * particle.Size + axis * corner.y * particle.Size * (1.0 + min(axisLength * 0.015, 4.0));
-		}
-		positionWS = center + offset;
-	}
-
-	output.Position = mul(FrameBuffer::CameraViewProj, float4(positionWS, 1.0));
-	output.ViewDepth = output.Position.w;
-	output.TexCoord = corner;
-	output.SphereCoord = stain;
-	output.Color = float4(color, alpha * (stuck ? 1.0 : smoothstep(4.0, 14.0, output.Position.w)) * (1.0 - smoothstep(4000.0, 6000.0, length(center))));
-	output.WorldPosition = positionWS;
-	output.Type = particle.Type;
-	output.Seed = seed;
-	output.Softness = wet;
-	output.Normal = normal;
-	output.FogParam = GetFogParam(positionWS);
-	return output;
-}
-
 VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 {
 	VS_OUTPUT output = (VS_OUTPUT)0;
@@ -249,15 +158,16 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	uint type = particle.Type & 0xFFu;
 	if (type == ParticleSim::TypeLeaf)
 		return LeafVertex(particle, vertexID, instanceID);
-	if (type == ParticleSim::TypeBlood)
-		return BloodVertex(particle, vertexID, instanceID);
 
 	float life = saturate(particle.Age / particle.Lifetime);
 	float eased = 1.0 - (1.0 - life) * (1.0 - life);
 	float size = particle.Size * lerp(1.0, particle.Growth, eased);
 
+	bool drift = type == ParticleSim::TypeSnow && (particle.Type & ParticleSim::FlagDrift) != 0;
 	float fade;
-	if (type == ParticleSim::TypeClod || type == ParticleSim::TypeDroplet)
+	if (drift)
+		fade = smoothstep(0.0, 0.25, life) * (1.0 - smoothstep(0.55, 1.0, life));
+	else if (type == ParticleSim::TypeClod || type == ParticleSim::TypeDroplet)
 		fade = 1.0 - smoothstep(0.7, 1.0, life);
 	else
 		fade = smoothstep(0.0, 0.08, life) * (1.0 - smoothstep(0.3, 1.0, life));
@@ -270,14 +180,14 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 
 	float3 offset = (right * corner.x + up * corner.y) * size;
 	float2 sphereCoord = corner;
-	if (type == ParticleSim::TypeDroplet) {
+	if (type == ParticleSim::TypeDroplet || drift) {
 		float3 viewDirection = normalize(center);
 		float3 axis = particle.Velocity - dot(particle.Velocity, viewDirection) * viewDirection;
 		float axisLength = length(axis);
 		if (axisLength > 1e-3) {
 			axis /= axisLength;
 			float3 side = normalize(cross(axis, viewDirection));
-			float stretch = 1.0 + min(axisLength * 0.015, 5.0);
+			float stretch = drift ? 1.0 + min(axisLength * 0.009, 2.8) : 1.0 + min(axisLength * 0.015, 5.0);
 			offset = side * corner.x * size + axis * corner.y * size * stretch;
 		}
 	} else {
@@ -295,11 +205,11 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	output.ViewDepth = output.Position.w;
 	output.TexCoord = corner;
 	output.SphereCoord = sphereCoord;
-	output.Color = float4(particle.Color, particle.Opacity * fade * smoothstep(8.0, 48.0, output.Position.w));
+	output.Color = float4(particle.Color, particle.Opacity * fade * smoothstep(drift ? 40.0 : 8.0, drift ? 160.0 : 48.0, output.Position.w));
 	output.WorldPosition = positionWS;
 	output.Type = particle.Type;
 	output.Seed = seed;
-	output.Softness = (type == ParticleSim::TypeClod || type == ParticleSim::TypeDroplet) ? max(size, 1.0) : ParticleSim::SoftDistance * max(size / 6.0, 0.5);
+	output.Softness = (type == ParticleSim::TypeClod || type == ParticleSim::TypeDroplet) ? max(size, 1.0) : (drift ? max(size * 1.5, 6.0) : ParticleSim::SoftDistance * max(size / 6.0, 0.5));
 
 	output.FogParam = GetFogParam(positionWS);
 
