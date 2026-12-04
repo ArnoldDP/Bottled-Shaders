@@ -945,6 +945,12 @@ PS_OUTPUT main(PS_INPUT input)
 			baseColor.xyz = pow(max(baseColor.xyz, 0.0), SharedData::enbSettings.LightSpriteCurve) * SharedData::enbSettings.LightSpriteIntensity;
 		fireIntensity = SharedData::enbSettings.FireIntensity;
 	}
+#	elif defined(ENABLE_LL)
+	const bool isFireClass = GetEffectClass() == EffectClass::Fire;
+	if (isFireClass) {
+		baseColor.xyz = pow(fireColor, SharedData::linearLightingSettings.fireEffectCurve) * SharedData::linearLightingSettings.fireEffectMult;
+		fireIntensity = SharedData::linearLightingSettings.fireEffectMult;
+	}
 #	endif
 	const float fireColorPreservation = SharedData::fireColorSettings.ColorPreservation;
 	[branch] if (fireColorPreservation > 0.0 && GetEffectClass() == EffectClass::Fire)
