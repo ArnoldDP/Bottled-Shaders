@@ -355,7 +355,18 @@ namespace SoftBody
 		ID3D11ComputeShader*                           g_cs = nullptr; ID3D11ComputeShader* g_turn = nullptr; ID3D11ComputeShader* g_cage = nullptr; ID3D11ComputeShader* g_coupleA = nullptr; ID3D11ComputeShader* g_coupleB = nullptr; ID3D11ComputeShader* g_settle = nullptr; ID3D11ComputeShader* g_volA = nullptr; ID3D11ComputeShader* g_volB = nullptr; ID3D11ComputeShader* g_pTet = nullptr; ID3D11ComputeShader* g_pPt = nullptr; ID3D11ComputeShader* g_pApply = nullptr; ID3D11ComputeShader* g_pU = nullptr; ID3D11ComputeShader* g_pGas = nullptr; ID3D11ComputeShader* g_swayOut = nullptr; ID3D11ComputeShader* g_skinIn = nullptr; ID3D11ComputeShader* g_smA = nullptr; ID3D11ComputeShader* g_smB = nullptr; ID3D11ComputeShader* g_tetA = nullptr; ID3D11ComputeShader* g_tetB = nullptr; ID3D11ComputeShader* g_gatA = nullptr; ID3D11ComputeShader* g_gatB = nullptr; ID3D11ComputeShader* g_modal = nullptr; ID3D11ComputeShader* g_plainIn = nullptr; ID3D11ComputeShader* g_plainA = nullptr; ID3D11ComputeShader* g_plainB = nullptr; ID3D11ComputeShader* g_plainOut = nullptr; ID3D11ComputeShader* g_fleshA = nullptr; ID3D11ComputeShader* g_fleshB = nullptr; ID3D11ComputeShader* g_selfClear = nullptr; ID3D11ComputeShader* g_selfCount = nullptr; ID3D11ComputeShader* g_selfScan = nullptr; ID3D11ComputeShader* g_selfFill = nullptr; ID3D11ComputeShader* g_selfPush = nullptr; ID3D11ComputeShader* g_selfCopy = nullptr;
 		ID3D11Buffer*                                  g_params = nullptr;
 		ID3D11Buffer*                                  g_sub = nullptr;  // the plain solver's substep constants (b1)
-		ID3D11Buffer*                                  g_dbgCb = nullptr;  // the debug switches (b2, C:/OCM/capture/dbg.txt)
+		ID3D11Buffer*                                  g_dbgCb = nullptr;  // the debug switches (b2, C:/OCM/capture/dbg.txt), then the teardrop's slides
+		struct DbgData
+		{
+			std::uint32_t dbg[4]{};
+			float         slide[4][4]{};  // per slit bone, its slide in skin space
+			std::uint32_t k[4]{ ~0u, ~0u, ~0u, ~0u };  // their palette indices (none: ~0)
+		};
+		DbgData g_dbgData;
+		void WriteDbg(ID3D11DeviceContext* ctx)
+		{
+			if (D3D11_MAPPED_SUBRESOURCE m{}; g_dbgCb && ctx->Map(g_dbgCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m) == S_OK) std::memcpy(m.pData, &g_dbgData, sizeof(g_dbgData)), ctx->Unmap(g_dbgCb, 0);
+		}
 		std::uint32_t                                  g_dbg = 0;          // as last read; see kDbg*
 		constexpr int                                  kSmoothPairs = 12;  // Jacobi sweeps over the skin, in pairs
 
@@ -368,8 +379,8 @@ namespace SoftBody
 			// the plain solver's substep (b1): the fraction of the frame it starts and ends at, which, of how many (0: one step, unbound)
 			"cbuffer Sub : register(b1) { float subA0; float subA1; uint subK; uint subN; };\n"
 			// debug switches (C:/OCM/capture/dbg.txt): 1 = no DQS blend (linear skinning only), 2 = no held vertices (welded and open-edge
-			// ones pinned to their skinning), 4 = no bone swing on the skin, 8 = no self-collision, 32 = no following the body (collide mode), 64 = the body's own formula opening back on (off by default: the body follows the vagina), 256 = no opening by the vagina's bones, 512 = no mouth stretch, 1024 = no grip, 128 = the bones' swing not faded round the genitals; flags.txt 16 = plain skinning, nothing of ours on the skin
-			"cbuffer Dbg : register(b2) { uint dbgW; uint3 dbgPad; };\n"
+			// ones pinned to their skinning), 4 = no bone swing on the skin, 8 = no self-collision, 32 = no following the body (collide mode), 64 = the body's own formula opening back on (off by default: the body follows the vagina), 256 = no opening by the vagina's bones, 512 = no mouth stretch, 1024 = no grip, 2048 = the opening not eased out toward the seam, 128 = the bones' swing not faded round the genitals; flags.txt 16 = plain skinning, nothing of ours on the skin
+			"cbuffer Dbg : register(b2) { uint dbgW; uint3 dbgPad; float4 tearD[4]; uint4 tearK; };\n"
 			"float stepH() { return subN > 1 ? misc.w / subN : misc.w; } bool lastSub() { return subN <= 1 || subK + 1 >= subN; } float subTo() { return subN > 1 ? subA1 : 1; } float subFrom() { return subN > 1 ? subA0 : 0; }\n"
 			"struct Embed { uint4 idx; float3 b; float blend; uint4 idx2; float3 b2; float blend2; };\n"  // near where two parts meet a vertex rides both, weighted (together its softness)
 			"StructuredBuffer<float4> cagePts : register(t3);\n"
@@ -1022,6 +1033,10 @@ namespace SoftBody
 			// collide mode (the vagina, 3BA split): no formula, the shaft a collision in the sweeps, out to 1.12 x its radius + 0.05 (his mesh's
 			// thicker spots), its base end open (it runs on out to his body). Offline (tools/softbody-sim, one capture): flips 1838 vs 1702, lip
 			// vertices inside him 4 vs 8133. The seam is free within a unit of him: 3BA welds the vagina to the body at the opening itself
+			"float rimOf(uint v) { uint fn_; followOf.GetDimensions(fn_); uint n4 = fn_ / 4; return n4 >= count * 2 ? (followOf.Load((n4 - count + v) * 4) & 255) / 255.0 : 1; }\n"
+			// the teardrop's slides this vertex carries by its weights (skin space): taken back out near the seam
+			"float3 slideOf(uint v) { uint o = v * stride; uint2 wh = src.Load2(o + skinAt); float4 w = float4(f16tof32(wh.x), f16tof32(wh.x >> 16), f16tof32(wh.y), f16tof32(wh.y >> 16)); uint ix = src.Load(o + skinAt + 8); float3 d = 0;\n"
+			"	[unroll] for (uint q = 0; q < 4; ++q) { uint b = (ix >> (q * 8)) & 255; [unroll] for (uint j = 0; j < 4; ++j) if (tearK[j] == b) d += w[q] * tearD[j].xyz; } return d; }\n"
 			"uint sibOf(uint v) { uint fn_; followOf.GetDimensions(fn_); return fn_ >= count * 4 ? followOf.Load(v * 4) : 0; }\n"
 			"float3 rowsW(uint v, float3 q) { float4 h = float4(q, 1); return float3(dot(skinD[count * 4 + v], h), dot(skinD[count * 5 + v], h), dot(skinD[count * 6 + v], h)); }\n"
 			"float3 shaftOut(float3 x, float grow, out float gap) { gap = 1e9; float3 best = x; float bd = 1e9; [loop] for (uint k0 = tightAt(), ke; k0 < nc.x; k0 = ke) { ke = chainEnd(k0); [loop] for (uint k = k0; k < ke; ++k) {\n"
@@ -1114,6 +1129,7 @@ namespace SoftBody
 			"	if (nc.w & 0x400000) { g = 0; float gap; shaftOut(rowsW(v, atD(v)), 0.05, gap); uint sg = sibOf(v); for (uint q = 0; q < (sg >> 24); ++q) { uint j = followOf.Load((count + (sg & 0xFFFFFF) + q) * 4); float gj; shaftOut(rowsW(j, atD(j)), 0.05, gj); gap = min(gap, gj); } if (held > 0 && gap < 2.5) { held = 0; g = smoothstep(1.0, 2.5, gap); }\n"
 			"		{ float4 q0, q1, q2; float qa; vskin(v, q0, q1, q2, qa); float3x3 qm = float3x3(q0.xyz, q1.xyz, q2.xyz); float qd = determinant(qm); float3 xw = rowsW(v, atD(v)), mw = 0;\n"
 			"		  if (!(dbgW & 512)) mw += mouthOf(xw, float3(q0.x, q1.x, q2.x)); if (!(dbgW & 1024)) mw += gripOf(xw, float3(q0.y, q1.y, q2.y));\n"
+			"		  float rim = (dbgW & 2048) ? 1 : rimOf(v); mw *= rim; t -= (1 - rim) * slideOf(v);\n"
 			"		  if (abs(qd) > 1e-8) t += mul(mw, float3x3(cross(qm[1], qm[2]), cross(qm[2], qm[0]), cross(qm[0], qm[1]))) / qd; } }  /* debug 512: no mouth stretch, 1024: no grip */\n"
 			"	if ((nc.w & 0x800000) && !(dbgW & 32)) { uint fn_; followOf.GetDimensions(fn_); uint fw = fn_ >= count * 4 ? followOf.Load(v * 4) : 0; if (fw & 0xFFFFF) { uint fo = ((fw & 0xFFFFF) - 1) * ((fw >> 20) & 127); float fs = 1 - (fw >> 27) / 31.0; t = lerp(t, asfloat(followDrawn.Load3(fo)) - asfloat(followBase.Load3(fo)), fs); if (fs >= 0.999) held = 2; } }  /* fs: the follow faded over a few rings into the body: the seam held where the vagina put it, the rings beyond only aimed there and solved with the skin (held too, they stepped against the first free ring) */\n"
 			"	if (fleshOn() && held == 0) { float3 sw = boneSwing(v); if (!(dbgW & 128) && on_ >= count * 3) sw *= 1 - saturate(openC[v * 3 + 2].z); t += sw;  /* the bones' swing kept off the skin round the genitals (the opening's own weight: whole to 2 units from the seam, gone by 5-8): the butt's springs reach in there by weight, and carried unevenly by those weights the swing creased it */ uint mn_, ms_; skinMOut.GetDimensions(mn_, ms_); if (mn_ >= count * 4 && lastSub()) skinMOut[count * 3 + v] = float4(sw, 0); }  /* capture: the bones\' swing, after the skin rows */\n"
@@ -1406,7 +1422,7 @@ namespace SoftBody
 			if (!g_params) a_dev->CreateBuffer(&d, nullptr, &g_params);
 			if (D3D11_BUFFER_DESC sd{ 16, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 }; !g_sub && SUCCEEDED(a_dev->CreateBuffer(&sd, nullptr, &g_sub)))
 				Util::SetResourceName(g_sub, "SoftBodyPhysics::Substep");
-			if (D3D11_BUFFER_DESC sd{ 16, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 }; !g_dbgCb && SUCCEEDED(a_dev->CreateBuffer(&sd, nullptr, &g_dbgCb)))
+			if (D3D11_BUFFER_DESC sd{ sizeof(DbgData), D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 }; !g_dbgCb && SUCCEEDED(a_dev->CreateBuffer(&sd, nullptr, &g_dbgCb)))
 				Util::SetResourceName(g_dbgCb, "SoftBodyPhysics::Debug");
 			ok = ok && g_params && g_sub && g_dbgCb;
 			if (!ok) {
@@ -2672,7 +2688,7 @@ namespace SoftBody
 								// vertex's vagina vertex at a falling share (bits 27-31: 31 - share * 31; the seam itself 0, all of it). Followed
 								// all or nothing, the seam stepped against the body skin beside it (a lip between the thigh and the labia majora)
 								if (s.stride < 128) {
-									constexpr int              kFollowRings = 3;
+									constexpr int              kFollowRings = 8;  // wide enough to carry the outer lips out with the vagina's rim (at 3 they stayed under it)
 									std::vector<int>           hop(body->count, -1);
 									std::vector<std::uint32_t> front;
 									for (std::uint32_t v = 0; v < body->count; ++v)
@@ -2685,7 +2701,7 @@ namespace SoftBody
 										}
 									for (int ring = 1; ring <= kFollowRings && !front.empty(); ++ring) {
 										std::vector<std::uint32_t> next;
-										const float                share = 1.0f - float(ring) / float(kFollowRings + 1);
+										const float                share = 0.5f + 0.5f * std::cos(3.14159265f * float(ring) / float(kFollowRings + 1));  // eased in and out: a straight fall stepped at each ring
 										const std::uint32_t        q = 31u - std::uint32_t(std::lround(share * 31.0f));
 										for (auto v : front)
 											for (auto w : nb[v])
@@ -2716,6 +2732,32 @@ namespace SoftBody
 									for (std::uint32_t q = 0; q < cnt; ++q) tab[vs[q]] = start | (cnt << 24);
 								}
 								tab.insert(tab.end(), list.begin(), list.end());
+								// the rim: the vagina's own opening (its bones' slides, the mouth's stretch, the grip) eased out toward the seam over
+								// kRimRings rings, so its edge stays flush with the body beside it (opened right up to the seam, it lifted over the outer lips)
+								{
+									constexpr int      kRimRings = 4;
+									std::vector<int>   hop(s.count, -1);
+									std::vector<std::uint32_t> front;
+									for (std::uint32_t v = 0; v < s.count; ++v)
+										if (std::bit_cast<std::uint32_t>(op[std::size_t(v) * 3 + 2][3]) & 0xFFFFF) hop[v] = 0, front.push_back(v);
+									std::vector<std::vector<std::uint32_t>> nb(s.count);
+									for (std::size_t t = 0; t + 2 < s.tris.size(); t += 3)
+										for (int a = 0; a < 3; ++a) {
+											const std::uint32_t x = s.tris[t + a], y = s.tris[t + (a + 1) % 3];
+											if (x < s.count && y < s.count) nb[x].push_back(y), nb[y].push_back(x);
+										}
+									for (int ring = 1; ring < kRimRings && !front.empty(); ++ring) {
+										std::vector<std::uint32_t> next;
+										for (auto v : front)
+											for (auto w : nb[v])
+												if (hop[w] < 0) hop[w] = ring, next.push_back(w);
+										front.swap(next);
+									}
+									for (std::uint32_t v = 0; v < s.count; ++v) {
+										const float sh = hop[v] < 0 ? 1.0f : 0.5f - 0.5f * std::cos(3.14159265f * float(hop[v]) / float(kRimRings));
+										tab.push_back(std::uint32_t(std::lround(sh * 255.0f)));
+									}
+								}
 								D3D11_BUFFER_DESC      fd{ static_cast<UINT>(tab.size() * 4), D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
 								D3D11_SUBRESOURCE_DATA init{ tab.data(), 0, 0 };
 								if (SUCCEEDED(Device()->CreateBuffer(&fd, &init, &s.followOf)) && s.followOf) {
@@ -2908,6 +2950,7 @@ namespace SoftBody
 			// the free slides: (bone, axis)
 			static constexpr int kP[10][2]{ { 0, 0 }, { 0, 1 }, { 0, 2 }, { 1, 0 }, { 1, 1 }, { 1, 2 }, { 2, 1 }, { 2, 2 }, { 3, 1 }, { 3, 2 } };
 			auto at = [](RE::NiPoint3& p, int ax) -> float& { return ax == 0 ? p.x : ax == 1 ? p.y : p.z; };
+			int used = 0, inside = 0;
 			if (caps.empty())
 				for (auto& g : T.goal) g = {};
 			else
@@ -2928,6 +2971,7 @@ namespace SoftBody
 							if (dl - r < best) best = dl - r, tgt = q + dv * (r / dl);
 						}
 						if (best >= kReach) continue;
+						++used, inside += best < 0;
 						const float  wt = best < 0 ? 1.0f : kKeep;
 						RE::NiPoint3 d = tgt - x;
 						for (int p = 0; p < 10; ++p) {
@@ -2965,8 +3009,15 @@ namespace SoftBody
 					T.v[j] = (T.v[j] + (T.goal[j] - T.m[j]) * (w * w * h)) * (1.0f / (1.0f + 2 * w * h + w * w * h * h));
 					T.m[j] += T.v[j] * h;
 				}
+			bool bad = false;
 			for (int j = 0; j < 4; ++j)
-				if (!std::isfinite(T.m[j].x + T.m[j].y + T.m[j].z + T.v[j].x + T.v[j].y + T.v[j].z + T.goal[j].x + T.goal[j].y + T.goal[j].z)) T.m[j] = T.v[j] = T.goal[j] = {};
+				if (!std::isfinite(T.m[j].x + T.m[j].y + T.m[j].z + T.v[j].x + T.v[j].y + T.v[j].z + T.goal[j].x + T.goal[j].y + T.goal[j].z)) T.m[j] = T.v[j] = T.goal[j] = {}, bad = true;
+			static std::uint64_t logAt = 0;
+			if (g_frame - logAt >= 120) {
+				logAt = g_frame;
+				logger::info("softbody teardrop: {} shaft capsules ({}..{}), {} vertices fitted ({} inside), dt {:.3f}{}, slides {:.2f} {:.2f} {:.2f} {:.2f}, goals {:.2f} {:.2f} {:.2f} {:.2f}", caps.size(), k0, k1, used / 4, inside / 4, dt, bad ? " RESET" : "",
+					T.m[0].Length(), T.m[1].Length(), T.m[2].Length(), T.m[3].Length(), T.goal[0].Length(), T.goal[1].Length(), T.goal[2].Length(), T.goal[3].Length());
+			}
 		}
 
 		void UploadBones(ID3D11DeviceContext* ctx, const Shape& s, const float* ca = nullptr, const float* cb = nullptr, std::uint32_t k0 = 0, std::uint32_t k1 = 0)
@@ -3056,6 +3107,14 @@ namespace SoftBody
 			// debug 256: the opening by bones off (the slit bones at their pose)
 			const bool tear = !s.tear.rest.empty() && ca && cb && !(g_dbg & 256);
 			if (tear && jdt > 0) TearFit(s, ca, cb, k0, k1, jdt);
+			if (!s.tear.rest.empty()) {
+				for (int j = 0; j < 4; ++j) {
+					const auto d = tear ? s.tear.m[j] : RE::NiPoint3{};
+					g_dbgData.slide[j][0] = d.x, g_dbgData.slide[j][1] = d.y, g_dbgData.slide[j][2] = d.z;
+					g_dbgData.k[j] = tear && s.tear.k[j] >= 0 ? std::uint32_t(s.tear.k[j]) : ~0u;
+				}
+				WriteDbg(ctx);
+			}
 			for (std::size_t k = 0; k < s.palette.size(); ++k, rows += 16) {
 				const auto b = s.palette[k];
 				std::fill(rows, rows + 16, 0.0f);
@@ -4272,10 +4331,8 @@ namespace SoftBody
 					if (std::ifstream f("C:/OCM/capture/dbg.txt"); f) f >> dbg;
 					if (dbg != g_dbg) logger::info("softbody debug switches: {} from f{}", dbg, g_frame);
 					g_dbg = dbg;
-					if (D3D11_MAPPED_SUBRESOURCE m{}; g_dbgCb && ctx->Map(g_dbgCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m) == S_OK) {
-						const std::uint32_t v[4]{ g_dbg, 0, 0, 0 };
-						std::memcpy(m.pData, v, 16), ctx->Unmap(g_dbgCb, 0);
-					}
+					g_dbgData.dbg[0] = g_dbg;
+					WriteDbg(ctx);
 				}
 				plain = g_mode == 4 && SOMBody::Config::Get().plainSkin && s.skinDView && s.ringView;
 				smooth = !plain && g_mode == 4 && s.skinDView && s.cageEmbedView && s.cageWorldView && s.ringView && !(flags & (1024 | 16));
