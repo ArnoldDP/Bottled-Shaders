@@ -39,6 +39,8 @@ struct SoftBodyPhysics : public Feature
 		bool Contact = false;        ///< Hands, limbs and other bodies press the flesh. Unfinished: off by default.
 		int MaxBodies = 4;           ///< Bodies simulated at once: the player first, then nearest.
 		float Range = 1500.0f;       ///< Game units from the camera within which a body is taken up.
+		float BreastWeight = 1.0f;   ///< Against the calibrated tissue; heavier swings slower and further.
+		float BreastDamping = 1.4f;  ///< 1 is the measured ratio (0.2 of critical); higher settles sooner.
 		float ButtWeight = 1.0f;     ///< Against the measured tissue; heavier swings slower and further.
 		float ButtDamping = 1.0f;
 		float BellyWeight = 1.0f;

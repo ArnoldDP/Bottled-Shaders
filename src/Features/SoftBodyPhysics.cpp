@@ -16,6 +16,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	Contact,
 	MaxBodies,
 	Range,
+	BreastWeight,
+	BreastDamping,
 	ButtWeight,
 	ButtDamping,
 	BellyWeight,
@@ -60,6 +62,8 @@ void SoftBodyPhysics::Apply()
 	const auto finite = [](float a_value, float a_fallback) { return std::isfinite(a_value) ? a_value : a_fallback; };
 	settings.MaxBodies = std::clamp(settings.MaxBodies, 1, 8);
 	settings.Range = std::clamp(finite(settings.Range, 1500.0f), 300.0f, 5000.0f);
+	settings.BreastWeight = std::clamp(finite(settings.BreastWeight, 1.0f), 0.25f, 4.0f);
+	settings.BreastDamping = std::clamp(finite(settings.BreastDamping, 1.4f), 0.25f, 4.0f);
 	settings.ButtWeight = std::clamp(finite(settings.ButtWeight, 1.0f), 0.25f, 4.0f);
 	settings.ButtDamping = std::clamp(finite(settings.ButtDamping, 1.0f), 0.25f, 4.0f);
 	settings.BellyWeight = std::clamp(finite(settings.BellyWeight, 1.0f), 0.25f, 4.0f);
@@ -70,6 +74,8 @@ void SoftBodyPhysics::Apply()
 	config.contact = config.contactModes = settings.Contact;
 	config.maxBodies = static_cast<float>(settings.MaxBodies);
 	config.range = settings.Range;
+	config.breastWeight = settings.BreastWeight;
+	config.breastDamping = settings.BreastDamping;
 	config.buttWeight = settings.ButtWeight;
 	config.buttDamping = settings.ButtDamping;
 	config.bellyWeight = settings.BellyWeight;
@@ -148,6 +154,11 @@ void SoftBodyPhysics::DrawSettings()
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("range_tooltip"), "Game units from the camera within which a body is taken up. A body is let go a quarter further out, so it does not flicker at the edge."));
 		}
+		ImGui::SeparatorText(T(TKEY("breasts"), "Breasts"));
+		ImGui::PushID("breasts");
+		changed |= ImGui::SliderFloat(T(TKEY("weight"), "Weight"), &settings.BreastWeight, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		changed |= ImGui::SliderFloat(T(TKEY("damping"), "Damping"), &settings.BreastDamping, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::PopID();
 		ImGui::SeparatorText(T(TKEY("butt"), "Butt"));
 		ImGui::PushID("butt");
 		changed |= ImGui::SliderFloat(T(TKEY("weight"), "Weight"), &settings.ButtWeight, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
@@ -158,7 +169,7 @@ void SoftBodyPhysics::DrawSettings()
 		changed |= ImGui::SliderFloat(T(TKEY("weight"), "Weight"), &settings.BellyWeight, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		changed |= ImGui::SliderFloat(T(TKEY("damping"), "Damping"), &settings.BellyDamping, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		ImGui::PopID();
-		Util::Text::WrappedSecondary("%s", T(TKEY("weight_help"), "Weight and damping are against measured tissue: 1 is as measured. Heavier flesh swings slower and further and sags more. Breasts take theirs from the mesh alone."));
+		Util::Text::WrappedSecondary("%s", T(TKEY("weight_help"), "Weight and damping are against measured tissue: 1 is as measured. Heavier flesh swings slower and further and sags more. Lower weight or higher damping calms the motion."));
 
 		ImGui::SeparatorText(T(TKEY("experimental"), "Experimental"));
 		changed |= ImGui::Checkbox(T(TKEY("contact"), "Hands and bodies press the flesh"), &settings.Contact);

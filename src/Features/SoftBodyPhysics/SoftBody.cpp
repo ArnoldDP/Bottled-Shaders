@@ -219,6 +219,7 @@ namespace SoftBody
 			};
 			std::vector<ModalFrame>    modalFrame;
 			std::uint32_t              modalTick{ 0 };  // StepModes's count of frames
+			std::uint64_t              touchedAt{ 0 };  // the frame something last pressed one of its parts (0: never): the cage's contact passes run a while after
 			std::chrono::steady_clock::time_point modalLogged{};  // this shape's last modal log
 			// modal contact: per cage part, a spread of its skin points (cage points at the surface) skinned on the CPU, so the capsules
 			// touching it push its modes (the whole part moves, swings and rolls off a hand) and not only dent it on the GPU
@@ -1391,7 +1392,10 @@ namespace SoftBody
 		constexpr float kClipDeep = 2.0f;
 		// the furthest a part's skin may go from its place (units): the modes are linear, and pushed further a contact stretched them into
 		// sheets. Past it the part's whole motion is scaled back
-		constexpr float kMaxReachBreast = 10.0f, kMaxReachOther = 5.0f;
+		// how far what presses a part may carry the whole of it by its modes. A part has a few broad modes: pushed far by one
+		// hand they stretch all of it toward the hand (a breast drawn out to a blade, at 10 units). Past this the skin's own dent
+		// on the GPU, vertex by vertex, takes the rest
+		constexpr float kMaxReachBreast = 3.0f, kMaxReachOther = 2.0f;
 		// flesh on flesh (a breast on the other, on the belly; the cheeks together): a point is in the other part's flesh when it's behind that part's
 		// skin point within kFleshSide of it sideways and at most kFleshDepth deep, the two facing each other. Each side takes kFleshShare of the
 		// overlap (the other part takes the rest when it steps)
@@ -1897,9 +1901,17 @@ namespace SoftBody
 				// 1/sqrt(w) as fast, and sags w times as far (its static correction too); exact for a linear part
 				const auto& bone = s.partBone[mp.part];
 				const auto& cfg = SOMBody::Config::Get();
-				const bool  butt = bone.find("Butt") != std::string::npos, belly = bone == "NPC Belly";
-				const float weight = mp.nonlinear ? 1.0f : std::max(butt ? cfg.buttWeight : belly ? cfg.bellyWeight : 1.0f, 0.05f);
-				const float damp = butt ? cfg.buttDamping : belly ? cfg.bellyDamping : 1.0f;
+				const bool  butt = bone.find("Butt") != std::string::npos, belly = bone == "NPC Belly", breast = bone.find("Breast") != std::string::npos;
+				// How much faster each part swings than its linear modes on the solve's cage say. Two things are in it, both measured on one
+				// body: the cage coarsened for a quick solve reads a part softer and heavier than the fine one did (the butt's lowest mode
+				// 4.85 Hz fine, 3.91 coarse; the belly's 3.71 and 2.96), and breast tissue stiffens as it hangs, which the hyperelastic solve
+				// carried (lowest mode about 3.3 Hz where the linear one gives 2.1 fine and 1.29 coarse). A stiffer part on the same mass
+				// has the same mode shapes, each this much faster, and moves this much squared less: exactly what a lighter weight does
+				constexpr float kFirmBreast = 2.55f, kFirmButt = 1.24f, kFirmBelly = 1.25f;
+				const float firm = breast ? kFirmBreast : butt ? kFirmButt : belly ? kFirmBelly : 1.0f;
+				const float asked = breast ? cfg.breastWeight : butt ? cfg.buttWeight : belly ? cfg.bellyWeight : 1.0f;
+				const float weight = mp.nonlinear ? 1.0f : std::max(asked / (firm * firm), 0.01f);
+				const float damp = breast ? cfg.breastDamping : butt ? cfg.buttDamping : belly ? cfg.bellyDamping : 1.0f;
 				// a hyper part's shape with the pose's gravity: the pose's gravity in the skin's axes, eased over 0.1 s (the shapes are where
 				// the flesh settles; the modes carry the swing on the way), then each axis's shape by its share squared (the shares sum to 1;
 				// standing, -z, is the mesh itself)
@@ -1923,6 +1935,7 @@ namespace SoftBody
 					logger::info("modal touch: {} {} {}: {} ({}), {} points, capsules {}/{}/{} listed, {}/{}/{} near, {} flesh, nearest {:.1f} units off, {} in",
 						who, s.name, s.partBone[mp.part], cfg.contactModes ? (fr.fresh ? "fresh" : "on") : "off", g_tdbg.stop, g_tdbg.pts, g_tdbg.lists[0], g_tdbg.lists[1],
 						g_tdbg.lists[2], g_tdbg.reach[0], g_tdbg.reach[1], g_tdbg.reach[2], g_tdbg.flesh, g_tdbg.nearest, g_tdbg.in);
+				if (touched) s.touchedAt = std::max<std::uint64_t>(g_frame, 1);
 				if (!touched) s.modalState[k].Step(mp, zeta, f, dt, wScale);
 				else {
 					// in contact: substeps, each the modes' step and then the contact resolved in them
@@ -3117,6 +3130,9 @@ namespace SoftBody
 			ctx->CopyResource(s.base, s.original);  // morphs written since
 			std::uint32_t flagsNow = 0;
 			bool          smooth = false;
+			// every part of the cage moves by its modes: the springs' points and their material sweeps would be worked out and
+			// then written over, so they are left out (33 of a body's passes); and whether anything presses a part now
+			bool          allModes = false, touching = true;
 			// the game's own frame time: what the animation, and so the bones, advanced by. The wall clock between two draws of a
 			// shape isn't that (it wanders with the frame's load and with which pass draws the shape first), and every velocity
 			// and acceleration measured from the bones over it came out noisy. Paused, it's zero and nothing moves
@@ -3170,6 +3186,10 @@ namespace SoftBody
 				const CapList lists[3]{ { a_caps.n, a_caps.a, a_caps.b, a_set.thinAt, a_set.thinAt + a_set.ownHands }, { a_set.own.n, a_set.own.a, a_set.own.b, 0, 96 },
 					{ a_set.trunk.n, a_set.trunk.a, a_set.trunk.b, 0, 96 } };
 				if (modalOn && rawDt > 0.0f) StepModes(s, root, rawDt, modalPart, lists);
+				allModes = modalOn && !s.partBone.empty() && s.modal.size() >= s.partBone.size();
+				// the cage's contact passes (the part's give, its settling, the volume it lost given back) do nothing with nothing
+				// pressing: they run from a touch until half a second after the last
+				if (allModes) touching = a_caps.n > 0 && s.touchedAt != 0 && g_frame - s.touchedAt < 30;
 				std::memcpy(m.pData, &p, sizeof(p));
 				ctx->Unmap(g_params, 0);
 			}
@@ -3181,10 +3201,12 @@ namespace SoftBody
 			SOMBody::Perf::GpuEnd(ctx, SOMBody::Perf::Gpu::Prep);
 			if (g_mode == 4 && s.cageWorldView && s.cageStateView && s.cageNbrView) {
 				const UINT groups = (s.cagePoints + 63) / 64;
-				ctx->CSSetShader(g_cage, nullptr, 0);  // inertia and the pull to the bone, before the vertices read them
-				ctx->Dispatch(groups, 1, 1);
+				if (!allModes) {
+					ctx->CSSetShader(g_cage, nullptr, 0);  // inertia and the pull to the bone, before the vertices read them
+					ctx->Dispatch(groups, 1, 1);
+				}
 				SOMBody::Perf::GpuEnd(ctx, SOMBody::Perf::Gpu::Inertia);
-				if (s.cageTetView && s.cagePtTetView)
+				if (!allModes && s.cageTetView && s.cagePtTetView)
 					for (int it = 0; it < 8; ++it) {  // the material: 16 Jacobi sweeps, ending in cageWorld
 						if (s.tetCorrView && !(g_flags & 0x1000000u)) {  // flags 0x1000000: the old one-pass sweeps (the same numbers, four times the work)
 							const UINT tg = (s.cageTets + 63) / 64;
@@ -3208,7 +3230,7 @@ namespace SoftBody
 					ctx->Dispatch(groups, 1, 1);
 				}
 				SOMBody::Perf::GpuEnd(ctx, SOMBody::Perf::Gpu::Material);
-				if (s.cageSumsView && s.cageTets) {  // the whole part's give to its contacts
+				if (touching && s.cageSumsView && s.cageTets) {  // the whole part's give to its contacts
 					const UINT zero[4]{};
 					ctx->ClearUnorderedAccessViewUint(s.cageSumsView, zero);
 					ctx->CSSetShader(g_pPt, nullptr, 0);
@@ -3217,10 +3239,12 @@ namespace SoftBody
 					ctx->Dispatch(groups, 1, 1);
 				}
 				SOMBody::Perf::GpuEnd(ctx, SOMBody::Perf::Gpu::Contacts);
-				ctx->CSSetShader(g_settle, nullptr, 0);
-				ctx->Dispatch(groups, 1, 1);
+				if (touching) {
+					ctx->CSSetShader(g_settle, nullptr, 0);
+					ctx->Dispatch(groups, 1, 1);
+				}
 				SOMBody::Perf::GpuEnd(ctx, SOMBody::Perf::Gpu::Settle);
-				if (s.cageSumsView && s.cageGasView && s.cageTets) {  // the pressure, all on the GPU: what volume each part has lost, and how much swelling gives it back
+				if (touching && s.cageSumsView && s.cageGasView && s.cageTets) {  // the pressure, all on the GPU: what volume each part has lost, and how much swelling gives it back
 					ctx->CSSetShader(g_pU, nullptr, 0);
 					ctx->Dispatch(groups, 1, 1);
 					ctx->CSSetShader(g_pTet, nullptr, 0);
@@ -3229,8 +3253,10 @@ namespace SoftBody
 					ctx->Dispatch(1, 1, 1);
 				}
 				SOMBody::Perf::GpuEnd(ctx, SOMBody::Perf::Gpu::Pressure);
-				ctx->CSSetShader(g_swayOut, nullptr, 0);
-				ctx->Dispatch(groups, 1, 1);
+				if (touching) {  // the pressure's swelling put on (the spring bones' swing it also carried is gone)
+					ctx->CSSetShader(g_swayOut, nullptr, 0);
+					ctx->Dispatch(groups, 1, 1);
+				}
 				// diagnostics: how far each part's points moved between readbacks; a pop shows as a large jump in one frame
 				SOMBody::Perf::GpuEnd(ctx, SOMBody::Perf::Gpu::Sway);
 				SOMBody::Perf::Scope zp(SOMBody::Perf::Zone::PopCheck);
@@ -3281,7 +3307,9 @@ namespace SoftBody
 				const UINT vg = (s.count + 63) / 64;
 				ctx->CSSetShader(g_skinIn, nullptr, 0);
 				ctx->Dispatch(vg, 1, 1);
-				for (int it = 0; it < kSmoothPairs; ++it) {
+				// the modes' shapes are smooth as solved: the sweeps are for what a contact dents, half as many without one
+				const int pairs = allModes && !touching ? kSmoothPairs / 2 : kSmoothPairs;
+				for (int it = 0; it < pairs; ++it) {
 					ctx->CSSetShader(g_smA, nullptr, 0);
 					ctx->Dispatch(vg, 1, 1);
 					ctx->CSSetShader(g_smB, nullptr, 0);
