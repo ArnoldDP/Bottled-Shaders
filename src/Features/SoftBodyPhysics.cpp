@@ -42,12 +42,81 @@ std::filesystem::path SOMBody::CacheDir()
 	return dir;
 }
 
-SOMBody::Perf::Scope::Scope(Zone a_zone)
+namespace
 {
+	constexpr auto kZones = static_cast<std::size_t>(SOMBody::Perf::Zone::Count);
+	std::array<std::atomic<long long>, kZones> zoneTicks{};
+	std::array<std::atomic<float>, kZones> zoneMs{};
+}
+
+void SOMBody::Perf::EndFrame()
+{
+	LARGE_INTEGER frequency;
+	QueryPerformanceFrequency(&frequency);
+	for (std::size_t i = 0; i < kZones; ++i) {
+		const float ms = static_cast<float>(zoneTicks[i].exchange(0)) * 1000.0f / static_cast<float>(frequency.QuadPart);
+		const float was = zoneMs[i].load();
+		zoneMs[i].store(was + (ms - was) * 0.03f);
+	}
+}
+
+float SOMBody::Perf::FrameMs(Zone a_zone)
+{
+	return zoneMs[static_cast<std::size_t>(a_zone)].load();
+}
+
+SOMBody::Perf::Scope::Scope(Zone a_zone) :
+	zone(a_zone)
+{
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	start = now.QuadPart;
 	// The profiler times one pass at a time, so only the outermost zone is a pass.
 	if (a_zone == Zone::SoftDraw && globals::profiler) {
-		globals::profiler->BeginPass("SoftBodyPhysics::Update");
+		globals::profiler->BeginPass("SoftBodyPhysics::Gather");
 		timed = true;
+	}
+}
+
+namespace
+{
+	void NextPass(std::string_view a_name)
+	{
+		if (!globals::profiler)
+			return;
+		globals::profiler->EndPass();
+		globals::profiler->BeginPass(a_name);
+	}
+}
+
+void SOMBody::Perf::GpuStart(ID3D11DeviceContext*, const char*)
+{
+	NextPass("SoftBodyPhysics::Step");
+}
+
+void SOMBody::Perf::GpuEnd(ID3D11DeviceContext*, Gpu a_section)
+{
+	switch (a_section) {
+	case Gpu::Prep:
+		NextPass("SoftBodyPhysics::Modes");
+		break;
+	case Gpu::Material:
+		NextPass("SoftBodyPhysics::Contact");
+		break;
+	case Gpu::Diagnostics:
+		NextPass("SoftBodyPhysics::Smooth");
+		break;
+	case Gpu::Smooth:
+		NextPass("SoftBodyPhysics::Place");
+		break;
+	case Gpu::Place:
+		NextPass("SoftBodyPhysics::Normals");
+		break;
+	case Gpu::Turn:
+		NextPass("SoftBodyPhysics::Finish");
+		break;
+	default:
+		break;
 	}
 }
 
@@ -55,6 +124,9 @@ SOMBody::Perf::Scope::~Scope()
 {
 	if (timed)
 		globals::profiler->EndPass();
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	zoneTicks[static_cast<std::size_t>(zone)] += now.QuadPart - start;
 }
 
 void SoftBodyPhysics::Apply()
@@ -126,8 +198,10 @@ void SoftBodyPhysics::GameReset()
 
 void SoftBodyPhysics::Reset()
 {
-	if (installed)
+	if (installed) {
 		SoftBody::OnPresent();
+		SOMBody::Perf::EndFrame();
+	}
 }
 
 #define I18N_KEY_PREFIX "feature.soft_body."
@@ -191,6 +265,20 @@ void SoftBodyPhysics::DrawDebugSection()
 		return;
 	}
 	ImGui::Text(T(TKEY("debug_bodies"), "Bodies held: %d"), SoftBody::BodyCount());
+	{
+		using Zone = SOMBody::Perf::Zone;
+		const float total = SOMBody::Perf::FrameMs(Zone::SoftDraw), capsules = SOMBody::Perf::FrameMs(Zone::Capsules), bones = SOMBody::Perf::FrameMs(Zone::Bones);
+		const float modes = SOMBody::Perf::FrameMs(Zone::Modes), passes = SOMBody::Perf::FrameMs(Zone::Passes), state = SOMBody::Perf::FrameMs(Zone::State);
+		ImGui::SeparatorText(T(TKEY("debug_cpu"), "CPU time a frame, all bodies (ms)"));
+		ImGui::Text(T(TKEY("debug_cpu_update"), "Update: %.3f"), total);
+		ImGui::Text(T(TKEY("debug_cpu_capsules"), "  Gathering what can press them: %.3f"), capsules);
+		ImGui::Text(T(TKEY("debug_cpu_bones"), "  Reading and uploading bones: %.3f"), bones);
+		ImGui::Text(T(TKEY("debug_cpu_modes"), "  Stepping modes, checking what is near: %.3f"), modes);
+		ImGui::Text(T(TKEY("debug_cpu_passes"), "  Issuing compute passes: %.3f"), passes);
+		ImGui::Text(T(TKEY("debug_cpu_state"), "  Reading the game's state to keep: %.3f"), state);
+		ImGui::Text(T(TKEY("debug_cpu_rest"), "  The rest (buffer copies, constants): %.3f"), std::max(total - capsules - bones - modes - passes - state, 0.0f));
+		ImGui::Text(T(TKEY("debug_cpu_present"), "Once-a-frame bookkeeping: %.3f"), SOMBody::Perf::FrameMs(Zone::SoftPresent));
+	}
 	if (const auto building = SoftBody::Progress(); building.count > 0) {
 		const char* stage = building.stage == 0 ? T(TKEY("debug_stage_cage"), "building the cage") : T(TKEY("debug_stage_modes"), "solving the motion");
 		ImGui::Text(T(TKEY("debug_building"), "Preparing %d: %s, %.0f s"), building.count, stage, building.seconds);

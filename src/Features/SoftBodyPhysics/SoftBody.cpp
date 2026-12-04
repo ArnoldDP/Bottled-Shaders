@@ -212,6 +212,9 @@ namespace SoftBody
 				std::vector<RE::NiPoint3>             ptPrev;
 				std::vector<std::array<float, 6>>     capPrev;  // per list, per capsule: a.xyz, b.xyz (list * 96 + index)
 				std::uint32_t                         capN[3]{};
+				// the press on the part as a force on each mode, eased; and how much it is held (0 to 1)
+				float press[Modal::kModes]{};
+				float pressOn{ 0.0f };
 				// flesh on flesh: where this part's skin points ended the last step (with the modes), where they sit at rest (no modes),
 				// their outward ways and how far each moved over the frame, for the shape's other parts to collide with
 				std::uint32_t             surfTick{ 0 };
@@ -219,6 +222,7 @@ namespace SoftBody
 			};
 			std::vector<ModalFrame>    modalFrame;
 			std::uint32_t              modalTick{ 0 };  // StepModes's count of frames
+			std::uint64_t              baseSum{ 0 }, baseAt{ 0 };  // the game's vertices as last copied into base (a checksum of a few), and the frame
 			std::uint64_t              touchedAt{ 0 };  // the frame something last pressed one of its parts (0: never): the cage's contact passes run a while after
 			std::chrono::steady_clock::time_point modalLogged{};  // this shape's last modal log
 			// modal contact: per cage part, a spread of its skin points (cage points at the surface) skinned on the CPU, so the capsules
@@ -887,7 +891,7 @@ namespace SoftBody
 			}
 			++use.users;
 			Drop(s.original);
-			s.original = use.original;
+			s.original = use.original, s.baseAt = 0;  // copied afresh at its next update
 			if (s.original) s.original->AddRef();
 			s.slot = a_slot;
 		}
@@ -1311,6 +1315,9 @@ namespace SoftBody
 		// modal contact (StepModes). The part's skin points this frame, as the GPU will place them before its own push: skinned (linear blend; the
 		// GPU's dual-quaternion share left out), plus what the modes don't carry from frame to frame (the static correction, a hyper part's
 		// gravity shapes). Only the capsules near the part are kept. Returns how many points start the frame inside one
+		// set by Touch: one of the capsules the GPU pushes with too (hands, partners) is near the part. The actor's own arms and
+		// ribs, and the other breast, press only the modes
+		bool g_touchGpu = false;
 		struct Touching
 		{
 			struct Pt
@@ -1322,6 +1329,8 @@ namespace SoftBody
 				float        restIn;  // how deep base already sits in the other parts' flesh (its own pose's overlap: not pushed out)
 				std::uint8_t nc{ 0 };          // the other parts' skin points it can meet this frame (the nearest facing it)
 				std::uint16_t cand[8]{};       // into flesh
+				bool          act{ false };    // near enough to something to be tried against it this frame
+				bool          byFlesh{ false };  // inside the box of the other parts' skin
 			};
 			// a skin point of another of the shape's parts, as an obstacle: its surface there (point, outward way) and its move over the frame
 			struct Flesh
@@ -1400,6 +1409,25 @@ namespace SoftBody
 		// skin point within kFleshSide of it sideways and at most kFleshDepth deep, the two facing each other. Each side takes kFleshShare of the
 		// overlap (the other part takes the rest when it steps)
 		constexpr float kFleshSide = 2.5f, kFleshDepth = 4.0f, kFleshShare = 0.5f;
+		// how near a part's skin counts as touching: as far as its modes may carry it under a press (kMaxReachBreast). At 6 units
+		// every breast was in contact all the time, with its own upper arm and with the other breast, and paid for it every frame
+		constexpr float kTouchNear = 3.0f;
+		// The modes' own contact (Project: what presses a part moves the whole of it by its modes) is off. It was most of the
+		// feature's CPU time with a partner near (1.85 of 2.2 ms a frame, measured) and it jittered and popped: a few broad modes
+		// can't follow a hand. What presses the flesh dents its skin on the GPU, vertex by vertex; Touch still runs, only to tell
+		// the GPU when something is near enough for those passes
+		constexpr bool kModesPush = false;
+		// In its place the press is a force on the modes (Press): each skin point in a capsule pushes out of it in proportion to
+		// its depth, and the modes take the sum as they take gravity. A force only speeds the flesh up or slows it, so nothing
+		// snaps as points come and go; a hand under a breast lifts it, one on its side rolls it, and let go it drops and settles
+		// by its own weight. It doesn't promise the hand ends outside the flesh: what's left is the GPU's dent
+		constexpr bool kModesPress = true;
+		// the press settles with this many parts of a depth taken up by the modes to one left in (2.5: about 70%)
+		constexpr float kPressGain = 2.5f;
+		// a point pushes as if no deeper than this (units): an animation that sinks a hand to the wrist doesn't throw the part
+		constexpr float kPressDeep = 2.5f;
+		// the force eased in and out over this long (s), and how much more a held part is damped (the hand takes its swing)
+		constexpr float kPressTau = 0.04f, kPressDamp = 1.5f;
 		// how deep a point at p sits in the obstacle y (outward n), facing a_pn: < 0 for not in it
 		inline float FleshIn(const RE::NiPoint3& p, const RE::NiPoint3& a_pn, const RE::NiPoint3& y, const RE::NiPoint3& n)
 		{
@@ -1427,8 +1455,21 @@ namespace SoftBody
 			const std::array<float, 3>& a_f, float a_weight, const float (&a_sq)[5], const CapList (&a_lists)[3])
 		{
 			g_touch.pts.clear(), g_touch.caps.clear(), g_touch.capMove.clear(), g_touch.capRest.clear(), g_touch.flesh.clear();
+			g_touchGpu = false;
 			g_tdbg = {};
 			for (int li = 0; li < 3; ++li) g_tdbg.lists[li] = a_lists[li].n;
+			// nothing listed that this part could meet (the butt and belly only meet other actors): no points skinned for it
+			if (!kModesPush) {
+				const bool breastPart = a_mp.part < s.partBone.size() && IsBreast(s.partBone[a_mp.part]);
+				std::uint32_t can = 0;
+				for (int li = 0; li < 3; ++li) {
+					const auto&         L = a_lists[li];
+					const std::uint32_t n = std::min<std::uint32_t>(L.n, 96);
+					const std::uint32_t own = std::min(L.ownTo, n) > L.ownFrom ? std::min(L.ownTo, n) - L.ownFrom : 0;
+					can += breastPart && !(g_flags & kNoOwn) ? n : n - std::min(own, n);
+				}
+				if (!can) { g_tdbg.stop = "nothing listed"; return 0; }
+			}
 			if (g_flags & kNoModalContact) { g_tdbg.stop = "off (flags)"; return 0; }
 			if (a_mp.part >= s.contactPts.size() || s.contactPts[a_mp.part].empty()) { g_tdbg.stop = "no contact points"; return 0; }
 			if (!s.skin->boneWorldTransforms) { g_tdbg.stop = "no bone transforms"; return 0; }
@@ -1449,7 +1490,10 @@ namespace SoftBody
 			};
 			std::vector<std::pair<std::uint8_t, RE::NiTransform>> seen;  // the few bones the part's points ride
 			RE::NiPoint3 lo{ 1e9f, 1e9f, 1e9f }, hi{ -1e9f, -1e9f, -1e9f };
-			for (std::size_t ci = 0; ci < cps.size(); ++ci) {
+			RE::NiPoint3 flo{ 1e9f, 1e9f, 1e9f }, fhi{ -1e9f, -1e9f, -1e9f };  // the other parts' skin that can reach this one
+			// with the modes' own contact off this only tells whether something is near: a third of the points do (about 64 a part), and carry the press
+			const std::size_t every = kModesPush ? 1 : 3;
+			for (std::size_t ci = 0; ci < cps.size(); ci += every) {
 				const auto& c = cps[ci];
 				if ((ci + 1) * Modal::kStride > a_mp.field.size()) continue;  // the field holds the contact points' rows (MakeModes)
 				const RE::NiPoint3 rest{ c.rest[0], c.rest[1], c.rest[2] };
@@ -1487,26 +1531,35 @@ namespace SoftBody
 			// last frame's move (not stepped yet). Each of this part's points' rest depth in them is its own pose's overlap, kept
 			{
 				const RE::NiPoint3 glo = lo - RE::NiPoint3{ 6.0f, 6.0f, 6.0f }, ghi = hi + RE::NiPoint3{ 6.0f, 6.0f, 6.0f };
-				std::vector<RE::NiPoint3> restY, restN;
+				static std::vector<RE::NiPoint3> restY, restN;
+				restY.clear(), restN.clear();
 				const bool breast = a_mp.part < s.partBone.size() && IsBreast(s.partBone[a_mp.part]);
 				for (std::size_t j = 0; j < s.modalFrame.size(); ++j) {
-					if (j == a_k || !breast || (g_flags & kNoFlesh) || j >= s.modal.size() || s.modal[j].part >= s.partBone.size() || !IsBreast(s.partBone[s.modal[j].part])) continue;
+					if (!kModesPush || j == a_k || !breast || (g_flags & kNoFlesh) || j >= s.modal.size() || s.modal[j].part >= s.partBone.size() || !IsBreast(s.partBone[s.modal[j].part])) continue;
 					const auto& o = s.modalFrame[j];
 					const bool  now = o.surfTick == s.modalTick, last = o.surfTick + 1 == s.modalTick;
 					if (!(now || last) || o.surfX.size() != o.surfN.size() || o.surfBase.size() != o.surfX.size() || o.surfMove.size() != o.surfX.size()) continue;
-					for (std::size_t i = 0; i < o.surfX.size(); ++i) {
+					for (std::size_t i = 0; i < o.surfX.size(); i += 2) {  // every other point: each of this part's is tried against all of them
 						const RE::NiPoint3 y = now ? o.surfX[i] : o.surfX[i] + o.surfMove[i];
 						if (y.x < glo.x || y.y < glo.y || y.z < glo.z || y.x > ghi.x || y.y > ghi.y || y.z > ghi.z) continue;
 						g_touch.flesh.push_back({ y, o.surfN[i], o.surfMove[i] });
+						flo = { std::min(flo.x, y.x), std::min(flo.y, y.y), std::min(flo.z, y.z) }, fhi = { std::max(fhi.x, y.x), std::max(fhi.y, y.y), std::max(fhi.z, y.z) };
 						restY.push_back(o.surfBase[i] + (now ? RE::NiPoint3{} : o.surfMove[i])), restN.push_back(o.surfN[i]);
 					}
 				}
-				for (auto& p : g_touch.pts)
+				// only this part's points by the other's skin are tried against it (the side facing the other breast: a quarter of them)
+				flo -= RE::NiPoint3{ 6.0f, 6.0f, 6.0f }, fhi += RE::NiPoint3{ 6.0f, 6.0f, 6.0f };
+				for (auto& p : g_touch.pts) {
+					const auto& x = p.base;
+					p.byFlesh = !(x.x < flo.x || x.y < flo.y || x.z < flo.z || x.x > fhi.x || x.y > fhi.y || x.z > fhi.z);
+					if (!p.byFlesh) continue;
 					for (std::size_t i = 0; i < restY.size(); ++i) p.restIn = std::max(p.restIn, FleshIn(p.base, p.n, restY[i], restN[i]));
+				}
 			}
 			// the capsules that can reach the part (its box grown by how far the modes can carry it, ~6 units)
 			const RE::NiPoint3 mid = (lo + hi) * 0.5f;
 			const float        rad = (hi - lo).Length() * 0.5f + 6.0f;
+			const float        pad = a_mp.part < s.contactPad.size() && !(g_flags & kNoPad) ? s.contactPad[a_mp.part] * a_M.scale : 0.0f;
 			for (int li = 0; li < 3; ++li) {
 				const auto& L = a_lists[li];
 				const auto  n = std::min<std::uint32_t>(L.n, 96);
@@ -1524,6 +1577,26 @@ namespace SoftBody
 					const float        t = std::clamp((mid - a).Dot(ab) / std::max(ab.Dot(ab), 1e-6f), 0.0f, 1.0f);
 					if ((mid - (a + ab * t)).Length() > rad + std::max(std::abs(L.a[c][3]), std::abs(L.b[c][3]))) continue;
 					++g_tdbg.reach[li];
+					if (li == 0 && (mid - (a + ab * t)).Length() <= rad - 6.0f + kTouchNear + std::max(std::abs(L.a[c][3]), std::abs(L.b[c][3]))) g_touchGpu = true;
+					// Only a capsule with a point of the part near it is kept, and only the points near one are tried in the
+					// substeps: every point against every capsule in reach of the part's whole sphere (a partner's fingers, both
+					// arms, the trunk) was most of the contact's cost, measured, and nearly all of it misses
+					{
+						const float ra = std::abs(L.a[c][3]), rb = std::abs(L.b[c][3]), grow = pad + kTouchNear, out = std::max(ra, rb) + grow;
+						if (std::min(a.x, b.x) - out > hi.x || std::max(a.x, b.x) + out < lo.x || std::min(a.y, b.y) - out > hi.y || std::max(a.y, b.y) + out < lo.y ||
+							std::min(a.z, b.z) - out > hi.z || std::max(a.z, b.z) + out < lo.z)
+							continue;
+						const float iab = 1.0f / std::max(ab.Dot(ab), 1e-6f);
+						bool        any = false;
+						for (auto& p : g_touch.pts) {
+							const RE::NiPoint3 d = p.base - a;
+							const float        tr = d.Dot(ab) * iab, tc = std::clamp(tr, 0.0f, 1.0f);
+							if ((L.a[c][3] < 0 && tr < 0) || (L.b[c][3] < 0 && tr > 1)) continue;
+							const float r = ra + (rb - ra) * tc + grow;
+							if ((d - ab * tc).SqrLength() < r * r) p.act = true, any = true;
+						}
+						if (!any) continue;
+					}
 					g_touch.caps.push_back({ a.x, a.y, a.z, L.a[c][3], b.x, b.y, b.z, L.b[c][3] });
 					g_touch.capMove.push_back(mv);
 					g_touch.capRest.push_back(li == 2);
@@ -1532,17 +1605,17 @@ namespace SoftBody
 			}
 			g_tdbg.flesh = std::uint32_t(g_touch.flesh.size());
 			if (g_touch.caps.empty() && g_touch.flesh.empty()) { g_tdbg.stop = "nothing near"; return 0; }
-			const float   pad = a_mp.part < s.contactPad.size() && !(g_flags & kNoPad) ? s.contactPad[a_mp.part] * a_M.scale : 0.0f;
 			std::uint32_t in = 0;
 			// each point's candidates in the other parts' skin: facing it, near enough as the modes carry it (a few units), the nearest 8
 			if (!g_touch.flesh.empty())
 				for (auto& p : g_touch.pts) {
+					if (!p.byFlesh) continue;
 					float dist[8]{};
 					for (std::size_t i = 0; i < g_touch.flesh.size() && i < 65535; ++i) {
 						const auto& f = g_touch.flesh[i];
 						if (p.n.Dot(f.n) > -0.3f) continue;
 						const float d = (p.base - f.y).Length();
-						if (d > kFleshSide + 6.0f) continue;
+						if (d > kFleshSide + kTouchNear) continue;
 						int at = p.nc;
 						if (at == 8) {
 							at = 0;
@@ -1552,15 +1625,10 @@ namespace SoftBody
 						} else ++p.nc;
 						dist[at] = d, p.cand[at] = std::uint16_t(i);
 					}
-					if (p.nc) ++in;
+					if (p.nc) p.act = true;
 				}
-			for (auto& p : g_touch.pts)
-				for (auto& c : g_touch.caps) {
-					const RE::NiPoint3 a{ c[0], c[1], c[2] }, ab = RE::NiPoint3{ c[4], c[5], c[6] } - a;
-					const float        tr = (p.base - a).Dot(ab) / std::max(ab.Dot(ab), 1e-6f), t = std::clamp(tr, 0.0f, 1.0f);
-					if ((c[3] < 0 && tr < 0) || (c[7] < 0 && tr > 1)) continue;
-					if ((p.base - (a + ab * t)).Length() < std::lerp(std::abs(c[3]), std::abs(c[7]), t) + pad + 6.0f) { ++in; break; }  // near enough to touch as its modes carry it (they move it a few units)
-				}
+			for (auto& p : g_touch.pts) in += p.act;
+			if (g_flags & kTrace)  // the log's nearest gap, for the trace only
 			for (auto& p : g_touch.pts)
 				for (auto& c : g_touch.caps) {
 					const RE::NiPoint3 a{ c[0], c[1], c[2] }, ab = RE::NiPoint3{ c[4], c[5], c[6] } - a;
@@ -1571,6 +1639,61 @@ namespace SoftBody
 			g_tdbg.in = in;
 			g_tdbg.stop = in ? "in contact" : "none near enough";
 			return in;
+		}
+
+		// The press on a part as a force on each of its modes (see kModesPress). Each of the part's points in a capsule pushes
+		// out along the capsule's normal by its depth; what that works on each mode is summed. Its size is set by what it should
+		// do, not by a stiffness: scaled so the modes' rest under it carries the pressed skin out kPressGain parts of its depth
+		// for each part left (by the pressed points' own give, 1 / w^2 a mode, so the soft whole-part modes take most of it), and
+		// fading to nothing as the part nears its reach. False when nothing presses
+		bool Press(const Shape& s, const Modal::Part& a_mp, const RE::NiTransform& a_M, const Modal::State& a_st, float a_wScale, float* a_Q)
+		{
+			const auto  rt = a_M.rotate.Transpose();
+			const float pad = a_mp.part < s.contactPad.size() && !(g_flags & kNoPad) ? s.contactPad[a_mp.part] * a_M.scale : 0.0f;
+			const auto  modes = std::min<std::uint32_t>(a_mp.modes, Modal::kModes);
+			float       iw2[Modal::kModes]{}, G[Modal::kModes]{};
+			for (std::uint32_t m = 0; m < modes; ++m)
+				if (const float w = a_mp.w[m] * a_wScale; w > 1e-3f) iw2[m] = 1.0f / (w * w);
+			float sumPen = 0.0f, sumPen2 = 0.0f, sumC = 0.0f, reach = 0.0f;
+			for (const auto& p : g_touch.pts) {
+				const auto*  F = a_mp.field.data() + std::size_t(p.local) * Modal::kStride;
+				RE::NiPoint3 u{};
+				for (std::uint32_t m = 0; m < modes; ++m) u += RE::NiPoint3{ F[m][0], F[m][1], F[m][2] } * a_st.q[m];
+				reach = std::max(reach, u.Length());
+				if (!p.act) continue;
+				const RE::NiPoint3 x = p.base + a_M.rotate * u * a_M.scale;
+				for (std::size_t ci = 0; ci < g_touch.caps.size(); ++ci) {
+					const auto&        cp = g_touch.caps[ci];
+					const RE::NiPoint3 a{ cp[0], cp[1], cp[2] }, ab = RE::NiPoint3{ cp[4], cp[5], cp[6] } - a;
+					const float        iab = 1.0f / std::max(ab.Dot(ab), 1e-6f), tr = (x - a).Dot(ab) * iab, tc = std::clamp(tr, 0.0f, 1.0f);
+					if ((cp[3] < 0 && tr < 0) || (cp[7] < 0 && tr > 1)) continue;
+					const RE::NiPoint3 dv = x - (a + ab * tc);
+					const float        ra = std::abs(cp[3]), rb = std::abs(cp[7]), l = dv.Length(), r = ra + (rb - ra) * tc + (g_touch.capRest[ci] ? 0.0f : pad);
+					if (l >= r || l < 1e-4f) continue;
+					float pen = r - l;
+					if (g_touch.capRest[ci]) {
+						// the actor's own trunk: as deep as the point sits in it at rest is its own shape
+						const float t0 = std::clamp((p.base - a).Dot(ab) * iab, 0.0f, 1.0f);
+						pen -= std::max(ra + (rb - ra) * t0 - (p.base - (a + ab * t0)).Length(), 0.0f);
+						if (pen <= 0.0f) continue;
+					}
+					pen = std::min(pen, kPressDeep);
+					const RE::NiPoint3 n = rt * (dv * (1.0f / l));  // skin axes
+					float              c = 0.0f;
+					for (std::uint32_t m = 0; m < modes; ++m) {
+						const float j = (F[m][0] * n.x + F[m][1] * n.y + F[m][2] * n.z) * a_M.scale;
+						c += j * j * iw2[m], G[m] += pen * j;
+					}
+					sumPen += pen, sumPen2 += pen * pen, sumC += pen * c;
+				}
+			}
+			if (sumPen <= 1e-5f || sumC <= 1e-12f) return false;
+			const float lim = a_mp.part < s.partBone.size() && IsBreast(s.partBone[a_mp.part]) ? kMaxReachBreast : kMaxReachOther;
+			const float give = std::clamp((lim - reach) / (0.3f * lim), 0.0f, 1.0f);
+			// the mean depth (the deep ones leading) over the pressed points' mean give, shared among them
+			const float A = kPressGain * (sumPen2 / sumPen) * give / sumC;
+			for (std::uint32_t m = 0; m < modes; ++m) a_Q[m] = G[m] * A;
+			return true;
 		}
 
 		// one substep's contact, resolved in the modes (position-based, after the step): where the amplitudes have the part's skin points now, each
@@ -1648,6 +1771,7 @@ namespace SoftBody
 				}
 				const RE::NiPoint3 x = p.base + a_M.rotate * u * a_M.scale;
 				reach = std::max(reach, u.Length());
+				if (!p.act) continue;  // nothing near it this frame (Touch)
 				// how far the point moved over this substep (the body's motion spread over the frame's substeps)
 				const RE::NiPoint3 dx = a_M.rotate * (u - u0) * a_M.scale + p.move * inv;
 				// a hit: pen units to carry x out along nw, the obstacle's surface there having moved sm over the frame
@@ -1935,11 +2059,22 @@ namespace SoftBody
 					logger::info("modal touch: {} {} {}: {} ({}), {} points, capsules {}/{}/{} listed, {}/{}/{} near, {} flesh, nearest {:.1f} units off, {} in",
 						who, s.name, s.partBone[mp.part], cfg.contactModes ? (fr.fresh ? "fresh" : "on") : "off", g_tdbg.stop, g_tdbg.pts, g_tdbg.lists[0], g_tdbg.lists[1],
 						g_tdbg.lists[2], g_tdbg.reach[0], g_tdbg.reach[1], g_tdbg.reach[2], g_tdbg.flesh, g_tdbg.nearest, g_tdbg.in);
-				if (touched) s.touchedAt = std::max<std::uint64_t>(g_frame, 1);
-				if (!touched) s.modalState[k].Step(mp, zeta, f, dt, wScale);
+				if (touched && g_touchGpu) s.touchedAt = std::max<std::uint64_t>(g_frame, 1);
+				if (!touched || !kModesPush) {
+					float       want[Modal::kModes]{};
+					const bool  on = kModesPress && touched && Press(s, mp, M, s.modalState[k], wScale, want);
+					const float ease = 1.0f - std::exp(-dt / kPressTau);
+					fr.pressOn += ((on ? 1.0f : 0.0f) - fr.pressOn) * ease;
+					const bool live = on || fr.pressOn > 0.01f;
+					for (std::uint32_t m = 0; m < Modal::kModes; ++m) fr.press[m] = live ? fr.press[m] + (want[m] - fr.press[m]) * ease : 0.0f;
+					if (!live) fr.pressOn = 0.0f;
+					s.modalState[k].Step(mp, zeta * (1.0f + kPressDamp * fr.pressOn), f, dt, wScale, live ? fr.press : nullptr);
+				}
 				else {
 					// in contact: substeps, each the modes' step and then the contact resolved in them
-					const int   sub = std::clamp(int(std::ceil(dt * 240.0f)), 2, 8);
+					// 120 a second (240 before): the reach is short now and each contact takes out only part of its depth a substep,
+					// so half as many hold; each is a step of the modes and a pass over every contact
+					const int   sub = std::clamp(int(std::ceil(dt * 120.0f)), 1, 4);
 					const float h = dt / float(sub);
 					float       most = 0.0f;
 					float q0[Modal::kModes]{};
@@ -1952,7 +2087,7 @@ namespace SoftBody
 					if (log) logger::info("modal: {}: {} of its skin points in contact, {:.2f} units in at most", s.partBone[mp.part], touched, most);
 				}
 				// held within reach (its contact points' displacement by the modes)
-				if (touched && !g_touch.pts.empty()) {
+				if ((kModesPush || kModesPress) && touched && !g_touch.pts.empty()) {
 					auto&       st = s.modalState[k];
 					const float lim = IsBreast(s.partBone[mp.part]) ? kMaxReachBreast : kMaxReachOther;
 					float       reachNow = 0.0f;
@@ -1977,7 +2112,7 @@ namespace SoftBody
 							g_trace.fleshPen, g_trace.push, g_trace.vel, reachNow, sc < 1.0f ? " (eased back)" : "");
 				}
 				// its skin as it ends the step, for the shape's other parts (flesh on flesh)
-				if (cfg.contactModes && !fr.fresh && !g_touch.pts.empty()) {
+				if (kModesPush && cfg.contactModes && !fr.fresh && !g_touch.pts.empty()) {
 					const bool cont = fr.surfTick + 1 == s.modalTick && fr.surfX.size() == g_touch.pts.size();
 					const auto np = g_touch.pts.size();
 					fr.surfBase.resize(np), fr.surfN.resize(np), fr.surfMove.resize(np);
@@ -2256,6 +2391,46 @@ namespace SoftBody
 		std::mutex                     g_cagedLock;
 		std::unordered_set<RE::FormID> g_caged;  // actors whose body has a built cage (asked from the animation threads)
 
+		// A bone of a skeleton by name, remembered. GetObjectByName walks the whole skeleton for each name, and a partner's
+		// hands, limbs and shaft are some sixty names a frame: most of what gathering the capsules cost, measured. Each
+		// skeleton's answers are kept for a second, then looked up again; a bone taken off its skeleton is looked up at once
+		RE::NiAVObject* Bone(RE::NiAVObject* a_root, std::string_view a_name)
+		{
+			if (!a_root) return nullptr;
+			struct Hash
+			{
+				using is_transparent = void;
+				std::size_t operator()(std::string_view v) const { return std::hash<std::string_view>{}(v); }
+			};
+			struct Known
+			{
+				RE::NiPointer<RE::NiAVObject>                                                           root;
+				std::uint64_t                                                                           made{ 0 }, used{ 0 };
+				std::unordered_map<std::string, RE::NiPointer<RE::NiAVObject>, Hash, std::equal_to<>> bones;
+			};
+			static std::mutex         lock;
+			static std::vector<Known> known;
+			std::scoped_lock          l(lock);
+			Known*                    k = nullptr;
+			for (auto& e : known)
+				if (e.root.get() == a_root) k = &e;
+			if (!k) {
+				std::erase_if(known, [](const Known& e) { return g_frame - e.used > 120; });  // skeletons gone
+				if (known.size() >= 16) known.clear();
+				k = &known.emplace_back();
+				k->root.reset(a_root), k->made = g_frame;
+			}
+			if (g_frame - k->made > 60) k->bones.clear(), k->made = g_frame;
+			k->used = g_frame;
+			if (auto it = k->bones.find(a_name); it != k->bones.end()) {
+				if (!it->second || it->second.get() == a_root || it->second->parent) return it->second.get();
+				k->bones.erase(it);
+			}
+			auto* b = a_root->GetObjectByName(a_name);
+			k->bones.emplace(std::string(a_name), RE::NiPointer<RE::NiAVObject>(b));
+			return b;
+		}
+
 		// what pushes the soft body, as capsules (a, b; a.w the radius): the actor's own hands, and in an OStim scene
 		// each partner's hands, arms, legs, pelvis, chest, head and genitals (if they have the bones)
 		struct Capsules
@@ -2276,9 +2451,9 @@ namespace SoftBody
 			void add(RE::NiAVObject* a_root, const char* a_from, const char* a_to, float a_r, float a_r2 = -1)
 			{
 				if (n >= 96 || !a_root) return;
-				auto* x = a_root->GetObjectByName(a_from);
+				auto* x = Bone(a_root, a_from);
 				if (!x) return;
-				auto* y = a_to ? a_root->GetObjectByName(a_to) : nullptr;
+				auto* y = a_to ? Bone(a_root, a_to) : nullptr;
 				const auto& p = x->world.translate;
 				const auto& q = y ? y->world.translate : p;
 				const float sa = x->world.scale, sb = y ? y->world.scale : sa;
@@ -2430,7 +2605,7 @@ namespace SoftBody
 			RE::NiPoint3 joint[6];
 			float        scale[6];
 			for (int g = 0; g < 6; ++g) {
-				auto* b = a_root->GetObjectByName(kGen[g]);
+				auto* b = Bone(a_root, kGen[g]);
 				if (!b) return false;
 				joint[g] = b->world.translate, scale[g] = std::max(b->world.scale, 0.05f);
 			}
@@ -2506,7 +2681,7 @@ namespace SoftBody
 			}
 			a_out.verts = used;
 			for (int g = 0; g < 6; ++g) {
-				auto* b = a_root->GetObjectByName(kGen[g]);
+				auto* b = Bone(a_root, kGen[g]);
 				const auto l = b->world.rotate.Transpose() * (joint[g] - bone[g]) / scale[g];
 				a_out.off[g][0] = l.x, a_out.off[g][1] = l.y, a_out.off[g][2] = l.z;
 			}
@@ -2867,7 +3042,7 @@ namespace SoftBody
 				auto& J = (*joints)[i];
 				J.ok = true;
 				for (int e = 0; e < 2; ++e) {
-					auto* b = a_root->GetObjectByName(e == 0 ? kLimbs[i].a : kLimbs[i].b);
+					auto* b = Bone(a_root, e == 0 ? kLimbs[i].a : kLimbs[i].b);
 					if (!b) { J.ok = false; break; }
 					J.j[e] = b->world.translate, J.rot[e] = b->world.rotate, J.sc[e] = std::max(b->world.scale, 0.05f);
 				}
@@ -2932,8 +3107,8 @@ namespace SoftBody
 		{
 			const auto& sp = kLimbs[a_i];
 			const auto* lf = a_fits && a_fits[a_i].ok ? &a_fits[a_i] : nullptr;
-			auto*       x = a_root ? a_root->GetObjectByName(sp.a) : nullptr;
-			auto*       y = a_root ? a_root->GetObjectByName(sp.b) : nullptr;
+			auto*       x = a_root ? Bone(a_root, sp.a) : nullptr;
+			auto*       y = a_root ? Bone(a_root, sp.b) : nullptr;
 			if (!lf || !x || !y) return a_out.add(a_root, sp.a, sp.b, sp.ra, sp.rb);
 			RE::NiAVObject* end[2]{ x, y };
 			for (int g = 0; g < lf->n; ++g) {
@@ -2972,7 +3147,7 @@ namespace SoftBody
 		float DragOf(RE::Actor* a_her, RE::NiAVObject* a_herRoot, RE::Actor* a_him, const float* a_root, const float* a_tip)
 		{
 			constexpr float kDragMax = 0.35f, kDragTau = 0.2f;
-			auto* pel = a_herRoot ? a_herRoot->GetObjectByName("NPC Pelvis [Pelv]") : nullptr;
+			auto* pel = a_herRoot ? Bone(a_herRoot, "NPC Pelvis [Pelv]") : nullptr;
 			if (!pel || !a_her || !a_him || (g_flags & 0x200000u)) return 0.0f;  // flags 0x200000: no drag
 			auto it = std::ranges::find_if(g_drags, [&](const Drag& e) { return e.her == a_her->GetFormID() && e.him == a_him->GetFormID(); });
 			if (it == g_drags.end()) g_drags.push_back({ a_her->GetFormID(), a_him->GetFormID() }), it = g_drags.end() - 1;
@@ -3044,7 +3219,7 @@ namespace SoftBody
 					float        rad[6];
 					bool         all = true;
 					for (int g = 0; g < 6 && all; ++g) {
-						auto* b = r->GetObjectByName(kGen[g]);
+						auto* b = Bone(r, kGen[g]);
 						if (!b) { all = false; break; }
 						const float sc = b->world.scale;
 						at[g] = b->world.translate + b->world.rotate * RE::NiPoint3{ sh.off[g][0], sh.off[g][1], sh.off[g][2] } * sc, rad[g] = sh.r[g] * sc;
@@ -3055,7 +3230,7 @@ namespace SoftBody
 							shaft.addAt(at[g], at[g + 1], rad[g], rad[g + 1]);
 							if (int(shaft.n) > before) { if (first < 0) first = before; last = before; }
 						}
-						auto* b5 = r->GetObjectByName(kGen[5]);
+						auto* b5 = Bone(r, kGen[5]);
 						const auto  ab = at[5] - at[4];
 						const float la = ab.Length(), past = sh.tip * b5->world.scale - rad[5];
 						if (first >= 0 && la > 1e-3f && past > 0.1f) {
@@ -3120,14 +3295,31 @@ namespace SoftBody
 			ID3D11UnorderedAccessView* oldUav[7]{};
 			ID3D11Buffer*              oldVb[2]{};
 			UINT                       oldStride[2]{}, oldOffset[2]{};
-			ctx->CSGetShader(&oldCs, nullptr, nullptr);
-			ctx->CSGetConstantBuffers(0, 1, &oldCb);
-			ctx->CSGetShaderResources(0, 14, oldSrv);
-			ctx->CSGetUnorderedAccessViews(0, 7, oldUav);
-			ctx->IAGetVertexBuffers(0, 2, oldVb, oldStride, oldOffset);
+			{
+				SOMBody::Perf::Scope zs(SOMBody::Perf::Zone::State);
+				ctx->CSGetShader(&oldCs, nullptr, nullptr);
+				ctx->CSGetConstantBuffers(0, 1, &oldCb);
+				ctx->CSGetShaderResources(0, 14, oldSrv);
+				ctx->CSGetUnorderedAccessViews(0, 7, oldUav);
+				ctx->IAGetVertexBuffers(0, 2, oldVb, oldStride, oldOffset);
+			}
 
 			SOMBody::Perf::GpuStart(ctx, s.name.c_str());
-			ctx->CopyResource(s.base, s.original);  // morphs written since
+			// morphs written since. The game's buffer is copied whole only when its vertices changed (a few of them looked at, in its
+			// own copy on the CPU), and every half second regardless: copied every frame it was most of what a body cost with nothing touching it
+			{
+				std::uint64_t sum = 0xCBF29CE484222325ull;
+				if (s.slot && s.slot->rawVertexData && s.count > 1 && s.stride >= 12)
+					for (std::uint32_t i = 0; i < 32; ++i) {
+						std::uint32_t w[3];
+						std::memcpy(w, s.slot->rawVertexData + std::size_t(std::uint64_t(i) * (s.count - 1) / 31) * s.stride, 12);
+						for (auto v : w) sum = (sum ^ v) * 0x100000001B3ull;
+					}
+				if (sum != s.baseSum || g_frame - s.baseAt >= 30 || !s.baseAt) {
+					ctx->CopyResource(s.base, s.original);
+					s.baseSum = sum, s.baseAt = std::max<std::uint64_t>(g_frame, 1);
+				}
+			}
 			std::uint32_t flagsNow = 0;
 			bool          smooth = false;
 			// every part of the cage moves by its modes: the springs' points and their material sweeps would be worked out and
@@ -3138,7 +3330,10 @@ namespace SoftBody
 			// and acceleration measured from the bones over it came out noisy. Paused, it's zero and nothing moves
 			const float rawDt = globals::game::deltaTime ? std::clamp(*globals::game::deltaTime, 0.0f, 0.1f) : 0.0f;
 			const float dt = std::clamp(rawDt, 0.0f, 0.05f);  // the step the springs take (kept stable)
-			if (g_mode == 2 || g_mode == 4) UploadBones(ctx, s);
+			if (g_mode == 2 || g_mode == 4) {
+				SOMBody::Perf::Scope zb(SOMBody::Perf::Zone::Bones);
+				UploadBones(ctx, s);
+			}
 			D3D11_MAPPED_SUBRESOURCE m{};
 			if (SUCCEEDED(ctx->Map(g_params, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
 				struct
@@ -3185,7 +3380,10 @@ namespace SoftBody
 				std::vector<bool> modalPart(s.partBone.size(), false);
 				const CapList lists[3]{ { a_caps.n, a_caps.a, a_caps.b, a_set.thinAt, a_set.thinAt + a_set.ownHands }, { a_set.own.n, a_set.own.a, a_set.own.b, 0, 96 },
 					{ a_set.trunk.n, a_set.trunk.a, a_set.trunk.b, 0, 96 } };
-				if (modalOn && rawDt > 0.0f) StepModes(s, root, rawDt, modalPart, lists);
+				if (modalOn && rawDt > 0.0f) {
+					SOMBody::Perf::Scope zm(SOMBody::Perf::Zone::Modes);
+					StepModes(s, root, rawDt, modalPart, lists);
+				}
 				allModes = modalOn && !s.partBone.empty() && s.modal.size() >= s.partBone.size();
 				// the cage's contact passes (the part's give, its settling, the volume it lost given back) do nothing with nothing
 				// pressing: they run from a touch until half a second after the last
@@ -3195,6 +3393,7 @@ namespace SoftBody
 			}
 			ID3D11ShaderResourceView*  srv[16]{ s.baseView, s.bonesView, s.ringView, s.cagePtsView, s.cageEmbedView, s.cageSkinView, s.cageNbrView, s.vbaseView, s.cageTetView, s.cagePtTetView, s.cagePtPartView, s.cagePartsView, s.cageGridView, s.cageGridPtsView, s.cageModalView, s.modalQView };
 			ID3D11UnorderedAccessView* uav[7]{ s.drawnView, s.cageWorldView, s.cageStateView, s.cageSumsView, s.cageGasView, s.skinDView, s.tetCorrView };
+			SOMBody::Perf::Scope zd(SOMBody::Perf::Zone::Passes);
 			ctx->CSSetConstantBuffers(0, 1, &g_params);
 			ctx->CSSetShaderResources(0, 16, srv);
 			ctx->CSSetUnorderedAccessViews(0, 7, uav, nullptr);
@@ -3700,6 +3899,7 @@ namespace SoftBody
 	void OnPresent()
 	{
 		std::scoped_lock l(g_lock);
+		SOMBody::Perf::Scope zs(SOMBody::Perf::Zone::SoftPresent);
 		++g_frame;
 		CageWork();
 		{
@@ -3841,7 +4041,7 @@ namespace SoftBody
 					}
 					for (auto& other : g_held)
 						for (auto& os : other->sw.shapes)
-							if (os.slot == sh.slot) Drop(os.original), os.original = now, now->AddRef();
+							if (os.slot == sh.slot) Drop(os.original), os.original = now, now->AddRef(), os.baseAt = 0;
 					h.reshapeAt = g_frame, h.reshapeSum = 0;  // the cage is built again if the shape really changed
 					if (++h.readopted % 50 == 1) logger::info("softbody: {} vertex buffer taken back ({} times)", sh.name, h.readopted);
 				}
