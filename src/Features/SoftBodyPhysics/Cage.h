@@ -19,14 +19,8 @@ namespace Cage
 			std::vector<std::uint8_t> verts;
 			std::uint32_t             stride{ 0 }, count{ 0 };
 			std::vector<std::uint16_t> tris;  // 3 per triangle: a canal's walls, which the pelvis cage is carved along
-			std::uint32_t              skinAt{ 0 };
-			std::vector<std::string>   boneNames;  // by palette index: its slit (VaginaB1, Clitoral1) is part of the way in
 		};
 		std::vector<Extra> extras;
-		// the most points a soft (non-canal) part may have: past it its lattice coarsens. The XPBD solver simulates the cage
-		// directly at about 2000, which builds in a fraction of the time of the modal solver's finer cage
-		std::uint32_t softMaxPoints{ 16000 };
-		bool          lean{ false };  // the plain skin solver: only the canal's lattice (the opening's map is measured along its middle line)
 	};
 
 	// one per render vertex: the four cage points of its tetrahedron (global indices), the first three barycentric
@@ -58,21 +52,8 @@ namespace Cage
 		float         area{ 0.0f };       // the skin of its vertices
 	};
 
-	// jiggle: how soft the flesh on a bone is (0 none, 1 the softest), by its name
-	float Softness(std::string_view a_bone);
-
 	struct Result
 	{
-		// the flesh solver (tools/softbody-sim/flesh.py), per vertex: how free it is (softness, ramped up from firm flesh and eased into the
-		// pinned borders), its shape-matched region (-1: none), its share of that region, and the vertex it is welded to (bits; UV seams)
-		std::vector<std::array<float, 4>> flesh;
-		// [0] count, [1] regions, [2] where the regions' offsets start; then per vertex (count + 1) the start of its welded neighbours (absolute),
-		// the neighbours; then per region (regions + 1) the start of its members, the members
-		std::vector<std::uint32_t>        fleshWords;
-		// per region (as fleshWords' regions): its base's centre (the skin at its rim), how far it stands out from there (w), then which
-		// way it stands out (its normal, w 0). Zero height: no such region. The bone springs scale by it (a flat breast stiff and
-		// sliding, a large one slower and rolling about its base)
-		std::vector<std::array<float, 4>> regionShape;
 		std::vector<Part>                       parts;
 		std::vector<std::array<float, 4>>       points;  // rest position (skin space), w = depth 0 (skin) to 1 (deepest: pinned to bone)
 		std::vector<std::array<std::uint32_t, 4>> tets;
@@ -85,15 +66,6 @@ namespace Cage
 		std::vector<std::array<std::uint32_t, 4>>  grids;    // per part: where its lattice starts in gridPts, its corners along x, y, z (0: its vertices ride tetrahedra); a canal part: its middle line instead, { first point, points, 1 if a sphincter (the anus), 0 } (in no tetrahedron)
 		std::vector<std::uint32_t>                 gridPts;  // each lattice corner's point (~0: none), x fastest
 		std::uint32_t                           unplaced{ 0 };  // part vertices that fell in no tetrahedron (should be 0)
-		// the vagina's opening, where it is its own shape (3BA, BHUNP): per vertex near the canal, 3 float4 in skin space: the slit's axis
-		// (xyz) and the vertex along it (w), the axis across (xyz) and the vertex across (w), then the slit's reach either way along it at
-		// the vertex's depth, how much the opening moves it (0: not at all) and its depth. Per shape: the body's under "", a genital shape's
-		// under its name. Empty on a body of one shape (SOMBody), whose own canal opens as it always has
-		std::vector<std::pair<std::string, std::vector<std::array<float, 4>>>> opening;
-		// per extra shape: body vertices on the body's open edge at its seam that no vertex of it welds to, each with its nearest open-edge
-		// vertex of the shape (body index, shape index): the body follows those too (the weld picks body vertices from the shape's side and
-		// skipped 66 of 3BA's hole, which then zigzagged against their welded neighbours)
-		std::vector<std::pair<std::string, std::vector<std::array<std::uint32_t, 2>>>> follow;
 		std::uint32_t                           carved{ 0 }, split{ 0 };  // the canal: cells taken out of it (air), points given a copy per wall
 		double                                  ms{ 0 };
 	};
