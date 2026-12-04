@@ -4626,8 +4626,6 @@
   "menu.advanced.makespan_metric": "Makespan (T_p): %s",
   "menu.advanced.makespan_tooltip": "Observed wall-clock duration for the full shader build.",
   "menu.advanced.open_logs": "Open Logs",
-  "menu.advanced.optimize_lighting_shaders": "Optimize Lighting Shaders",
-  "menu.advanced.optimize_lighting_shaders_tooltip": "Compiles the Lighting pixel shaders with full fxc optimization.\nSame image, about 5% less Lighting GPU time on NVIDIA, but each shader takes several times longer to compile.\nToggling this clears the shader cache and triggers a full recompile.",
   "menu.advanced.parallelism_header": "Parallelism (derived from %zu compiled tasks)",
   "menu.advanced.parallelism_tooltip_1": "Computed lazily from the last completed build.",
   "menu.advanced.parallelism_tooltip_2": "Only evaluated when this Statistics section is open.",
