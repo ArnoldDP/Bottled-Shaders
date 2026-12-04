@@ -45,6 +45,8 @@ struct SoftBodyPhysics : public Feature
 		float ButtDamping = 1.0f;
 		float BellyWeight = 1.0f;
 		float BellyDamping = 1.0f;
+		float ThighWeight = 1.0f;    ///< Against the default: heavier thighs lag their bones further and slower. 0 turns it off.
+		float ThighDamping = 1.0f;
 	} settings;
 
 private:

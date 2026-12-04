@@ -21,7 +21,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	ButtWeight,
 	ButtDamping,
 	BellyWeight,
-	BellyDamping)
+	BellyDamping,
+	ThighWeight,
+	ThighDamping)
 
 SOMBody::Config& SOMBody::Config::Get()
 {
@@ -140,6 +142,8 @@ void SoftBodyPhysics::Apply()
 	settings.ButtDamping = std::clamp(finite(settings.ButtDamping, 1.0f), 0.25f, 4.0f);
 	settings.BellyWeight = std::clamp(finite(settings.BellyWeight, 1.0f), 0.25f, 4.0f);
 	settings.BellyDamping = std::clamp(finite(settings.BellyDamping, 1.0f), 0.25f, 4.0f);
+	settings.ThighWeight = std::clamp(finite(settings.ThighWeight, 1.0f), 0.0f, 4.0f);
+	settings.ThighDamping = std::clamp(finite(settings.ThighDamping, 1.0f), 0.25f, 4.0f);
 
 	auto& config = SOMBody::Config::Get();
 	config.nearby = settings.Enabled && !standalone;
@@ -152,6 +156,8 @@ void SoftBodyPhysics::Apply()
 	config.buttDamping = settings.ButtDamping;
 	config.bellyWeight = settings.BellyWeight;
 	config.bellyDamping = settings.BellyDamping;
+	config.thighWeight = settings.ThighWeight;
+	config.thighDamping = settings.ThighDamping;
 }
 
 void SoftBodyPhysics::RestoreDefaultSettings()
@@ -242,6 +248,13 @@ void SoftBodyPhysics::DrawSettings()
 		ImGui::PushID("belly");
 		changed |= ImGui::SliderFloat(T(TKEY("weight"), "Weight"), &settings.BellyWeight, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		changed |= ImGui::SliderFloat(T(TKEY("damping"), "Damping"), &settings.BellyDamping, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::PopID();
+		ImGui::SeparatorText(T(TKEY("thighs"), "Thighs"));
+		ImGui::PushID("thighs");
+		changed |= ImGui::SliderFloat(T(TKEY("weight"), "Weight"), &settings.ThighWeight, 0.0f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("%s", T(TKEY("thigh_weight_tooltip"), "How fleshy the thighs are: heavier thighs trail their bones further and slower. 0 turns the thighs' motion off."));
+		changed |= ImGui::SliderFloat(T(TKEY("damping"), "Damping"), &settings.ThighDamping, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		ImGui::PopID();
 		Util::Text::WrappedSecondary("%s", T(TKEY("weight_help"), "Weight and damping are against measured tissue: 1 is as measured. Heavier flesh swings slower and further and sags more. Lower weight or higher damping calms the motion."));
 

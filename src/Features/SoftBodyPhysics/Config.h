@@ -12,6 +12,7 @@ namespace SOMBody
 		// the butt's and belly's weight and damping, against the measured tissue (1: as measured)
 		float breastWeight{ 1.0f }, breastDamping{ 1.0f };
 		float buttWeight{ 1.0f }, buttDamping{ 1.0f }, bellyWeight{ 1.0f }, bellyDamping{ 1.0f };
+		float thighWeight{ 1.0f }, thighDamping{ 1.0f };
 		bool  contact{ false };      // hands, limbs and other bodies are gathered as capsules at all
 		bool  contactModes{ false }; // and what touches a soft part pushes its modes (it moves whole), not only dents it
 		bool  nearby{ false };       // nude actors near the camera get a soft body by themselves

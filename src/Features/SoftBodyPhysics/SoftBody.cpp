@@ -222,6 +222,13 @@ namespace SoftBody
 			};
 			std::vector<ModalFrame>    modalFrame;
 			std::uint32_t              modalTick{ 0 };  // StepModes's count of frames
+			// each thigh's flesh: a point that follows the thigh's middle on a spring (left, right)
+			struct Thigh
+			{
+				bool         ok{ false };
+				RE::NiPoint3 p{}, y{}, v{};  // the thigh's middle as last seen, the point following it, the point's velocity
+			};
+			Thigh                      thigh[2];
 			std::uint64_t              baseSum{ 0 }, baseAt{ 0 };  // the game's vertices as last copied into base (a checksum of a few), and the frame
 			std::uint64_t              touchedAt{ 0 };  // the frame something last pressed one of its parts (0: never): the cage's contact passes run a while after
 			std::chrono::steady_clock::time_point modalLogged{};  // this shape's last modal log
@@ -351,9 +358,14 @@ namespace SoftBody
 			"}\n"
 			// a vertex's (or cage point's) skin-to-world matrix: linear blend, mixed toward DQS by Better Deformation's
 			// strengths, exactly as the game draws it. i is palette index * 4 (rows per bone)
+			// The thighs (no cage, no modes: a limb is simple enough without). A vertex's share of each thigh's bones is how much of
+			// it is thigh; the actor's own calves and feet are the first capsules of the list and press only that (gSelf: a calf's
+			// capsule would push the calf's own skin out of itself), and each thigh's flesh lags its bone by a spring's offset
+			"static float gSelf = 1; static float gThighL = 0; static float gThighR = 0;\n"
+			"uint selfN() { return (nc.w >> 21) & 7; }\n"
 			"void skin(uint4 i, float4 w, out float4 r0, out float4 r1, out float4 r2, out float arm) {\n"
-			"	r0 = 0; r1 = 0; r2 = 0; arm = 0; float dqsW = 0;\n"
-			"	[unroll] for (uint k = 0; k < 4; ++k) { r0 += w[k] * bones[i[k]]; r1 += w[k] * bones[i[k] + 1]; r2 += w[k] * bones[i[k] + 2]; arm += w[k] * bones[i[k] + 3].x; dqsW += w[k] * bones[i[k] + 3].y; }\n"
+			"	r0 = 0; r1 = 0; r2 = 0; arm = 0; float dqsW = 0; gThighL = 0; gThighR = 0;\n"
+			"	[unroll] for (uint k = 0; k < 4; ++k) { r0 += w[k] * bones[i[k]]; r1 += w[k] * bones[i[k] + 1]; r2 += w[k] * bones[i[k] + 2]; arm += w[k] * bones[i[k] + 3].x; dqsW += w[k] * bones[i[k] + 3].y; gThighL += w[k] * bones[i[k] + 3].z; gThighR += w[k] * bones[i[k] + 3].w; }\n"
 			"	float3x4 dm; if (saturate(dqsW) > 0 && dqs(i, w, dm)) { float a = saturate(dqsW); r0 = lerp(r0, dm[0], a); r1 = lerp(r1, dm[1], a); r2 = lerp(r2, dm[2], a); }\n"
 			"}\n"
 			// milestone 3: the cage points skinned to the world each frame (the solver will start from here)
@@ -376,9 +388,9 @@ namespace SoftBody
 			"	float edge = saturate((r + k - side) / (2 * k)); edge = edge * edge * (3 - 2 * edge);\n"
 			"	return -gN * min(amt, 2.0) * fade * edge * (1 - saturate((h - r - 1) / 2));\n"
 			"}\n"
-			"float3 pushE(float3 x, float e) { float3 d = 0; bool down = dot(gN, gN) > 0.5; [loop] for (uint c = 0; c < nc.x; ++c) { bool thin = c >= thinAt(), tight = c >= tightAt(); d += down && thin ? under(x + d, ca[c], cb[c], e, tight) : outOf(x + d, ca[c], cb[c], e, tight); } return d; }\n"
+			"float3 pushE(float3 x, float e) { float3 d = 0; bool down = dot(gN, gN) > 0.5; [loop] for (uint c = 0; c < nc.x; ++c) { float sw = c < selfN() ? gSelf : 1; if (sw <= 0) continue; bool thin = c >= thinAt(), tight = c >= tightAt(); d += sw * (down && thin ? under(x + d, ca[c], cb[c], e, tight) : outOf(x + d, ca[c], cb[c], e, tight)); } return d; }\n"
 			"float3 push(float3 x) { return pushE(x, 0); }\n"
-			"float3 pushN(float3 x, float e) { float3 d = 0; bool down = dot(gN, gN) > 0.5; uint n = min(nc.x, tightAt()); [loop] for (uint c = 0; c < n; ++c) { bool thin = c >= thinAt(); d += down && thin ? under(x + d, ca[c], cb[c], e, false) : outOf(x + d, ca[c], cb[c], e, false); } return d; }\n"  // the hands' only: not the shafts
+			"float3 pushN(float3 x, float e) { float3 d = 0; bool down = dot(gN, gN) > 0.5; uint n = min(nc.x, tightAt()); [loop] for (uint c = 0; c < n; ++c) { float sw = c < selfN() ? gSelf : 1; if (sw <= 0) continue; bool thin = c >= thinAt(); d += sw * (down && thin ? under(x + d, ca[c], cb[c], e, false) : outOf(x + d, ca[c], cb[c], e, false)); } return d; }\n"  // the hands' only: not the shafts
 			// the push blurred over a small neighbourhood: a coarse mesh's vertices just inside a capsule no longer jump out while
 			// their neighbours just outside stay put (the spikes); the skin bulges smoothly instead
 			// (the six neighbours in a loop, not six calls: every call is inlined, and the copies made the shader slow to compile)
@@ -388,7 +400,7 @@ namespace SoftBody
 			// aside), so a press leaves a soft rim instead of a flat-edged hole. The ring's pushes point into the body, the rim
 			// goes the other way; a vertex pushed in itself gets none (it is the dent, not the rim)
 			// (the presses only: a shaft has flesh all round it, and the rim pulled the lips in onto it)
-			"float3 pressAt(float3 x) { float3 d = 0; bool down = dot(gN, gN) > 0.5; [loop] for (uint c = 0; c < min(nc.x, tightAt()); ++c) d += down && c >= thinAt() ? under(x + d, ca[c], cb[c], 0, false) : outOf(x + d, ca[c], cb[c], 0, false); return d; }\n"
+			"float3 pressAt(float3 x) { float3 d = 0; bool down = dot(gN, gN) > 0.5; [loop] for (uint c = 0; c < min(nc.x, tightAt()); ++c) { float sw = c < selfN() ? gSelf : 1; if (sw <= 0) continue; d += sw * (down && c >= thinAt() ? under(x + d, ca[c], cb[c], 0, false) : outOf(x + d, ca[c], cb[c], 0, false)); } return d; }\n"
 			"float3 bulge(float3 x, float3 own) { const float R = 2.2; float3 r = 0; [loop] for (uint k = 0; k < 6; ++k) r += pressAt(x + axisOff(k, R)); float3 b = -0.35 * r / 6; return b * (1 - saturate(length(own) / 0.4)); }\n"
 			"float3 hands(float3 x, float depth) { return depth > 0.85 ? 0 : pushE(x, 1.0); }\n"
 			// a shaft in a canal: the flesh round it moved out as an incompressible ring would be (its cross-section's area kept: a point r from the
@@ -731,6 +743,7 @@ namespace SoftBody
 			"	uint4 i = (uint4(ix & 255, (ix >> 8) & 255, (ix >> 16) & 255, ix >> 24) + vbase[id.x]) * 4;\n"
 			"	float4 r0, r1, r2; float arm;\n"
 			"	skin(i, w, r0, r1, r2, arm);\n"
+			"	gSelf = saturate(gThighL + gThighR);\n"
 			"	if (mode == 2 && arm > 0.05) return;\n"  // the arm the hand is on (the forearm into the wrist): pushing it opened the seam to the hand mesh
 
 			"	float3 world = float3(dot(r0, float4(p, 1)), dot(r1, float4(p, 1)), dot(r2, float4(p, 1)));\n"
@@ -806,6 +819,8 @@ namespace SoftBody
 			"	Embed e = embed[id.x]; float3 d = 0;\n"
 			"	if (e.blend > 0 && !(nc.w & 16)) d = cageOff(e);\n"
 			"	float4 r0, r1, r2; float arm; vskin(id.x, r0, r1, r2, arm);\n"
+			"	float thL = gThighL, thR = gThighR; gSelf = saturate(thL + thR);\n"
+			"	if (!(nc.w & 16)) d += sway[14].xyz * (thL * thL) + sway[15].xyz * (thR * thR);\n"  // squared: none at the knee and the hip, where the thigh's share runs out
 			"	float3x3 m = float3x3(r0.xyz, r1.xyz, r2.xyz); float det = determinant(m);\n"
 			"	float3 l = abs(det) < 1e-8 ? 0 : mul(d, float3x3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]))) / det;\n"
 			// the contacts' push goes into the smoothing too, as a floor each sweep keeps the skin above: the skin round a contact slopes down
@@ -825,7 +840,7 @@ namespace SoftBody
 			// the lips drawn in onto a shaft in the canal, before the smoothing (the floor above keeps them off it)
 			"			if (tightAt() < nc.x && e.blend > 0) { float3 hp = hugOf(x) * e.blend; if (abs(det) >= 1e-8) l += mul(hp, float3x3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]))) / det; }\n"
 			"		} else pw = pushE(x, 0);\n"
-			"		float gap = 1e9; [loop] for (uint k = 0; k < nc.x; ++k) { float3 ab = cb[k].xyz - ca[k].xyz; float t = saturate(dot(x - ca[k].xyz, ab) / max(dot(ab, ab), 1e-6)); gap = min(gap, length(x - ca[k].xyz - ab * t) - lerp(abs(ca[k].w), abs(cb[k].w), t)); }\n"
+			"		float gap = 1e9; [loop] for (uint k = gSelf > 0 ? 0 : selfN(); k < nc.x; ++k) { float3 ab = cb[k].xyz - ca[k].xyz; float t = saturate(dot(x - ca[k].xyz, ab) / max(dot(ab, ab), 1e-6)); gap = min(gap, length(x - ca[k].xyz - ab * t) - lerp(abs(ca[k].w), abs(cb[k].w), t)); }\n"
 			"		near_ = dot(pw, pw) > 0 || gap < 3.0;\n"
 			"		if (abs(det) >= 1e-8) pl = mul(pw, float3x3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]))) / det;\n"
 			"	}\n"
@@ -1445,6 +1460,7 @@ namespace SoftBody
 			const float (*a)[4];
 			const float (*b)[4];
 			std::uint32_t ownFrom{ 0 }, ownTo{ 0 };  // the actor's own capsules in it
+			std::uint32_t skip{ 0 };                 // its first few left out: the actor's own calves and feet (the GPU's, for the thighs' skin)
 		};
 		// what a part meets in the modes' contact: the breasts everything; the butt and belly only other actors (the actor's own hands and
 		// arms hang at its hips in every idle, and the belly's edges lie against the breasts and cheeks: held in contact all the time, their
@@ -1466,7 +1482,7 @@ namespace SoftBody
 					const auto&         L = a_lists[li];
 					const std::uint32_t n = std::min<std::uint32_t>(L.n, 96);
 					const std::uint32_t own = std::min(L.ownTo, n) > L.ownFrom ? std::min(L.ownTo, n) - L.ownFrom : 0;
-					can += breastPart && !(g_flags & kNoOwn) ? n : n - std::min(own, n);
+					can += (breastPart && !(g_flags & kNoOwn) ? n : n - std::min(own, n)) - std::min(L.skip, n);
 				}
 				if (!can) { g_tdbg.stop = "nothing listed"; return 0; }
 			}
@@ -1572,6 +1588,7 @@ namespace SoftBody
 						if (RE::NiPoint3{ mv[0], mv[1], mv[2] }.Length() > kSnapCap || RE::NiPoint3{ mv[3], mv[4], mv[5] }.Length() > kSnapCap) mv = {};
 					}
 					prev = { a.x, a.y, a.z, b.x, b.y, b.z };
+					if (c < L.skip) continue;
 					if (c >= L.ownFrom && c < L.ownTo && ((g_flags & kNoOwn) || !(a_mp.part < s.partBone.size() && IsBreast(s.partBone[a_mp.part])))) continue;
 					const RE::NiPoint3 ab = b - a;
 					const float        t = std::clamp((mid - a).Dot(ab) / std::max(ab.Dot(ab), 1e-6f), 0.0f, 1.0f);
@@ -2372,6 +2389,11 @@ namespace SoftBody
 					for (const char* a : { "UpperArm", "Forearm", "ForeTwist", "Hand", "Finger", "Clavicle" })
 						if (bn.find(a) != std::string_view::npos) rows[12] = 1.0f;
 					if (auto it = DqsStrengths().find(std::string(bn)); it != DqsStrengths().end()) rows[13] = it->second;
+					// a thigh's bones (the thigh itself and a body's own front and rear thigh bones), by side
+					if (bn.find("Thigh") != std::string_view::npos) {
+						if (bn.find(" L ") != std::string_view::npos) rows[14] = 1.0f;
+						else if (bn.find(" R ") != std::string_view::npos) rows[15] = 1.0f;
+					}
 				}
 				const RE::NiTransform t = *s.skin->boneWorldTransforms[b] * data->GetBoneDataSkinToBone(b);
 				for (int r = 0; r < 3; ++r) {
@@ -3130,6 +3152,7 @@ namespace SoftBody
 			Capsules      c;
 			std::uint32_t thinAt{ 0 }, tightAt{ 0 };
 			std::uint32_t ownHands{ 0 };  // the actor's own hands: the first of the thin ones
+			std::uint32_t selfN{ 0 };     // the actor's own calves and feet: the first of all (they press its thighs' skin only)
 			Capsules      own;  // the actor's own upper arms and forearms: for the modes' contact only (the GPU never pushes the body out of its own arms)
 			Capsules      trunk;  // and its own chest (fitted, inside its skin): the modes' contact only, past how deep each point sits in it at rest
 		};
@@ -3170,6 +3193,11 @@ namespace SoftBody
 			return it->d;
 		}
 
+		// the actor's own calf and foot as capsules (units, at scale 1): the calf a third of the way down, the ankle, the toes
+		constexpr float kCalfR = 3.8f, kAnkleR = 2.5f, kToeR = 1.6f;
+		// a thigh's flesh: its own frequency (Hz) and damping (of critical), and the most it lags its bone (units)
+		constexpr float kThighHz = 5.0f, kThighZeta = 0.3f, kThighMax = 1.5f;
+
 		CapsuleSet CapsulesFor(RE::Actor* a_actor)
 		{
 			float         drags[4]{};
@@ -3179,6 +3207,22 @@ namespace SoftBody
 			AddHand(thin, root, 'L');
 			AddHand(thin, root, 'R');
 			const std::uint32_t ownHands = thin.n;
+			// The actor's own calves and feet, for its thighs: a bent knee lays the calf against the back of the thigh, and the
+			// thigh's flesh gives way to it. From a third of the way down the calf (open there: the knee's own skin is left
+			// alone) to the ankle, then the foot. A calf barely changes shape in a bend, so a capsule is all it needs
+			if (root)
+				for (int side = 0; side < 2; ++side) {
+					auto* calf = Bone(root, side ? "NPC R Calf [RClf]" : "NPC L Calf [LClf]");
+					auto* foot = Bone(root, side ? "NPC R Foot [Rft ]" : "NPC L Foot [Lft ]");
+					auto* toe = Bone(root, side ? "NPC R Toe0 [RToe]" : "NPC L Toe0 [LToe]");
+					if (!calf || !foot) continue;
+					const float sc = calf->world.scale;
+					const auto& k = calf->world.translate;
+					const auto& f = foot->world.translate;
+					big.addAt(k + (f - k) * 0.3f, f, -kCalfR * sc, kAnkleR * sc);
+					if (toe) big.addAt(f, toe->world.translate, kAnkleR * sc, kToeR * sc);
+				}
+			const std::uint32_t selfN = std::min<std::uint32_t>(big.n, 7);
 			// everyone near enough to touch: their hands, limbs, head and shaft (held while the capsules are made)
 			std::vector<RE::ActorPtr> others;
 			if (a_actor && root) {
@@ -3254,6 +3298,7 @@ namespace SoftBody
 			append(big, 96 - std::min<std::uint32_t>(thin.n + shaft.n, 96));
 			out.thinAt = c.n;
 			out.ownHands = ownHands;
+			out.selfN = selfN;
 			append(thin, 96);
 			out.tightAt = c.n;
 			append(shaft, 96);
@@ -3366,11 +3411,45 @@ namespace SoftBody
 					g_flags = next;
 				}
 				smooth = g_mode == 4 && s.skinDView && s.cageEmbedView && s.cageWorldView && s.ringView && !(flags & (1024 | 16));
-				p.caps.pad[2] = flags | (smooth ? 0x100000u : 0u) | (a_set.tightAt & 127u) << 13 | (a_set.thinAt & 127u) << 24;  // 13-19: where the shafts start, 24-30: where the thin capsules do  0x100000: the vertices read the smoothed displacement
+				p.caps.pad[2] = flags | (smooth ? 0x100000u : 0u) | (a_set.tightAt & 127u) << 13 | (a_set.selfN & 7u) << 21 | (a_set.thinAt & 127u) << 24;  // 13-19: where the shafts start, 24-30: where the thin capsules do  0x100000: the vertices read the smoothed displacement
 				flagsNow = flags;
 				for (int i = 0; i < 16; ++i)
 					for (int r = 0; r < 3; ++r) p.caps.swayR[i * 3 + r][r] = 1.0f;  // no roll
 				auto* root = a_actor ? a_actor->Get3D() : nullptr;
+				// The thighs' flesh: a point follows each thigh's middle on a damped spring, pulled by where the middle is and by how
+				// fast it moves (so a steady walk leaves it in place and only a change of speed sets it off); how far it trails is
+				// what the thigh's skin is moved by. The parts' table has room past the cage's parts: its last two rows carry it
+				const float thighWeight = SOMBody::Config::Get().thighWeight, thighZeta = std::min(kThighZeta * SOMBody::Config::Get().thighDamping, 0.95f);
+				for (int side = 0; side < 2; ++side) {
+					auto& T = s.thigh[side];
+					auto* th = root ? Bone(root, side ? "NPC R Thigh [RThg]" : "NPC L Thigh [LThg]") : nullptr;
+					auto* cf = root ? Bone(root, side ? "NPC R Calf [RClf]" : "NPC L Calf [LClf]") : nullptr;
+					if (!th || !cf) {
+						T.ok = false;
+						continue;
+					}
+					const RE::NiPoint3 now = th->world.translate * 0.55f + cf->world.translate * 0.45f;
+					if (!T.ok || (now - T.p).Length() > 40.0f) T = { true, now, now, {} };  // new, or moved at once (a cell, a scene's start)
+					else if (rawDt > 0.0f) {
+						// heavier: slower, and so further (as the parts with modes take their weight)
+						const float        w = 6.2831853f * kThighHz / std::sqrt(std::max(thighWeight, 0.05f));
+						const RE::NiPoint3 vp = (now - T.p) * (1.0f / rawDt);
+						const int          sub = std::clamp(int(std::ceil(rawDt * 120.0f)), 1, 6);
+						const float        h = rawDt / float(sub);
+						for (int si = 0; si < sub; ++si) {
+							const RE::NiPoint3 at = T.p + (now - T.p) * (float(si + 1) / float(sub));
+							T.v += ((at - T.y) * (w * w) + (vp - T.v) * (2.0f * thighZeta * w)) * h;
+							T.y += T.v * h;
+						}
+						T.p = now;
+					}
+					RE::NiPoint3 off = thighWeight > 0.0f ? T.y - T.p : RE::NiPoint3{};
+					if (const float l = off.Length(); l > kThighMax) {
+						off *= kThighMax / l;
+						T.y = T.p + off;  // held there: it doesn't wind up past what's drawn
+					}
+					for (int r = 0; r < 3; ++r) p.caps.sway[14 + side][r] = (&off.x)[r];
+				}
 				const bool modalOn = SOMBody::Config::Get().modal && !s.modal.empty() && s.modalQ && s.cageModalView && root && s.skin;
 				{
 					static int was = -1;
@@ -3378,7 +3457,7 @@ namespace SoftBody
 					if (now != was) was = now, logger::info("modal: setting {}, {} parts with modes, buffers {}, skin {}: {}", now & 1 ? "on" : "off", s.modal.size(), now & 4 ? "made" : "missing", now & 8 ? "yes" : "no", modalOn ? "the parts move by their modes" : "springs");
 				}
 				std::vector<bool> modalPart(s.partBone.size(), false);
-				const CapList lists[3]{ { a_caps.n, a_caps.a, a_caps.b, a_set.thinAt, a_set.thinAt + a_set.ownHands }, { a_set.own.n, a_set.own.a, a_set.own.b, 0, 96 },
+				const CapList lists[3]{ { a_caps.n, a_caps.a, a_caps.b, a_set.thinAt, a_set.thinAt + a_set.ownHands, a_set.selfN }, { a_set.own.n, a_set.own.a, a_set.own.b, 0, 96 },
 					{ a_set.trunk.n, a_set.trunk.a, a_set.trunk.b, 0, 96 } };
 				if (modalOn && rawDt > 0.0f) {
 					SOMBody::Perf::Scope zm(SOMBody::Perf::Zone::Modes);

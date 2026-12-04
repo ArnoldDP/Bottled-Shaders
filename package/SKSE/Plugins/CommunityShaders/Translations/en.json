@@ -5019,6 +5019,8 @@
     "feature.soft_body.range": "Range",
     "feature.soft_body.range_tooltip": "Game units from the camera within which a body is taken up. A body is let go a quarter further out, so it does not flicker at the edge.",
     "feature.soft_body.standalone": "The SOMBody Physics plugin is installed as well. It does the same work, so this feature stays off. Remove SOMBodyPhysics.dll and restart to use it.",
+    "feature.soft_body.thigh_weight_tooltip": "How fleshy the thighs are: heavier thighs trail their bones further and slower. 0 turns the thighs' motion off.",
+    "feature.soft_body.thighs": "Thighs",
     "feature.soft_body.weight": "Weight",
     "feature.soft_body.weight_help": "Weight and damping are against measured tissue: 1 is as measured. Heavier flesh swings slower and further and sags more. Lower weight or higher damping calms the motion.",
     "feature.sss.albedo_handling": "Albedo Handling",
