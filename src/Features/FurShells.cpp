@@ -1,5 +1,7 @@
 #include "FurShells.h"
 
+#include <DirectXTex.h>
+
 #include "Globals.h"
 #include "I18n/I18n.h"
 #include "ShaderCache.h"
@@ -145,6 +147,35 @@ namespace
 		if (!path.starts_with("textures\\"))
 			path.insert(0, "textures\\");
 		return path;
+	}
+
+	DXGI_FORMAT GetViewFormat(ID3D11ShaderResourceView* a_view)
+	{
+		if (!a_view)
+			return DXGI_FORMAT_UNKNOWN;
+		D3D11_SHADER_RESOURCE_VIEW_DESC desc;
+		a_view->GetDesc(&desc);
+		return desc.Format;
+	}
+
+	bool IsSingleChannelFormat(DXGI_FORMAT a_format)
+	{
+		switch (a_format) {
+		case DXGI_FORMAT_BC4_UNORM:
+		case DXGI_FORMAT_BC4_SNORM:
+		case DXGI_FORMAT_R8_UNORM:
+		case DXGI_FORMAT_R16_UNORM:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	float GetShellEncoding(DXGI_FORMAT a_shellFormat, ID3D11ShaderResourceView* a_diffuseView)
+	{
+		const bool shellSRGB = DirectX::IsSRGB(a_shellFormat);
+		const bool diffuseSRGB = DirectX::IsSRGB(GetViewFormat(a_diffuseView));
+		return shellSRGB == diffuseSRGB ? 0.0f : (shellSRGB ? 1.0f : -1.0f);
 	}
 
 	DXGI_FORMAT GetDepthViewFormat(DXGI_FORMAT a_format)
@@ -701,7 +732,15 @@ void FurShells::BeginPass(RE::BSShader* a_shader, RE::BSRenderPass* a_pass)
 
 	const bool defer = !replaying && !deferralClosed && settings.HideCoveredFur && state->inWorld && currentPass.pass == a_pass;
 
-	PerPass perPass{ values.Length, static_cast<float>(shells), values.Droop, values.RootThreshold, values.TipThreshold, values.RootDarkening, values.ShellColor, 0.0f };
+	const auto shellFormat = GetViewFormat(shellView);
+	const bool singleChannel = IsSingleChannelFormat(shellFormat);
+	const float shellColor = singleChannel ? 0.0f : values.ShellColor;
+	float shellEncoding = 0.0f;
+	if (shellColor > 0.0f) {
+		auto* diffuse = static_cast<RE::BSLightingShaderMaterialBase*>(a_pass->shaderProperty->material)->diffuseTexture.get();
+		shellEncoding = GetShellEncoding(shellFormat, diffuse && diffuse->rendererTexture ? diffuse->rendererTexture->resourceView : nullptr);
+	}
+	PerPass perPass{ values.Length, static_cast<float>(shells), values.Droop, values.RootThreshold, values.TipThreshold, values.RootDarkening, shellColor, 0.0f, singleChannel ? 1.0f : 0.0f, shellEncoding, {} };
 	if (skinInstance && settings.OverlayFur)
 		RecordFrameBody(skinInstance, geometry, perPass, shellView, normalView, defer || replaying);
 

@@ -217,7 +217,7 @@ VS_OUTPUT main(VS_INPUT input)
 	precise float4 worldPosition = float4(mul(inputPosition, transpose(worldMatrix)), 1);
 
 #		if defined(FUR_SHELLS)
-	float furDroop = FurShells::Droop * furShell * furShell;
+	float furDroop = FurShells::GetDroop(furShell);
 	worldPosition.z -= furDroop;
 	previousWorldPosition.z -= furDroop;
 	float4 furRootViewPos = mul(ViewProj, float4(mul(furRootPosition, transpose(worldMatrix)), 1));
@@ -232,7 +232,7 @@ VS_OUTPUT main(VS_INPUT input)
 	float4 viewPos = mul(modelView, inputPosition);
 
 #		if defined(FUR_SHELLS)
-	float furDroop = FurShells::Droop * furShell * furShell;
+	float furDroop = FurShells::GetDroop(furShell);
 	worldPosition.z -= furDroop;
 	previousWorldPosition.z -= furDroop;
 	float4 furRootViewPos = mul(modelView, furRootPosition);
@@ -1188,17 +1188,21 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	float2 uvOriginal = uv;
 
 #	if defined(FUR_SHELLS)
-	float4 furSample = FurShells::TexShell.SampleBias(SampColorSampler, uv, SharedData::MipBias);
-	bool furRootCovered = FurShells::IsRootCovered(input.FurRoot, fwidth(input.FurRoot.w));
+	float4 furSample = 0.0;
+	FurShells::Coverage furCoverage = (FurShells::Coverage)0;
+	[branch] if (input.FurShell > 0.0)
+	{
+		furSample = FurShells::TexShell.SampleBias(SampColorSampler, uv, SharedData::MipBias);
+		furCoverage = FurShells::GetCoverage(FurShells::GetStrandAlpha(furSample), FurShells::GetThreshold(input.FurShell), uv);
+		if (FurShells::IsRootCovered(input.FurRoot, fwidth(input.FurRoot.w)) || furCoverage.Value < screenNoise)
+			discard;
+	}
 #		if !defined(MODELSPACENORMALS)
 	float furFacing = abs(dot(tbnTr[2], viewDirection));
 #		elif !defined(SKINNED)
 	float3 furFacingNormal = cross(ddx(input.WorldPosition.xyz), ddy(input.WorldPosition.xyz));
 	float furFacing = abs(dot(furFacingNormal, viewDirection)) * rsqrt(max(dot(furFacingNormal, furFacingNormal), 1e-12));
 #		endif
-	FurShells::Coverage furCoverage = FurShells::GetCoverage(furSample.w, FurShells::GetThreshold(input.FurShell), uv);
-	if (input.FurShell > 0.0 && (furRootCovered || furCoverage.Value < screenNoise))
-		discard;
 #	endif
 
 	// Lattice cell comes from the geometric UV, before the parallax block below rewrites uv.
@@ -1665,8 +1669,14 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	float4 sampledBaseColor;
 	MESH_TV_SAMPLE_BIAS(sampledBaseColor, TexColorSampler, SampColorSampler, diffuseUv);
 #		if defined(FUR_SHELLS)
-	if (input.FurShell > 0.0)
-		sampledBaseColor.rgb = lerp(sampledBaseColor.rgb, furSample.rgb, FurShells::ShellColor);
+	if (input.FurShell > 0.0 && FurShells::ShellColor > 0.0) {
+		float3 furColor = furSample.rgb;
+		if (FurShells::ShellEncoding > 0.0)
+			furColor = TransferFunctions::LinearToSRGB(furColor);
+		else if (FurShells::ShellEncoding < 0.0)
+			furColor = TransferFunctions::SRGBToLinear(furColor);
+		sampledBaseColor.rgb = lerp(sampledBaseColor.rgb, furColor, FurShells::ShellColor);
+	}
 #		endif
 #		if defined(ENABLE_LL) && defined(FACEGEN)
 	sampledBaseColor.rgb = GetFacegenBaseColor(sampledBaseColor.rgb, uv);

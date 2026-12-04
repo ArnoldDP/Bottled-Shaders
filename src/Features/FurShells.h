@@ -75,8 +75,11 @@ private:
 		float RootDarkening;
 		float ShellColor;
 		float RootTest;
+		float SingleChannel;
+		float ShellEncoding;
+		float Pad[2];
 	};
-	static_assert(sizeof(PerPass) == 32);
+	static_assert(sizeof(PerPass) == 48);
 
 	struct DeferredPass
 	{
