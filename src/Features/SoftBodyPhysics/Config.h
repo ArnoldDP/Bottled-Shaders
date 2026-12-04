@@ -1,5 +1,7 @@
 #pragma once
 
+#include <filesystem>
+
 // What the soft body reads of the feature's settings (SoftBodyPhysics.h fills it in). Kept as the plain struct the
 // simulation was written against, so the simulation's files stay free of the menu and the settings' storage.
 namespace SOMBody
@@ -17,4 +19,8 @@ namespace SOMBody
 
 		static Config& Get();
 	};
+
+	/// Where solved cages and modes are kept between sessions: a folder of this machine's own, not the documents
+	/// folder (which a cloud drive may be syncing: the files run to gigabytes). Empty when it cannot be found.
+	std::filesystem::path CacheDir();
 }

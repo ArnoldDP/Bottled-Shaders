@@ -3,6 +3,8 @@
 
 #include "Modal.h"
 
+#include "Config.h"
+
 #include <fstream>
 #include <future>
 #include <random>
@@ -236,30 +238,76 @@ namespace Modal
 					if (cnt[k] == 3) kg += m[first[k]];
 				out.movingKg = float(kg);
 			}
-			// the lowest modes: subspace iteration on K^-1 M with Rayleigh-Ritz, a few more vectors than wanted
-			const int       want = int(std::min<std::uint32_t>(kModes, std::uint32_t(N / 4)));
-			const int       p = std::min(want * 2, want + 12);
-			Eigen::MatrixXd X(N, p);
-			std::mt19937    rng(1234);
-			std::uniform_real_distribution<double> u(-1.0, 1.0);
-			for (int i = 0; i < N; ++i)
-				for (int j = 0; j < p; ++j) X(i, j) = u(rng);
-			Eigen::VectorXd lamPrev = Eigen::VectorXd::Zero(want), lamNow;
-			Eigen::MatrixXd Q;
+			// the modes solved for (the rest of kModes stay empty: the shader's layout is for kModes). The lowest eight are the
+			// part's sway each way, its twists and its first ripples; each one more costs every round of the search below
+			constexpr std::uint32_t kSolveModes = 8;
+			const int       want = int(std::min<std::uint32_t>(kSolveModes, std::uint32_t(N / 4)));
+			// The lowest modes are the largest of K^-1 M. Subspace iteration (as it was) took 10-15 rounds of 16 solves each to
+			// settle them: most of a body's wait, measured. A block Krylov space reaches them in far fewer: from a few random
+			// vectors, K^-1 M is applied again and again, each result kept orthogonal (in M) to all before, and the modes are
+			// read from the whole space at once (Rayleigh-Ritz); then one round of the old iteration on the best of them
+			// tightens what the space left loose. About 40 solves in all.
+			constexpr int kBlock = 4, kBlocks = 8;
 			const auto tIter = std::chrono::steady_clock::now();
 			int        iters = 0;
-			for (int it = 0; it < 60; ++it) {
-				if (a_stop && a_stop->load(std::memory_order_relaxed)) return Part{};
-				++iters;
-				Eigen::MatrixXd Y = solve(m.asDiagonal() * X);
+			// B's columns made orthonormal in M among themselves; false when they have gone dependent
+			auto orthonormal = [&](Eigen::MatrixXd& B) {
+				const Eigen::MatrixXd G = B.transpose() * (m.asDiagonal() * B);
+				Eigen::LLT<Eigen::MatrixXd> llt(0.5 * (G + G.transpose()));
+				if (llt.info() != Eigen::Success) return false;
+				llt.matrixL().transpose().solveInPlace<Eigen::OnTheRight>(B);
+				return B.allFinite();
+			};
+			// the modes of the space Y spans, lowest first: Y's columns become them
+			Eigen::VectorXd lamNow;
+			auto ritz = [&](Eigen::MatrixXd& Y) {
 				const Eigen::MatrixXd Kr = Y.transpose() * (K * Y);
-				const Eigen::MatrixXd Mr = Y.transpose() * m.asDiagonal() * Y;
+				const Eigen::MatrixXd Mr = Y.transpose() * (m.asDiagonal() * Y);
 				Eigen::GeneralizedSelfAdjointEigenSolver<Eigen::MatrixXd> es(0.5 * (Kr + Kr.transpose()), 0.5 * (Mr + Mr.transpose()));
-				X = Y * es.eigenvectors();  // ascending
-				lamNow = es.eigenvalues().head(want);
-				if (it > 3 && ((lamNow - lamPrev).cwiseAbs().array() / lamNow.cwiseAbs().array().max(1e-12)).maxCoeff() < 1e-7) break;
-				lamPrev = lamNow;
+				if (es.info() != Eigen::Success) return false;
+				Y = Y * es.eigenvectors();  // ascending
+				lamNow = es.eigenvalues();
+				return true;
+			};
+			const int       block = std::min(kBlock, std::max(1, N / 8));
+			Eigen::MatrixXd Q(N, block * kBlocks);
+			int             cols = 0;
+			{
+				std::mt19937                           rng(1234);
+				std::uniform_real_distribution<double> u(-1.0, 1.0);
+				Eigen::MatrixXd V(N, block);
+				for (int i = 0; i < N; ++i)
+					for (int j = 0; j < block; ++j) V(i, j) = u(rng);
+				if (!orthonormal(V)) {
+					logger::warn("modal: {}: no start for the mode search", pt.name);
+					return out;
+				}
+				Q.leftCols(block) = V, cols = block;
+				for (int j = 1; j < kBlocks && cols + block <= N; ++j) {
+					if (a_stop && a_stop->load(std::memory_order_relaxed)) return Part{};
+					++iters;
+					Eigen::MatrixXd W = solve(m.asDiagonal() * V);
+					for (int pass = 0; pass < 2; ++pass)  // twice: once leaves what rounding put back
+						W -= Q.leftCols(cols) * (Q.leftCols(cols).transpose() * (m.asDiagonal() * W));
+					if (!orthonormal(W)) break;  // the space is all there is
+					Q.middleCols(cols, block) = W, cols += block;
+					V = std::move(W);
+				}
 			}
+			Eigen::MatrixXd X = Q.leftCols(cols);
+			if (cols < want || !ritz(X)) {
+				logger::warn("modal: {}: mode search failed ({} vectors for {} modes)", pt.name, cols, want);
+				return out;
+			}
+			{
+				// one round on the lowest few more than wanted
+				if (a_stop && a_stop->load(std::memory_order_relaxed)) return Part{};
+				const int keep = std::min(cols, want + 4);
+				Eigen::MatrixXd Y = solve(m.asDiagonal() * X.leftCols(keep));
+				++iters;
+				if (Y.allFinite() && ritz(Y)) X = std::move(Y);
+			}
+			lamNow = Eigen::VectorXd(lamNow.head(want));
 			out.modes = std::uint32_t(want);
 			out.w.resize(want), out.P.resize(want);
 			Eigen::MatrixXd phi = X.leftCols(want);
@@ -276,7 +324,7 @@ namespace Modal
 			for (int k = 0; k < want; ++k)
 				for (int a = 0; a < 3; ++a) out.P[k][a] = float(phi.col(k).dot(F.col(a)));
 			Eigen::MatrixXd S = solve(F);
-			logger::info("modal: {}: {} unknowns; stiffness factored in {:.0f} ms, {} iterations in {:.0f} ms", pt.name, N, factorMs, iters,
+			logger::info("modal: {}: {} unknowns; stiffness factored in {:.0f} ms, {} rounds of the mode search in {:.0f} ms", pt.name, N, factorMs, iters,
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tIter).count());
 			for (int k = 0; k < want; ++k)
 				for (int a = 0; a < 3; ++a) S.col(a) -= phi.col(k) * (double(out.P[k][a]) / (double(out.w[k]) * out.w[k]));
@@ -320,7 +368,7 @@ namespace Modal
 	namespace
 	{
 		// the cache: one file per part, named by a hash of everything its modes come from
-		constexpr std::uint32_t kCacheVersion = 3;  // raise when the solve changes: the only thing that makes a cached part stale
+		constexpr std::uint32_t kCacheVersion = 5;  // raise when the solve changes: the only thing that makes a cached part stale
 
 		struct Hash
 		{
@@ -350,9 +398,9 @@ namespace Modal
 
 		std::filesystem::path CachePath(std::uint64_t a_key)
 		{
-			auto dir = SKSE::log::log_directory();
-			if (!dir) return {};
-			return *dir / "SOMBody Physics modes" / fmt::format("{:016x}.bin", a_key);
+			const auto dir = SOMBody::CacheDir();
+			if (dir.empty()) return {};
+			return dir / "modes" / fmt::format("{:016x}.bin", a_key);
 		}
 
 		template <class T>

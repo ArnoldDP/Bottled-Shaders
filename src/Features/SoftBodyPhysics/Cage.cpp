@@ -3,6 +3,8 @@
 
 #include "Cage.h"
 
+#include "Config.h"
+
 #include <fstream>
 
 #include <DirectXPackedVector.h>
@@ -44,11 +46,13 @@ namespace Cage
 			float                              grow{ 0.0f };
 		};
 		const PartDef kParts[] = {
-			{ "L breast", { { "L Breast" } }, Kind::Mass, 0.65f, 0.75f },  // finer: a mesh's breast is fine (0.4 edges), and a hand's dent is small
-			{ "R breast", { { "R Breast" } }, Kind::Mass, 0.65f, 0.75f },
-			{ "L butt", { { "NPC L Butt" } }, Kind::Mass, 1.0f, 3.0f, 10.0f },  // 3BA paints the cheek only: on up over the hip and lower back, down past the fold
-			{ "R butt", { { "NPC R Butt" } }, Kind::Mass, 1.0f, 3.0f, 10.0f },
-			{ "belly", { { "NPC Belly" } }, Kind::Layer, 1.3f, 3.0f, 10.0f },
+			// the spacings are what the parts' modes need, not what a finger's dent does: the modes are broad, slow shapes, and a part's
+			// solve grows much faster than its points (at 0.65, 1.0 and 1.3 a body took 13-17 s to solve, at 1.2, 1.6 and 2.0 about a second; measured)
+			{ "L breast", { { "L Breast" } }, Kind::Mass, 1.5f, 0.75f },
+			{ "R breast", { { "R Breast" } }, Kind::Mass, 1.5f, 0.75f },
+			{ "L butt", { { "NPC L Butt" } }, Kind::Mass, 2.0f, 3.0f, 10.0f },  // 3BA paints the cheek only: on up over the hip and lower back, down past the fold
+			{ "R butt", { { "NPC R Butt" } }, Kind::Mass, 2.0f, 3.0f, 10.0f },
+			{ "belly", { { "NPC Belly" } }, Kind::Layer, 2.5f, 3.0f, 10.0f },
 		};
 		// the parts that are a way in: their own fine lattice and middle line, the pelvis yielding to them
 		bool IsLumen(const PartDef& a_def) { return std::string_view(a_def.name) == "canal" || std::string_view(a_def.name) == "anus"; }
@@ -1195,7 +1199,7 @@ namespace Cage
 
 		// the cache: a build keyed on everything it comes from (the drawn shape, its triangles and bones, the extras, and
 		// this file's own build: changed code builds afresh)
-		constexpr std::uint32_t kCacheVersion = 2;  // raise when the build changes: the only thing that makes a cached cage stale
+		constexpr std::uint32_t kCacheVersion = 4;  // raise when the build changes: the only thing that makes a cached cage stale
 
 		std::uint64_t InputKey(const Input& a_in)
 		{
@@ -1239,8 +1243,8 @@ namespace Cage
 
 		std::filesystem::path CachePath(std::uint64_t a_key)
 		{
-			auto dir = SKSE::log::log_directory();
-			return dir ? *dir / "SOMBody Physics cages" / fmt::format("{:016x}.bin", a_key) : std::filesystem::path{};
+			const auto dir = SOMBody::CacheDir();
+			return dir.empty() ? std::filesystem::path{} : dir / "cages" / fmt::format("{:016x}.bin", a_key);
 		}
 
 		void Save(const Result& r, std::uint64_t a_key)

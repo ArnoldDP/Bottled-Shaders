@@ -1824,7 +1824,9 @@ namespace SoftBody
 			const float dt = std::clamp(a_dt, 1e-4f, 0.1f);
 			std::array<float, 16 * kModalQ * 4> buf{};
 			const auto  now = std::chrono::steady_clock::now();
-			const bool  log = now - s.modalLogged > std::chrono::seconds(2);
+			// a line per part per body every two seconds (what each feels, what touches it): for finding a fault, off otherwise
+			constexpr bool kTrace = false;
+			const bool  log = kTrace && now - s.modalLogged > std::chrono::seconds(2);
 			const char* who = a_root && a_root->name.c_str() ? a_root->name.c_str() : "?";
 			for (std::size_t k = 0; k < s.modal.size(); ++k) {
 				const auto& mp = s.modal[k];

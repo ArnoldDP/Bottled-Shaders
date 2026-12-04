@@ -1,7 +1,8 @@
 #pragma once
 
-// The simulation's timing zones. They measure nothing yet: the calls stay where they were so the zones can be
-// given to this project's profiler without finding the places again.
+// The simulation's timing zones. One of them reaches the performance monitor: a body's whole update at its first
+// draw of the frame, CPU and GPU, as "SoftBodyPhysics::Update" (a row per body). The rest stay where they were,
+// measuring nothing, so finer rows can be added without finding the places again.
 struct ID3D11DeviceContext;
 
 namespace SOMBody::Perf
@@ -30,9 +31,16 @@ namespace SOMBody::Perf
 		Count
 	};
 
-	struct Scope
+	class Scope
 	{
-		explicit Scope(Zone) {}
+	public:
+		explicit Scope(Zone a_zone);
+		~Scope();
+		Scope(const Scope&) = delete;
+		Scope& operator=(const Scope&) = delete;
+
+	private:
+		bool timed = false;
 	};
 	inline bool On() { return false; }
 	inline void GpuStart(ID3D11DeviceContext*, const char*) {}

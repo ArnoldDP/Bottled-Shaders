@@ -1,6 +1,10 @@
 #include "SoftBodyPhysics.h"
 
 #include "Globals.h"
+#include "Profiler.h"
+#include "SoftBodyPhysics/Perf.h"
+
+#include <ShlObj.h>
 #include "SoftBodyPhysics/Config.h"
 #include "SoftBodyPhysics/SoftBody.h"
 #include "Utils/DebugSection.h"
@@ -21,6 +25,34 @@ SOMBody::Config& SOMBody::Config::Get()
 {
 	static Config singleton;
 	return singleton;
+}
+
+std::filesystem::path SOMBody::CacheDir()
+{
+	static const std::filesystem::path dir = [] {
+		std::filesystem::path found;
+		PWSTR local = nullptr;
+		if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)) && local)
+			found = std::filesystem::path(local) / "Bottled Shaders" / "Soft Body Cache";
+		CoTaskMemFree(local);
+		return found;
+	}();
+	return dir;
+}
+
+SOMBody::Perf::Scope::Scope(Zone a_zone)
+{
+	// The profiler times one pass at a time, so only the outermost zone is a pass.
+	if (a_zone == Zone::SoftDraw && globals::profiler) {
+		globals::profiler->BeginPass("SoftBodyPhysics::Update");
+		timed = true;
+	}
+}
+
+SOMBody::Perf::Scope::~Scope()
+{
+	if (timed)
+		globals::profiler->EndPass();
 }
 
 void SoftBodyPhysics::Apply()
