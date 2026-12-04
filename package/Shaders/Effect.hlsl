@@ -1039,12 +1039,13 @@ PS_OUTPUT main(PS_INPUT input)
 		// One call site: each GetShadowedSceneLight inlines the whole view-ray shadow loop.
 		const float3 sceneLight = ShadowSampling::GetSceneLightingColor(input.WorldPosition.xyz);
 		const float3 shadowedLight = GetShadowedSceneLight(sceneLight, input.WorldPosition.xyz, input.Position.xy, nativeDepth, shadowVariance);
+		const float shadowedLuminanceRatio = Color::RGBToLuminance(shadowedLight) / max(Color::RGBToLuminance(sceneLight), EPSILON_DIVISION);
 #		if defined(PHYSICAL_SKY)
 		if (SharedData::physSkyData.enabled && SharedData::physSkyData.lightSkyStatics)
-			lightColor = baseColor.xyz * shadowedLight * SharedData::physSkyData.skyStaticsBrightness / Math::PI;
+			lightColor = baseColor.xyz * sceneLight * shadowedLuminanceRatio * SharedData::physSkyData.skyStaticsBrightness / Math::PI;
 		else
 #		endif
-			lightColor *= Color::RGBToLuminance(shadowedLight) / max(Color::RGBToLuminance(sceneLight), EPSILON_DIVISION) * GetAuthoredColorScale(sceneLight);
+			lightColor *= shadowedLuminanceRatio * GetAuthoredColorScale(sceneLight);
 	}
 #	endif
 
