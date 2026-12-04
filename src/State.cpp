@@ -568,6 +568,43 @@ namespace
 		}
 		return diff;
 	}
+
+	struct RenamedFeature
+	{
+		std::string_view oldName;
+		std::string_view newName;
+		std::string_view oldShortName;
+		std::string_view newShortName;
+	};
+
+	constexpr RenamedFeature kRenamedFeatures[] = {
+		{ "Footstep Particles", "Particle Simulation", "FootstepParticles", "ParticleSim" },
+	};
+
+	/** @brief Moves a renamed feature's saved settings and its Disable at Boot entry to the new names, keeping anything already saved under them. */
+	void MigrateRenamedFeatures(json& a_userSettings)
+	{
+		for (const auto& rename : kRenamedFeatures) {
+			const std::string oldName(rename.oldName);
+			const std::string newName(rename.newName);
+			if (const auto found = a_userSettings.find(oldName); found != a_userSettings.end()) {
+				if (!a_userSettings.contains(newName))
+					a_userSettings[newName] = *found;
+				a_userSettings.erase(oldName);
+				logger::info("Migrated settings of renamed feature '{}' to '{}'", oldName, newName);
+			}
+			const auto boot = a_userSettings.find("Disable at Boot");
+			if (boot == a_userSettings.end() || !boot->is_object())
+				continue;
+			const std::string oldShort(rename.oldShortName);
+			const std::string newShort(rename.newShortName);
+			if (const auto found = boot->find(oldShort); found != boot->end()) {
+				if (!boot->contains(newShort))
+					(*boot)[newShort] = *found;
+				boot->erase(oldShort);
+			}
+		}
+	}
 }
 
 void State::Load(bool a_allowReload)
@@ -607,6 +644,7 @@ void State::Load(bool a_allowReload)
 	} else {
 		logger::info("No usable user config at: {}", userConfigFilePath.string());
 	}
+	MigrateRenamedFeatures(userSettings);
 
 	// Before the layering below, so a newly applied default pack's Baseline and boot toggles take effect this launch.
 	const auto defaultPackBootToggles = UnifiedPresetCatalog::GetSingleton().ApplyDefaultPackIfNew();
@@ -1458,10 +1496,10 @@ void State::ModifyShaderLookup(const RE::BSShader& a_shader, uint& a_vertexDescr
 					if (globals::features::snowCover.loaded &&
 						(a_pixelDescriptor & (uint32_t)SIE::ShaderCache::LightingShaderFlags::TruePbr) &&
 						!(a_pixelDescriptor & (uint32_t)SIE::ShaderCache::LightingShaderFlags::Skinned) &&
-						technique != (uint32_t)SIE::ShaderCache::LightingShaderTechniques::Facegen &&
-						technique != (uint32_t)SIE::ShaderCache::LightingShaderTechniques::FacegenRGBTint &&
-						technique != (uint32_t)SIE::ShaderCache::LightingShaderTechniques::Hair &&
-						technique != (uint32_t)SIE::ShaderCache::LightingShaderTechniques::Eye)
+						technique != SIE::ShaderCache::LightingShaderTechniques::Facegen &&
+						technique != SIE::ShaderCache::LightingShaderTechniques::FacegenRGBTint &&
+						technique != SIE::ShaderCache::LightingShaderTechniques::Hair &&
+						technique != SIE::ShaderCache::LightingShaderTechniques::Eye)
 						a_pixelDescriptor &= ~(uint32_t)SIE::ShaderCache::LightingShaderFlags::AnisoLighting;
 				}
 

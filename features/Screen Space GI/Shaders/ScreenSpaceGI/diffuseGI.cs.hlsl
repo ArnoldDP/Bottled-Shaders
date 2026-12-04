@@ -207,10 +207,10 @@ void IntegrateBitfield(
 #if defined(DYNAMIC_CUBEMAPS)
 float3 SampleDiffuseFallbackCubemap(float3 worldPos, float3 worldNormal, float3 worldDir, float3 iblRatio)
 {
-	float3 envSampleRaw = EnvTexture.SampleLevel(samplerLinearClamp, worldDir, SSGI_FALLBACK_MIP);
-
 	[branch] if (SharedData::InInterior)
-		return ColorManagement::SceneToLinear(envSampleRaw);
+		return ColorManagement::SceneToLinear(Color::Ambient(max(0, SharedData::GetAmbient(worldDir))));
+
+	float3 envSampleRaw = EnvTexture.SampleLevel(samplerLinearClamp, worldDir, SSGI_FALLBACK_MIP);
 
 	float3 envColor = envSampleRaw;
 

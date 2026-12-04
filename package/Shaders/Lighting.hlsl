@@ -46,6 +46,10 @@
 #	include "FurShells/FurShells.hlsli"
 #endif
 
+#if defined(BLOOD_AND_DIRT) && defined(SKINNED) && !defined(EYE) && defined(PSHADER)
+#	include "BloodAndDirt/BloodAndDirt.hlsli"
+#endif
+
 #if defined(DETAIL_MAPS)
 #	include "DetailMaps/DetailMaps.hlsli"
 #endif
@@ -1877,6 +1881,29 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	}
 #	endif
 
+#	if defined(BLOOD_AND_DIRT) && defined(SKINNED) && !defined(EYE)
+	float grimeBloodCover = 0.0;
+	[branch] if (BloodAndDirt::IsActive())
+	{
+		float grimeDirt, grimeBlood, grimeWet;
+		BloodAndDirt::Apply(input.ModelPosition.xyz, input.WorldPosition.xyz, viewDirection, baseColor.xyz, grimeDirt, grimeBlood, grimeWet);
+		grimeBloodCover = grimeBlood;
+		float grimeWetRatio = grimeBlood > 1e-3 ? saturate(grimeWet / grimeBlood) : 0.0;
+		float bloodRoughness = lerp(0.45, 0.18, grimeWetRatio);
+#		if defined(TRUE_PBR)
+		float grimeCover = saturate(max(grimeDirt, grimeBlood));
+		rawRMAOS.x = lerp(lerp(rawRMAOS.x, max(rawRMAOS.x, 0.85), grimeDirt), bloodRoughness, grimeBlood);
+		rawRMAOS.y *= 1.0 - grimeCover;
+		rawRMAOS.w = lerp(rawRMAOS.w, 0.04, grimeCover);
+#		else
+		glossiness = lerp(glossiness * (1.0 - 0.6 * grimeDirt), lerp(0.5, 0.82, grimeWetRatio), grimeBlood);
+#		endif
+#		if defined(CS_SKIN_SHADING)
+		skinRoughness = lerp(lerp(skinRoughness, max(skinRoughness, 0.85), grimeDirt), bloodRoughness, grimeBlood);
+#		endif
+	}
+#	endif
+
 #	if defined(LOD_LAND_BLEND)
 	float4 lodLandColor;
 	float4 sampledLodLandColor;
@@ -3595,6 +3622,10 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	if (!enableVanillaFresnel)
 #		endif
 		indirectLobeWeights.specular *= envMask;
+#	endif
+
+#	if defined(BLOOD_AND_DIRT) && defined(SKINNED) && !defined(EYE)
+	indirectLobeWeights.specular *= 1.0 - grimeBloodCover;
 #	endif
 
 #	if !defined(TRUE_PBR)

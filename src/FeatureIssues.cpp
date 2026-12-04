@@ -97,7 +97,15 @@ namespace FeatureIssues
 									 .userMessage = "This functionality is now built into Bottled Shaders. Remove the old feature as it's no longer needed.",
 									 .removedInVersion = { 0, 8, 0 },
 									 .modifiedShaderDirectory = true,
-									 .issueType = FeatureIssueInfo::IssueType::OBSOLETE } }
+									 .issueType = FeatureIssueInfo::IssueType::OBSOLETE } },
+		{ "FootstepParticles", { .shortName = "FootstepParticles",
+								   .displayName = "Footstep Particles",
+								   .rejectionReason = "Renamed to Particle Simulation",
+								   .replacementFeature = "ParticleSim",
+								   .userMessage = "Footstep Particles is now Particle Simulation. Your settings carry over; remove the old FootstepParticles files.",
+								   .removedInVersion = { 2, 0, 0 },
+								   .modifiedShaderDirectory = false,
+								   .issueType = FeatureIssueInfo::IssueType::OBSOLETE } }
 	};
 
 	const std::vector<FeatureIssueInfo>& GetFeatureIssues()

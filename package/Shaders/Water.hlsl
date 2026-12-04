@@ -25,11 +25,11 @@ VS_OUTPUT main(VS_INPUT input)
 {
 	VS_OUTPUT vsout;
 
-#	ifdef REVERSE_Z
+#		ifdef REVERSE_Z
 	float z = input.Position.z - min(1, 1e-4 * max(0, input.Position.z - 70000)) * 0.5;
-#	else
+#		else
 	float z = min(1, 1e-4 * max(0, input.Position.z - 70000)) * 0.5 + input.Position.z;
-#	endif
+#		endif
 	vsout.Position = float4(input.Position.xy, z, 1);
 
 	return vsout;
@@ -356,6 +356,38 @@ Texture2D<float4> FlowMapTex : register(t8);
 Texture2D<float4> FlowMapNormalsTex : register(t9);
 Texture2D<float4> SSRReflectionTex : register(t10);
 Texture2D<float4> RawSSRReflectionTex : register(t11);
+
+#		if defined(PARTICLE_SIM)
+Texture2D<float2> BloodDyeTex : register(t13);
+
+cbuffer BloodDyePerFrame : register(b10)
+{
+	float4 BloodDyeParams;
+};
+
+float3 ApplyBloodDye(float3 color, float2 worldPosition)
+{
+	[branch] if (BloodDyeParams.w > 0.0)
+	{
+		float2 uv = (worldPosition - BloodDyeParams.xy) / BloodDyeParams.z + 0.5;
+		[branch] if (all(uv > 0.0) && all(uv < 1.0))
+		{
+			uint width, height;
+			BloodDyeTex.GetDimensions(width, height);
+			float2 texel = uv * float2(width, height) - 0.5;
+			int2 corner = int2(floor(texel));
+			float2 blend = texel - corner;
+			float2 dye = lerp(lerp(BloodDyeTex.Load(int3(corner, 0)), BloodDyeTex.Load(int3(corner + int2(1, 0), 0)), blend.x),
+				lerp(BloodDyeTex.Load(int3(corner + int2(0, 1), 0)), BloodDyeTex.Load(int3(corner + int2(1, 1), 0)), blend.x), blend.y);
+			float2 amount = 1.0 - exp(-max(dye, 0.0) * 1.25);
+			float luminance = dot(color, float3(0.2126, 0.7152, 0.0722));
+			color = lerp(color, color * float3(0.75, 0.06, 0.05) + luminance * float3(0.3, 0.004, 0.004), amount.x);
+			color = lerp(color, color * float3(0.3, 0.6, 0.06) + luminance * float3(0.1, 0.16, 0.01), amount.y);
+		}
+	}
+	return color;
+}
+#		endif
 
 cbuffer PerTechnique : register(b0)
 {
@@ -926,11 +958,11 @@ WaterNormalData GetWaterNormal(PS_INPUT input, float distanceFactor, float norma
 float GetScreenDepthWater(float2 screenPosition)
 {
 	float depth = DepthTex.Load(float3(screenPosition, 0)).x;
-#ifdef REVERSE_Z
+#			ifdef REVERSE_Z
 	return (CameraDataWater.w / (depth * CameraDataWater.z + CameraDataWater.y));
-#else
+#			else
 	return (CameraDataWater.w / (-depth * CameraDataWater.z + CameraDataWater.x));
-#endif
+#			endif
 }
 
 float3 GetWaterSpecularColor(PS_INPUT input, float3 normal, float3 viewDirection, float distanceFactor, float skylightingSpecular)
@@ -1317,6 +1349,10 @@ PS_OUTPUT main(PS_INPUT input)
 #				endif
 
 	DiffuseOutput diffuseOutput = GetWaterDiffuseColor(input, normal, viewDirection, distanceMul, depthControl.y, fresnel, viewPosition, depth);
+#				if defined(PARTICLE_SIM)
+	diffuseOutput.refractionColor = ApplyBloodDye(diffuseOutput.refractionColor, input.WPosition.xy + FrameBuffer::CameraPosAdjust.xy);
+	diffuseOutput.refractionDiffuseColor = ApplyBloodDye(diffuseOutput.refractionDiffuseColor, input.WPosition.xy + FrameBuffer::CameraPosAdjust.xy);
+#				endif
 
 	float3 specularLighting = 0;
 	float3 interiorLightIrradiance = 0;
@@ -1464,9 +1500,9 @@ PS_OUTPUT main(PS_INPUT input)
 #						endif
 
 #						if defined(IBL)
-	if (SharedData::iblSettings.EnableIBL) {
-		fogColor = ImageBasedLighting::GetFogIBLColor(fogColor, input.WPosition.xyz);
-	}
+		if (SharedData::iblSettings.EnableIBL) {
+			fogColor = ImageBasedLighting::GetFogIBLColor(fogColor, input.WPosition.xyz);
+		}
 #						endif
 #						if defined(EXP_HEIGHT_FOG)
 		if (SharedData::exponentialHeightFogSettings.enabled) {
@@ -1534,9 +1570,9 @@ PS_OUTPUT main(PS_INPUT input)
 #						endif
 
 #						if defined(IBL)
-	if (SharedData::iblSettings.EnableIBL) {
-		preFogColor = ImageBasedLighting::GetFogIBLColor(preFogColor, input.WPosition.xyz);
-	}
+		if (SharedData::iblSettings.EnableIBL) {
+			preFogColor = ImageBasedLighting::GetFogIBLColor(preFogColor, input.WPosition.xyz);
+		}
 #						endif
 #						if defined(EXP_HEIGHT_FOG)
 		if (SharedData::exponentialHeightFogSettings.enabled) {
@@ -1573,9 +1609,9 @@ PS_OUTPUT main(PS_INPUT input)
 		}
 #						endif
 #						if defined(IBL)
-	if (SharedData::iblSettings.EnableIBL) {
-		fogColor = ImageBasedLighting::GetFogIBLColor(fogColor, input.WPosition.xyz);
-	}
+		if (SharedData::iblSettings.EnableIBL) {
+			fogColor = ImageBasedLighting::GetFogIBLColor(fogColor, input.WPosition.xyz);
+		}
 #						endif
 		refractionColor = lerp(refractionColor, fogColor, fogFactor);
 	}

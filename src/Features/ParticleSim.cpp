@@ -1,0 +1,3233 @@
+#include "ParticleSim.h"
+
+#include "Deferred.h"
+#include "Features/BloodAndDirt.h"
+#include "Features/CloudShadows.h"
+#include "Features/Effects11.h"
+#include "Features/ExponentialHeightFog.h"
+#include "Features/IBL.h"
+#include "Features/LightLimitFix.h"
+#include "Features/LinearLighting.h"
+#include "Features/PhysicalSky.h"
+#include "Features/ReverseZ.h"
+#include "Features/Skylighting.h"
+#include "Features/SnowCover.h"
+#include "Features/SnowDeformation.h"
+#include "Features/TerrainBlending.h"
+#include "Features/TerrainShadows.h"
+#include "Features/UnifiedWater.h"
+#include "Features/WetnessEffects.h"
+#include "Globals.h"
+#include "ShaderCache.h"
+#include "State.h"
+#include "Utils/D3D.h"
+#include "Utils/DebugSection.h"
+#include "Utils/Game.h"
+#include "Utils/UI.h"
+
+#define I18N_KEY_PREFIX "feature.particle_sim."
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
+	ParticleSim::Settings,
+	Enabled,
+	IncludeNPCs,
+	UseWetnessEffects,
+	UseSnowCover,
+	MaxDistance,
+	DustIntensity,
+	SnowIntensity,
+	SplashIntensity,
+	WadeIntensity,
+	BreathIntensity,
+	LeafIntensity,
+	LeafSize,
+	LeafGroundTime,
+	LeavesReact,
+	LeavesInWind,
+	FallingLeafIntensity,
+	SeedPuffIntensity,
+	AmbientDistance,
+	FireflyIntensity,
+	FireflyBrightness,
+	FirefliesWarmMonthsOnly,
+	ForceIntensity,
+	PollenIntensity,
+	InsectIntensity,
+	BloodSprayIntensity,
+	BloodStainTime,
+	BloodPools,
+	BloodInWater,
+	UndeadBleed,
+	HideVanillaBlood,
+	ParticleSize,
+	Lifetime,
+	Opacity,
+	SurfaceOverride)
+
+namespace
+{
+	constexpr uint32_t kSlotsPerEvent = 64;
+	constexpr uint32_t kMaxParticles = 16384;
+	constexpr uint32_t kMaxEventsPerFrame = 256;
+	constexpr uint32_t kMaxPendingFootsteps = 256;
+	constexpr float kGravity = 686.0f;
+	constexpr float kMaxDeltaTime = 0.1f;
+	constexpr float kMaxParticleLifetime = 2.2f;
+	constexpr float kTeleportDistance = 4096.0f;
+	constexpr float kSoftDistance = 12.0f;
+	constexpr uint32_t kWadeSlots = 32;
+	constexpr uint32_t kMaxWadesPerOwner = 2;
+	constexpr uint32_t kMaxWadeEventsPerFrame = 32;
+	constexpr uint32_t kWadeForgetFrames = 30;
+	constexpr float kWadeSpacing = 32.0f;
+	constexpr float kWadeMinSpeed = 60.0f;
+	constexpr float kMaxWadeSpeed = 900.0f;
+	constexpr float kWadeFrontMargin = 3.0f;
+	constexpr float kWadeSpeedSmoothing = 0.08f;
+	constexpr float kWadePowder = 11.0f;
+	constexpr float kWadeClods = 5.0f;
+	constexpr uint32_t kBreathSlots = 4;
+	constexpr uint32_t kBreathForgetFrames = 120;
+	constexpr float kBreathMaxDistance = 2048.0f;
+	constexpr float kBreathInterval = 3.4f;
+	constexpr float kBreathExhale = 0.55f;
+	constexpr float kBreathEmitInterval = 0.09f;
+	constexpr float kBreathSnowThreshold = 0.15f;
+	constexpr uint32_t kMaxLeaves = 16384;
+	constexpr uint32_t kMaxDecals = 4096;
+	constexpr uint32_t kMaxPuddles = 64;
+	constexpr uint32_t kSprayDecals = kMaxDecals - kMaxPuddles;
+	constexpr uint32_t kMaxBuffered = kMaxParticles + kMaxLeaves + kMaxDecals;
+	constexpr uint32_t kMaxLeavesPerEvent = 24;
+	constexpr float kLeavesPerStep = 9.0f;
+	constexpr float kLeafFlightTime = 6.0f;
+	constexpr float kMoverMinSpeed = 25.0f;
+	constexpr float kNoWater = -1.0e9f;
+	constexpr uint32_t kDyeSize = 512;
+	constexpr float kDyeExtent = 4096.0f;
+	constexpr float kDyeSnap = 64.0f;
+	constexpr float kDyeHalfLife = 14.0f;
+	constexpr float kDyeLifetime = 110.0f;
+	constexpr float kDyeDiffusionRate = 3.0f;
+	constexpr float kDyeFlowSpeed = 45.0f;
+	constexpr float kDyeLeakTime = 9.0f;
+	constexpr float kDyeLeakRate = 0.8f;
+	constexpr float kDyeLeakRadius = 30.0f;
+	constexpr uint32_t kDyeTextureSlot = 13;
+	constexpr uint32_t kLeafFlagReact = 1u << 0;
+	constexpr uint32_t kLeafFlagHighlight = 1u << 1;
+	constexpr uint32_t kLeafEventLandSlope = 1u << 0;
+	constexpr float kLandSlopeProbe = 48.0f;
+	constexpr float kMaxLandSlope = 1.2f;
+	constexpr uint32_t kLeafEventAmbient = 1u << 1;
+	constexpr float kAmbientAttemptsPerSecond = 40.0f;
+	constexpr uint32_t kMaxAmbientPerFrame = 6;
+	constexpr uint32_t kMaxAmbientPerFrameCap = 12;
+	constexpr float kSeedPuffShare = 0.35f;
+	constexpr float kAmbientCluster = 10.0f;
+	constexpr uint32_t kMaxAmbientCluster = 24;
+	constexpr float kAmbientNear = 80.0f;
+	constexpr float kAmbientFar = 700.0f;
+	constexpr float kAmbientHalfAngle = 1.0f;
+	constexpr float kGrassHeight = 45.0f;
+	constexpr float kCanopyHeight = 380.0f;
+	constexpr float kFireflyProbesPerSecond = 8.0f;
+	constexpr uint32_t kMaxFireflyPerFrame = 2;
+	constexpr float kFireflyCluster = 4.0f;
+	constexpr uint32_t kMaxFireflyCluster = 8;
+	constexpr float kPollenProbesPerSecond = 10.0f;
+	constexpr float kGnatProbesPerSecond = 1.2f;
+	constexpr uint32_t kMaxPollenCluster = 16;
+	constexpr float kPollenHover = 160.0f;
+	constexpr uint32_t kMaxPendingHits = 64;
+	constexpr float kHitMaxOffset = 600.0f;
+	constexpr uint32_t kMaxForceSources = 16;
+	constexpr float kPollenNear = 40.0f;
+	constexpr float kPollenFar = 500.0f;
+	constexpr float kGnatNear = 60.0f;
+	constexpr float kGnatFar = 650.0f;
+	constexpr float kBlockerStandingRadius = 0.27f;
+	constexpr float kBlockerRagdollShrink = 0.75f;
+	constexpr float kBoneBlockerReach = 260.0f;
+	constexpr float kBoneBlockerWindow = 4.0f;
+	constexpr uint32_t kBoneBlockerActors = 2;
+
+	bool GetNodePosition(RE::NiAVObject* a_root, const RE::BSFixedString& a_name, RE::NiPoint3& o_position)
+	{
+		const auto node = a_root ? a_root->GetObjectByName(a_name) : nullptr;
+		if (!node || !std::isfinite(node->world.translate.x) || !std::isfinite(node->world.translate.y) || !std::isfinite(node->world.translate.z))
+			return false;
+		o_position = node->world.translate;
+		return true;
+	}
+
+	RE::NiPoint3 GetTorsoPosition(RE::Actor* a_actor)
+	{
+		static const RE::BSFixedString spine{ "NPC Spine2 [Spn2]" };
+		RE::NiPoint3 position;
+		if (GetNodePosition(a_actor->Get3D(false), spine, position) && position.GetDistance(a_actor->GetPosition()) < 1000.0f)
+			return position;
+		const float height = a_actor->GetHeight();
+		return a_actor->GetPosition() + RE::NiPoint3{ 0.0f, 0.0f, (std::isfinite(height) && height > 0.0f ? height : 128.0f) * 0.55f };
+	}
+	constexpr float kFireflyNear = 120.0f;
+	constexpr float kFireflyFar = 900.0f;
+	constexpr float kFireflyHover = 110.0f;
+	constexpr float kCellSize = 4096.0f;
+	constexpr float kQuadSize = 2048.0f;
+	constexpr float kLandVertexSpacing = 128.0f;
+	constexpr int kLandGridSize = 17;
+	constexpr int kLandLayers = 6;
+
+	constexpr uint32_t kTagLeft = 1u << 0;
+	constexpr uint32_t kTagRight = 1u << 1;
+	constexpr uint32_t kTagFront = 1u << 2;
+	constexpr uint32_t kTagBack = 1u << 3;
+	constexpr uint32_t kTagSprint = 1u << 4;
+	constexpr uint32_t kTagJump = 1u << 5;
+	constexpr uint32_t kTagLand = 1u << 6;
+	constexpr uint32_t kTagScuff = 1u << 7;
+
+	constexpr uint32_t kFrameFlagWetness = 1u << 0;
+	constexpr uint32_t kFrameFlagSnowCover = 1u << 1;
+	constexpr uint32_t kFrameFlagFog = 1u << 2;
+	constexpr uint32_t kFrameFlagInterior = 1u << 3;
+	constexpr uint32_t kFrameFlagBlanket = 1u << 4;
+	constexpr uint32_t kFrameFlagField = 1u << 5;
+	constexpr uint32_t kEventFlagLanding = 1u << 0;
+	constexpr uint32_t kEventFlagWade = 1u << 1;
+	constexpr uint32_t kEventFlagBreath = 1u << 2;
+	constexpr uint32_t kEventFlagDecal = 1u << 3;
+	constexpr uint32_t kDecalStyleBlood = 0;
+	constexpr uint32_t kDecalStylePuddle = 1;
+
+	constexpr float kPuddleDelay = 2.5f;
+	constexpr float kPuddleBoneClearance = 3.0f;
+	constexpr float kPuddleMinSize = 34.0f;
+	constexpr float kPuddleMaxSize = 50.0f;
+	constexpr float kPuddleMinLifetime = 90.0f;
+	constexpr float kBloodDropletsPerHit = 48.0f;
+	constexpr float kMinEmitterLod = 0.2f;
+
+	enum class HitBody
+	{
+		Unknown,
+		Flesh,
+		Other
+	};
+
+	std::string NormalizeModelPath(std::string_view a_path)
+	{
+		std::string path(a_path);
+		for (auto& character : path)
+			character = character == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+		while (!path.empty() && path.front() == '\\')
+			path.erase(0, 1);
+		if (path.starts_with("data\\"))
+			path.erase(0, 5);
+		if (path.starts_with("meshes\\"))
+			path.erase(0, 7);
+		return path;
+	}
+
+	HitBody ClassifyHitBody(const RE::BGSMaterialType* a_material)
+	{
+		if (!a_material)
+			return HitBody::Unknown;
+		switch (a_material->materialID) {
+		case RE::MATERIAL_ID::kSkinMetalLarge:
+		case RE::MATERIAL_ID::kSkinMetalSmall:
+		case RE::MATERIAL_ID::kMetalSolid:
+		case RE::MATERIAL_ID::kMetalHeavy:
+		case RE::MATERIAL_ID::kMetalLight:
+		case RE::MATERIAL_ID::kChainMetal:
+		case RE::MATERIAL_ID::kDraugrSkeleton:
+		case RE::MATERIAL_ID::kSkinSkeleton:
+		case RE::MATERIAL_ID::kBoneActor:
+		case RE::MATERIAL_ID::kBone:
+		case RE::MATERIAL_ID::kGhost:
+		case RE::MATERIAL_ID::kIce:
+		case RE::MATERIAL_ID::kIceForm:
+		case RE::MATERIAL_ID::kStone:
+		case RE::MATERIAL_ID::kStoneHeavy:
+		case RE::MATERIAL_ID::kStoneBroken:
+		case RE::MATERIAL_ID::kWood:
+		case RE::MATERIAL_ID::kWoodHeavy:
+		case RE::MATERIAL_ID::kWoodLight:
+			return HitBody::Other;
+		case RE::MATERIAL_ID::kSkin:
+		case RE::MATERIAL_ID::kSkinSmall:
+		case RE::MATERIAL_ID::kSkinLarge:
+		case RE::MATERIAL_ID::kMeat:
+		case RE::MATERIAL_ID::kOrganic:
+		case RE::MATERIAL_ID::kOrganicLarge:
+		case RE::MATERIAL_ID::kDragon:
+		case RE::MATERIAL_ID::kAlduin:
+		case RE::MATERIAL_ID::kInsect:
+		case RE::MATERIAL_ID::kDLC1DeerSkin:
+		case RE::MATERIAL_ID::kDLC1SabreCatPelt:
+			return HitBody::Flesh;
+		default:
+			break;
+		}
+
+		const char* rawName = a_material->materialName.c_str();
+		std::string name = rawName ? rawName : "";
+		std::ranges::transform(name, name.begin(), [](unsigned char a_char) { return static_cast<char>(std::tolower(a_char)); });
+		const auto has = [&name](std::string_view a_part) { return name.find(a_part) != std::string::npos; };
+		if (has("metal") || has("chain") || has("skeleton") || has("bone") || has("ghost") || has("ice") || has("stone") || has("wood"))
+			return HitBody::Other;
+		if (has("skin") || has("meat") || has("organic") || has("flesh") || has("dragon") || has("insect") || has("pelt") || has("fur"))
+			return HitBody::Flesh;
+		return HitBody::Unknown;
+	}
+
+	enum class BloodType : uint32_t
+	{
+		Red = 0,
+		Green = 1,
+		None = 2
+	};
+
+	BloodType ClassifyBlood(RE::Actor* a_actor, bool a_undeadBleed)
+	{
+		const auto race = a_actor->GetRace();
+		if (!race)
+			return BloodType::Red;
+		if (a_actor->HasKeywordString("ActorTypeDwarven") || a_actor->HasKeywordString("ActorTypeGhost"))
+			return BloodType::None;
+
+		const char* rawRaceName = race->GetFormEditorID();
+		std::string raceName = rawRaceName ? rawRaceName : "";
+		std::ranges::transform(raceName, raceName.begin(), [](unsigned char a_char) { return static_cast<char>(std::tolower(a_char)); });
+		const auto named = [&raceName](std::string_view a_part) { return raceName.find(a_part) != std::string::npos; };
+		if (named("skeleton") || named("ghost") || named("dwarven") || named("atronach") || named("wisp") || named("spriggan"))
+			return BloodType::None;
+		if (a_actor->HasKeywordString("ActorTypeUndead") && !a_actor->HasKeywordString("ActorTypeNPC"))
+			return a_undeadBleed ? BloodType::Red : BloodType::None;
+
+		const auto material = race->bloodImpactMaterial;
+		if (named("spider") || named("chaurus") || (material && material->materialID == RE::MATERIAL_ID::kInsect))
+			return BloodType::Green;
+		const HitBody body = ClassifyHitBody(material);
+		if (body == HitBody::Other)
+			return BloodType::None;
+		if (body == HitBody::Unknown && race->data.flags.any(RE::RACE_DATA::Flag::kDontShowBloodSpray))
+			return BloodType::None;
+		return BloodType::Red;
+	}
+
+	float EmitterLod(const RE::NiPoint3& a_cameraPosition, const RE::NiPoint3& a_position, float a_maxDistance)
+	{
+		const float distance = a_cameraPosition.GetDistance(a_position);
+		return std::clamp(1.0f - 0.8f * distance / std::max(a_maxDistance, 1.0f), kMinEmitterLod, 1.0f);
+	}
+
+	bool IsFinite(const RE::NiPoint3& a_point)
+	{
+		return std::isfinite(a_point.x) && std::isfinite(a_point.y) && std::isfinite(a_point.z);
+	}
+
+	RE::NiPoint3 Normalized(const RE::NiPoint3& a_vector, const RE::NiPoint3& a_fallback)
+	{
+		const float length = a_vector.Length();
+		return length > 1e-3f && std::isfinite(length) ? a_vector / length : a_fallback;
+	}
+
+	constexpr uint32_t kConstantSlots = 13;
+	constexpr uint32_t kCSResourceSlots = 8;
+	constexpr uint32_t kPSResourceSlots = 2;
+	constexpr uint32_t kPSSamplerSlots = 1;
+
+	constexpr std::array<const char*, static_cast<size_t>(ParticleSim::Surface::Count) + 1> kSurfaceNames{
+		"Auto", "Hard", "Dirt", "Gravel", "Sand", "Grass", "Mud", "Snow", "Ice", "Ash", "Water"
+	};
+
+	class DeathEventSink final : public RE::BSTEventSink<RE::TESDeathEvent>
+	{
+	public:
+		static DeathEventSink* GetSingleton()
+		{
+			static DeathEventSink sink;
+			return &sink;
+		}
+
+		RE::BSEventNotifyControl ProcessEvent(const RE::TESDeathEvent* a_event, RE::BSTEventSource<RE::TESDeathEvent>*) override
+		{
+			if (a_event && a_event->dead && a_event->actorDying) {
+				if (const auto actor = a_event->actorDying->As<RE::Actor>())
+					globals::features::particleSim.QueueDeath(actor->GetHandle());
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+
+	class FootstepEventSink final : public RE::BSTEventSink<RE::BGSFootstepEvent>
+	{
+	public:
+		static FootstepEventSink* GetSingleton()
+		{
+			static FootstepEventSink sink;
+			return &sink;
+		}
+
+		RE::BSEventNotifyControl ProcessEvent(const RE::BGSFootstepEvent* a_event, RE::BSTEventSource<RE::BGSFootstepEvent>*) override
+		{
+			if (a_event)
+				globals::features::particleSim.QueueFootstep(a_event->actor, a_event->tag);
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+
+	namespace PrecisionInterop
+	{
+		enum class InterfaceVersion : uint8_t
+		{
+			V1,
+			V2,
+			V3,
+			V4
+		};
+
+		enum class APIResult : uint8_t
+		{
+			OK,
+			AlreadyRegistered,
+			NotRegistered
+		};
+
+		struct PrecisionHitData
+		{
+			RE::Actor* attacker;
+			RE::TESObjectREFR* target;
+			RE::hkpRigidBody* hitRigidBody;
+			RE::hkpRigidBody* hittingRigidBody;
+			RE::NiPoint3 hitPos;
+			RE::NiPoint3 separatingNormal;
+			RE::NiPoint3 hitPointVelocity;
+			RE::hkpShapeKey hitBodyShapeKey;
+			RE::hkpShapeKey hittingBodyShapeKey;
+		};
+
+		using PostHitCallback = std::function<void(const PrecisionHitData&, const RE::HitData&)>;
+
+		class IVPrecision1
+		{
+		public:
+			virtual APIResult AddPreHitCallback(SKSE::PluginHandle a_handle, void* a_unused) noexcept = 0;
+			virtual APIResult AddPostHitCallback(SKSE::PluginHandle a_handle, PostHitCallback&& a_callback) noexcept = 0;
+		};
+
+		using RequestPluginAPI = void* (*)(InterfaceVersion);
+	}
+
+	uint64_t HitPairKey(const RE::ActorHandle& a_aggressor, const RE::ActorHandle& a_target)
+	{
+		return (static_cast<uint64_t>(a_aggressor.native_handle()) << 32) | a_target.native_handle();
+	}
+
+	struct BGSImpactManager_ProcessCombatImpact
+	{
+		static RE::BSEventNotifyControl thunk(RE::BSTEventSink<RE::BGSCombatImpactEvent>* a_this, const RE::BGSCombatImpactEvent* a_event, RE::BSTEventSource<RE::BGSCombatImpactEvent>* a_source)
+		{
+			if (a_event) {
+				if (const auto hit = *reinterpret_cast<const RE::HitData* const*>(a_event))
+					globals::features::particleSim.QueueCombatImpact(*hit);
+			}
+			return func(a_this, a_event, a_source);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	struct BSTempEffectParticle_Spawn
+	{
+		static RE::BSTempEffectParticle* thunk(RE::TESObjectCELL* a_cell, float a_lifetime, const char* a_modelName, const RE::NiMatrix3& a_rotation, const RE::NiPoint3& a_position, float a_scale, uint32_t a_flags, RE::NiAVObject* a_target)
+		{
+			auto& feature = globals::features::particleSim;
+			feature.NoteEffectSpawn(a_modelName, a_position);
+			if (feature.HandleEffectSpawn(a_modelName, a_position, a_target))
+				return nullptr;
+			return func(a_cell, a_lifetime, a_modelName, a_rotation, a_position, a_scale, a_flags, a_target);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	struct BSWaterShader_SetupGeometry
+	{
+		static void thunk(RE::BSShader* a_shader, RE::BSRenderPass* a_pass, uint32_t a_renderFlags)
+		{
+			func(a_shader, a_pass, a_renderFlags);
+			globals::features::particleSim.BindWaterDye();
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	struct BSShaderAccumulator_RenderEffects
+	{
+		static void thunk(RE::BSShaderAccumulator* a_accumulator, uint32_t a_renderFlags)
+		{
+			globals::features::particleSim.Render(a_accumulator);
+			func(a_accumulator, a_renderFlags);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	struct PipelineBackup
+	{
+		PipelineBackup() = default;
+		PipelineBackup(const PipelineBackup&) = delete;
+		PipelineBackup& operator=(const PipelineBackup&) = delete;
+		~PipelineBackup() { Release(); }
+
+		ID3D11ComputeShader* cs = nullptr;
+		ID3D11Buffer* csConstants[kConstantSlots] = {};
+		ID3D11ShaderResourceView* csResources[kCSResourceSlots] = {};
+		ID3D11UnorderedAccessView* csUAV = nullptr;
+		ID3D11SamplerState* csSampler = nullptr;
+
+		ID3D11VertexShader* vs = nullptr;
+		ID3D11Buffer* vsConstants[kConstantSlots] = {};
+		ID3D11ShaderResourceView* vsResource = nullptr;
+
+		ID3D11PixelShader* ps = nullptr;
+		ID3D11Buffer* psConstants[kConstantSlots] = {};
+		ID3D11ShaderResourceView* psResources[kPSResourceSlots] = {};
+		ID3D11SamplerState* psSamplers[kPSSamplerSlots] = {};
+
+		ID3D11InputLayout* inputLayout = nullptr;
+		D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+
+		ID3D11RasterizerState* rasterizer = nullptr;
+		UINT viewportCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+		D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+
+		ID3D11RenderTargetView* renderTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+		ID3D11DepthStencilView* depthStencil = nullptr;
+		ID3D11BlendState* blend = nullptr;
+		FLOAT blendFactor[4] = {};
+		UINT sampleMask = 0;
+		ID3D11DepthStencilState* depthState = nullptr;
+		UINT stencilRef = 0;
+
+		void Save(ID3D11DeviceContext* a_context)
+		{
+			a_context->CSGetShader(&cs, nullptr, nullptr);
+			a_context->CSGetConstantBuffers(0, kConstantSlots, csConstants);
+			a_context->CSGetShaderResources(0, kCSResourceSlots, csResources);
+			a_context->CSGetUnorderedAccessViews(0, 1, &csUAV);
+			a_context->CSGetSamplers(0, 1, &csSampler);
+
+			a_context->VSGetShader(&vs, nullptr, nullptr);
+			a_context->VSGetConstantBuffers(0, kConstantSlots, vsConstants);
+			a_context->VSGetShaderResources(0, 1, &vsResource);
+
+			a_context->PSGetShader(&ps, nullptr, nullptr);
+			a_context->PSGetConstantBuffers(0, kConstantSlots, psConstants);
+			a_context->PSGetShaderResources(0, kPSResourceSlots, psResources);
+			a_context->PSGetSamplers(0, kPSSamplerSlots, psSamplers);
+
+			a_context->IAGetInputLayout(&inputLayout);
+			a_context->IAGetPrimitiveTopology(&topology);
+
+			a_context->RSGetState(&rasterizer);
+			viewportCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+			a_context->RSGetViewports(&viewportCount, viewports);
+
+			a_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, renderTargets, &depthStencil);
+			a_context->OMGetBlendState(&blend, blendFactor, &sampleMask);
+			a_context->OMGetDepthStencilState(&depthState, &stencilRef);
+		}
+
+		void Restore(ID3D11DeviceContext* a_context)
+		{
+			a_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, renderTargets, depthStencil);
+			a_context->OMSetBlendState(blend, blendFactor, sampleMask);
+			a_context->OMSetDepthStencilState(depthState, stencilRef);
+
+			a_context->CSSetShader(cs, nullptr, 0);
+			a_context->CSSetConstantBuffers(0, kConstantSlots, csConstants);
+			a_context->CSSetShaderResources(0, kCSResourceSlots, csResources);
+			a_context->CSSetUnorderedAccessViews(0, 1, &csUAV, nullptr);
+			a_context->CSSetSamplers(0, 1, &csSampler);
+
+			a_context->VSSetShader(vs, nullptr, 0);
+			a_context->VSSetConstantBuffers(0, kConstantSlots, vsConstants);
+			a_context->VSSetShaderResources(0, 1, &vsResource);
+
+			a_context->PSSetShader(ps, nullptr, 0);
+			a_context->PSSetConstantBuffers(0, kConstantSlots, psConstants);
+			a_context->PSSetShaderResources(0, kPSResourceSlots, psResources);
+			a_context->PSSetSamplers(0, kPSSamplerSlots, psSamplers);
+
+			a_context->IASetInputLayout(inputLayout);
+			a_context->IASetPrimitiveTopology(topology);
+
+			a_context->RSSetState(rasterizer);
+			a_context->RSSetViewports(viewportCount, viewports);
+
+			Release();
+		}
+
+		void Release()
+		{
+			auto release = [](auto*& a_pointer) {
+				if (a_pointer) {
+					a_pointer->Release();
+					a_pointer = nullptr;
+				}
+			};
+			release(cs);
+			for (auto& buffer : csConstants)
+				release(buffer);
+			for (auto& view : csResources)
+				release(view);
+			release(csUAV);
+			release(csSampler);
+			release(vs);
+			for (auto& buffer : vsConstants)
+				release(buffer);
+			release(vsResource);
+			release(ps);
+			for (auto& buffer : psConstants)
+				release(buffer);
+			for (auto& view : psResources)
+				release(view);
+			for (auto*& sampler : psSamplers)
+				release(sampler);
+			release(inputLayout);
+			release(rasterizer);
+			for (auto& view : renderTargets)
+				release(view);
+			release(depthStencil);
+			release(blend);
+			release(depthState);
+		}
+	};
+
+	bool ContainsNoCase(std::string_view a_haystack, std::string_view a_needle)
+	{
+		if (a_needle.empty() || a_haystack.size() < a_needle.size())
+			return false;
+		auto it = std::search(a_haystack.begin(), a_haystack.end(), a_needle.begin(), a_needle.end(), [](char a, char b) {
+			return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+		});
+		return it != a_haystack.end();
+	}
+
+	uint32_t ClassifyTag(std::string_view a_tag)
+	{
+		uint32_t flags = 0;
+		if (ContainsNoCase(a_tag, "left"))
+			flags |= kTagLeft;
+		if (ContainsNoCase(a_tag, "right"))
+			flags |= kTagRight;
+		if (ContainsNoCase(a_tag, "front"))
+			flags |= kTagFront;
+		if (ContainsNoCase(a_tag, "back"))
+			flags |= kTagBack;
+		if (ContainsNoCase(a_tag, "sprint"))
+			flags |= kTagSprint;
+		if (ContainsNoCase(a_tag, "jumpup"))
+			flags |= kTagJump;
+		if (ContainsNoCase(a_tag, "jumpdown") || ContainsNoCase(a_tag, "land"))
+			flags |= kTagLand;
+		if (ContainsNoCase(a_tag, "scuff"))
+			flags |= kTagScuff;
+		return flags;
+	}
+
+	ParticleSim::Surface ClassifyMaterial(RE::MATERIAL_ID a_material)
+	{
+		using Surface = ParticleSim::Surface;
+		switch (a_material) {
+		case RE::MATERIAL_ID::kDirt:
+			return Surface::Dirt;
+		case RE::MATERIAL_ID::kGravel:
+			return Surface::Gravel;
+		case RE::MATERIAL_ID::kSand:
+			return Surface::Sand;
+		case RE::MATERIAL_ID::kGrass:
+			return Surface::Grass;
+		case RE::MATERIAL_ID::kMud:
+			return Surface::Mud;
+		case RE::MATERIAL_ID::kSnow:
+		case RE::MATERIAL_ID::kSnowStairs:
+			return Surface::Snow;
+		case RE::MATERIAL_ID::kIce:
+		case RE::MATERIAL_ID::kIceForm:
+			return Surface::Ice;
+		case RE::MATERIAL_ID::kAsh:
+			return Surface::Ash;
+		case RE::MATERIAL_ID::kWater:
+		case RE::MATERIAL_ID::kWaterPuddle:
+			return Surface::Water;
+		default:
+			return Surface::Hard;
+		}
+	}
+
+	bool CanBreathe(RE::Actor* a_actor)
+	{
+		auto race = a_actor->GetRace();
+		if (!race)
+			return false;
+		for (const auto keyword : { "ActorTypeUndead", "ActorTypeDaedra", "ActorTypeDwarven", "ActorTypeGhost", "Vampire" }) {
+			if (race->HasKeywordString(keyword))
+				return false;
+		}
+		return true;
+	}
+
+	bool IsColdAt(RE::Actor* a_actor, const RE::NiPoint3& a_position)
+	{
+		auto sky = globals::game::sky;
+		if (sky && sky->currentWeather && sky->currentWeather->data.flags.any(RE::TESWeather::WeatherDataFlag::kSnow))
+			return true;
+		auto& snowCover = globals::features::snowCover;
+		if (snowCover.loaded && snowCover.wsettings.EnableSnowCover && snowCover.GetEnvironmentSnowAmount(a_position) > kBreathSnowThreshold)
+			return true;
+		auto controller = a_actor->GetCharController();
+		return controller && (controller->surfaceMaterial == RE::MATERIAL_ID::kSnow || controller->surfaceMaterial == RE::MATERIAL_ID::kSnowStairs);
+	}
+
+	float4 ToFloat4(const RE::NiColor& a_color)
+	{
+		return { a_color.red, a_color.green, a_color.blue, 1.0f };
+	}
+
+	bool GetLandSlope(RE::TES* a_tes, const RE::NiPoint3& a_position, float2& o_slope)
+	{
+		float heights[4] = { a_position.z, a_position.z, a_position.z, a_position.z };
+		const RE::NiPoint3 probes[4] = {
+			{ a_position.x - kLandSlopeProbe, a_position.y, a_position.z },
+			{ a_position.x + kLandSlopeProbe, a_position.y, a_position.z },
+			{ a_position.x, a_position.y - kLandSlopeProbe, a_position.z },
+			{ a_position.x, a_position.y + kLandSlopeProbe, a_position.z }
+		};
+		for (int i = 0; i < 4; ++i) {
+			if (!a_tes->GetLandHeight(probes[i], heights[i]) || !std::isfinite(heights[i]))
+				return false;
+		}
+		o_slope = { (heights[1] - heights[0]) / (2.0f * kLandSlopeProbe), (heights[3] - heights[2]) / (2.0f * kLandSlopeProbe) };
+		const float slopeLength = std::sqrt(o_slope.x * o_slope.x + o_slope.y * o_slope.y);
+		if (slopeLength > kMaxLandSlope) {
+			o_slope.x *= kMaxLandSlope / slopeLength;
+			o_slope.y *= kMaxLandSlope / slopeLength;
+		}
+		return true;
+	}
+
+	ParticleSim::LeafCover ClassifyLeafPath(std::string a_path)
+	{
+		ParticleSim::LeafCover cover{};
+		std::transform(a_path.begin(), a_path.end(), a_path.begin(), [](unsigned char a_c) { return static_cast<char>(std::tolower(a_c)); });
+		const auto has = [&a_path](std::initializer_list<std::string_view> a_keys) {
+			return std::any_of(a_keys.begin(), a_keys.end(), [&a_path](std::string_view a_key) { return a_path.find(a_key) != std::string::npos; });
+		};
+
+		if (has({ "snow", "glacier", "frost", "road", "cobble", "street", "paving", "brick", "tile" }))
+			return cover;
+
+		const bool rocky = has({ "rock", "stone", "gravel", "cliff", "boulder", "pebble" });
+		const bool leafy = has({ "leaves", "leaf", "litter" });
+		if (!has({ "moss" })) {
+			if (has({ "grass", "meadow", "hay" }))
+				cover.grass = rocky ? 0.5f : 1.0f;
+			else if (has({ "tundra", "field", "plain", "farm", "steppe" }))
+				cover.grass = rocky ? 0.4f : 0.8f;
+		}
+		if (has({ "fallforest", "autumn", "aspen" })) {
+			cover.autumn = leafy ? 1.0f : has({ "grass" })   ? 0.55f :
+			                          has({ "dirt", "mud" }) ? 0.45f :
+			                          rocky                  ? 0.25f :
+			                                                   0.5f;
+		} else if (has({ "pineforest", "forestfloor", "conifer", "needle" })) {
+			cover.green = (leafy || has({ "needle" })) ? 1.0f : has({ "moss" })    ? 0.4f :
+			                                                rocky                  ? 0.2f :
+			                                                has({ "dirt", "mud" }) ? 0.5f :
+			                                                                         0.6f;
+			cover.needles = 1.0f;
+		} else if (leafy) {
+			if (has({ "fall", "rift" })) {
+				cover.autumn = 0.8f;
+			} else {
+				cover.green = 0.8f;
+			}
+		}
+		return cover;
+	}
+}
+
+const ParticleSim::LeafCover& ParticleSim::ClassifyLeafTexture(RE::TESLandTexture* a_texture)
+{
+	static const LeafCover none{};
+	auto textureSet = a_texture ? Util::GetSeasonalSwap(a_texture->textureSet) : nullptr;
+	if (!textureSet)
+		return none;
+
+	auto [it, inserted] = leafTextureCache.try_emplace(textureSet);
+	if (inserted) {
+		const char* path = textureSet->GetTexturePath(RE::BSTextureSet::Texture::kDiffuse);
+		if (path && *path)
+			it->second = ClassifyLeafPath(path);
+	}
+	return it->second;
+}
+
+ParticleSim::LeafCover ParticleSim::GetLeafCover(RE::TESObjectCELL* a_cell, const RE::NiPoint3& a_position, std::string* o_dominant)
+{
+	LeafCover cover{};
+	if (o_dominant)
+		o_dominant->clear();
+	if (!a_cell || !a_cell->IsExteriorCell())
+		return cover;
+
+	auto land = a_cell->GetRuntimeData().cellLand;
+	const auto* coordinates = a_cell->GetCoordinates();
+	if (!land || !land->loadedData || !coordinates)
+		return cover;
+
+	const float localX = std::clamp(a_position.x - static_cast<float>(coordinates->cellX) * kCellSize, 0.0f, kCellSize - 0.01f);
+	const float localY = std::clamp(a_position.y - static_cast<float>(coordinates->cellY) * kCellSize, 0.0f, kCellSize - 0.01f);
+	const uint32_t quadX = localX >= kQuadSize ? 1u : 0u;
+	const uint32_t quadY = localY >= kQuadSize ? 1u : 0u;
+	const uint32_t quad = quadX | (quadY << 1);
+	const float gridX = (localX - static_cast<float>(quadX) * kQuadSize) / kLandVertexSpacing;
+	const float gridY = (localY - static_cast<float>(quadY) * kQuadSize) / kLandVertexSpacing;
+	const int x0 = std::clamp(static_cast<int>(gridX), 0, kLandGridSize - 2);
+	const int y0 = std::clamp(static_cast<int>(gridY), 0, kLandGridSize - 2);
+	const float fx = std::clamp(gridX - static_cast<float>(x0), 0.0f, 1.0f);
+	const float fy = std::clamp(gridY - static_cast<float>(y0), 0.0f, 1.0f);
+
+	const auto& data = *land->loadedData;
+	std::array<RE::TESLandTexture*, kLandLayers + 1> slots{ data.defQuadTextures[quad] };
+	for (int layer = 0; layer < kLandLayers; ++layer)
+		slots[layer + 1] = data.quadTextures[quad][layer];
+
+	std::array<float, kLandLayers + 1> weights{};
+	const float cornerWeights[4] = { (1.0f - fx) * (1.0f - fy), fx * (1.0f - fy), (1.0f - fx) * fy, fx * fy };
+	for (int corner = 0; corner < 4; ++corner) {
+		const int vertex = (y0 + (corner >> 1)) * kLandGridSize + x0 + (corner & 1);
+		float layerWeights[kLandLayers] = {};
+		float sum = 0.0f;
+		for (int layer = 0; layer < kLandLayers; ++layer) {
+			if (data.quadTextures[quad][layer]) {
+				layerWeights[layer] = static_cast<float>(static_cast<uint8_t>(data.percents[quad][vertex][layer])) / 255.0f;
+				sum += layerWeights[layer];
+			}
+		}
+		const float base = std::max(0.0f, 1.0f - sum);
+		const float total = base + sum;
+		if (total <= 0.0f)
+			continue;
+		weights[0] += cornerWeights[corner] * base / total;
+		for (int layer = 0; layer < kLandLayers; ++layer)
+			weights[layer + 1] += cornerWeights[corner] * layerWeights[layer] / total;
+	}
+
+	float needleWeight = 0.0f;
+	int dominant = -1;
+	for (int slot = 0; slot < kLandLayers + 1; ++slot) {
+		if (!slots[slot] || weights[slot] <= 0.0f)
+			continue;
+		const auto& texture = ClassifyLeafTexture(slots[slot]);
+		cover.autumn += weights[slot] * texture.autumn;
+		cover.green += weights[slot] * texture.green;
+		cover.grass += weights[slot] * texture.grass;
+		needleWeight += weights[slot] * texture.green * texture.needles;
+		if (dominant < 0 || weights[slot] > weights[dominant])
+			dominant = slot;
+	}
+	cover.autumn = std::clamp(cover.autumn, 0.0f, 1.0f);
+	cover.green = std::clamp(cover.green, 0.0f, 1.0f);
+	cover.grass = std::clamp(cover.grass, 0.0f, 1.0f);
+	cover.needles = cover.green > 1e-4f ? std::clamp(needleWeight / cover.green, 0.0f, 1.0f) : 0.0f;
+
+	if (o_dominant && dominant >= 0) {
+		if (auto textureSet = Util::GetSeasonalSwap(slots[dominant]->textureSet)) {
+			if (const char* path = textureSet->GetTexturePath(RE::BSTextureSet::Texture::kDiffuse)) {
+				std::string_view name(path);
+				if (const auto slash = name.find_last_of("\\/"); slash != std::string_view::npos)
+					name.remove_prefix(slash + 1);
+				*o_dominant = std::string(name);
+			}
+		}
+	}
+	return cover;
+}
+
+void ParticleSim::SetupResources()
+{
+	auto device = globals::d3d::device;
+
+	particleBuffer = eastl::make_unique<Buffer>(StructuredBufferDesc<Particle>(kMaxBuffered, true, false), nullptr, "ParticleSim::Particles");
+	{
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+		srvDesc.Format = DXGI_FORMAT_UNKNOWN;
+		srvDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+		srvDesc.Buffer.FirstElement = 0;
+		srvDesc.Buffer.NumElements = kMaxBuffered;
+		particleBuffer->CreateSRV(srvDesc);
+
+		D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+		uavDesc.Format = DXGI_FORMAT_UNKNOWN;
+		uavDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+		uavDesc.Buffer.FirstElement = 0;
+		uavDesc.Buffer.NumElements = kMaxBuffered;
+		particleBuffer->CreateUAV(uavDesc);
+	}
+
+	eventBuffer = eastl::make_unique<Buffer>(StructuredBufferDesc<SpawnEvent>(kMaxEventsPerFrame, false, true), nullptr, "ParticleSim::Events");
+	{
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+		srvDesc.Format = DXGI_FORMAT_UNKNOWN;
+		srvDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+		srvDesc.Buffer.FirstElement = 0;
+		srvDesc.Buffer.NumElements = kMaxEventsPerFrame;
+		eventBuffer->CreateSRV(srvDesc);
+	}
+
+	frameConstants = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<FrameData>(), "ParticleSim::FrameData");
+	dyeConstants = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<DyeFrameData>(), "ParticleSim::DyeFrame");
+	dyeWaterConstants = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<float4>(), "ParticleSim::DyeWater");
+	dyeWaterConstants->Update(float4{});
+	{
+		D3D11_TEXTURE2D_DESC dyeDesc{};
+		dyeDesc.Width = kDyeSize;
+		dyeDesc.Height = kDyeSize;
+		dyeDesc.MipLevels = 1;
+		dyeDesc.ArraySize = 1;
+		dyeDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
+		dyeDesc.SampleDesc.Count = 1;
+		dyeDesc.Usage = D3D11_USAGE_DEFAULT;
+		dyeDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+		srvDesc.Format = dyeDesc.Format;
+		srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+		srvDesc.Texture2D.MipLevels = 1;
+		D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+		uavDesc.Format = dyeDesc.Format;
+		uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+		const char* names[2]{ "ParticleSim::DyeA", "ParticleSim::DyeB" };
+		for (uint32_t i = 0; i < 2; i++) {
+			dyeTextures[i] = eastl::make_unique<Texture2D>(dyeDesc, names[i]);
+			dyeTextures[i]->CreateSRV(srvDesc);
+			dyeTextures[i]->CreateUAV(uavDesc);
+		}
+		dyeDesc.Format = DXGI_FORMAT_R32_UINT;
+		srvDesc.Format = dyeDesc.Format;
+		uavDesc.Format = dyeDesc.Format;
+		dyeDeposits = eastl::make_unique<Texture2D>(dyeDesc, "ParticleSim::DyeDeposits");
+		dyeDeposits->CreateSRV(srvDesc);
+		dyeDeposits->CreateUAV(uavDesc);
+	}
+	dyeActive = false;
+
+	{
+		D3D11_SAMPLER_DESC samplerDesc{};
+		samplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+		samplerDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+		samplerDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+		samplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+		samplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
+		DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, linearSampler.put()));
+		Util::SetResourceName(linearSampler.get(), "ParticleSim::LinearSampler");
+	}
+
+	{
+		D3D11_BLEND_DESC blendDesc{};
+		auto& target = blendDesc.RenderTarget[0];
+		target.BlendEnable = TRUE;
+		target.SrcBlend = D3D11_BLEND_ONE;
+		target.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+		target.BlendOp = D3D11_BLEND_OP_ADD;
+		target.SrcBlendAlpha = D3D11_BLEND_ZERO;
+		target.DestBlendAlpha = D3D11_BLEND_ONE;
+		target.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+		target.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
+		DX::ThrowIfFailed(device->CreateBlendState(&blendDesc, blendState.put()));
+		Util::SetResourceName(blendState.get(), "ParticleSim::BlendState");
+	}
+
+	{
+		D3D11_RASTERIZER_DESC rasterizerDesc{};
+		rasterizerDesc.FillMode = D3D11_FILL_SOLID;
+		rasterizerDesc.CullMode = D3D11_CULL_NONE;
+		rasterizerDesc.DepthClipEnable = TRUE;
+		DX::ThrowIfFailed(device->CreateRasterizerState(&rasterizerDesc, rasterizerState.put()));
+		Util::SetResourceName(rasterizerState.get(), "ParticleSim::RasterizerState");
+	}
+
+	{
+		D3D11_DEPTH_STENCIL_DESC depthDesc{};
+		depthDesc.DepthEnable = FALSE;
+		depthDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+		depthDesc.DepthFunc = D3D11_COMPARISON_ALWAYS;
+		DX::ThrowIfFailed(device->CreateDepthStencilState(&depthDesc, depthStencilState.put()));
+		Util::SetResourceName(depthStencilState.get(), "ParticleSim::DepthStencilState");
+	}
+
+	clearRequested = true;
+}
+
+void ParticleSim::ClearShaderCache()
+{
+	spawnCS = nullptr;
+	simulateCS = nullptr;
+	particleVS = nullptr;
+	particlePS = nullptr;
+	shaderCompileFailed = false;
+	dyeCS = nullptr;
+	dyeCompileFailed = false;
+}
+
+std::vector<std::pair<const char*, const char*>> ParticleSim::GetFeatureDefines() const
+{
+	std::vector<std::pair<const char*, const char*>> defines;
+	if (globals::features::skylighting.loaded)
+		defines.push_back({ "SKYLIGHTING", nullptr });
+	if (globals::features::terrainBlending.loaded)
+		defines.push_back({ "TERRAIN_BLENDING", nullptr });
+	if (globals::features::effects11.loaded)
+		defines.push_back({ "EFFECTS11", nullptr });
+	return defines;
+}
+
+ID3D11ComputeShader* ParticleSim::GetSpawnCS()
+{
+	if (!spawnCS && !shaderCompileFailed) {
+		spawnCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ParticleSim\\SpawnCS.hlsl", GetFeatureDefines(), "cs_5_0")));
+		shaderCompileFailed = !spawnCS;
+	}
+	return spawnCS.get();
+}
+
+ID3D11ComputeShader* ParticleSim::GetSimulateCS()
+{
+	if (!simulateCS && !shaderCompileFailed) {
+		simulateCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ParticleSim\\SimulateCS.hlsl", GetFeatureDefines(), "cs_5_0")));
+		shaderCompileFailed = !simulateCS;
+	}
+	return simulateCS.get();
+}
+
+ID3D11ComputeShader* ParticleSim::GetDyeCS()
+{
+	if (!dyeCS && !dyeCompileFailed) {
+		dyeCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ParticleSim\\DyeCS.hlsl", {}, "cs_5_0")));
+		dyeCompileFailed = !dyeCS;
+	}
+	return dyeCS.get();
+}
+
+bool ParticleSim::PrepareWaterDye()
+{
+	const bool wanted = settings.BloodInWater && settings.BloodSprayIntensity > 0.0f && simulationTime < dyeEndTime && dyeTextures[0] && dyeTextures[1] && dyeDeposits && GetDyeCS();
+	if (wanted && !dyeActive) {
+		auto context = globals::d3d::context;
+		const float clearDye[4]{};
+		const UINT clearDeposits[4]{};
+		context->ClearUnorderedAccessViewFloat(dyeTextures[0]->uav.get(), clearDye);
+		context->ClearUnorderedAccessViewFloat(dyeTextures[1]->uav.get(), clearDye);
+		context->ClearUnorderedAccessViewUint(dyeDeposits->uav.get(), clearDeposits);
+		const auto& frame = globals::game::frameBufferCached.data;
+		dyeCentre = { std::round(frame.CameraPosAdjust.x / kDyeSnap) * kDyeSnap, std::round(frame.CameraPosAdjust.y / kDyeSnap) * kDyeSnap };
+		dyeCurrent = 0;
+		dyeActive = true;
+	} else if (!wanted) {
+		StopWaterDye();
+	}
+	return dyeActive;
+}
+
+void ParticleSim::StopWaterDye()
+{
+	if (!dyeActive)
+		return;
+	dyeActive = false;
+	dyeLeaks.clear();
+	if (dyeWaterConstants)
+		dyeWaterConstants->Update(float4{});
+}
+
+void ParticleSim::UpdateWaterDye(float a_deltaTime)
+{
+	auto context = globals::d3d::context;
+	const auto& frame = globals::game::frameBufferCached.data;
+	const float2 centre{ std::round(frame.CameraPosAdjust.x / kDyeSnap) * kDyeSnap, std::round(frame.CameraPosAdjust.y / kDyeSnap) * kDyeSnap };
+
+	DyeFrameData data{};
+	data.Centre = centre;
+	data.PreviousCentre = dyeCentre;
+	data.Extent = kDyeExtent;
+	data.TexelSize = kDyeExtent / static_cast<float>(kDyeSize);
+	data.Diffusion = std::clamp(a_deltaTime * kDyeDiffusionRate, 0.0f, 0.5f);
+	data.Decay = std::exp(-a_deltaTime * 0.6931472f / kDyeHalfLife);
+	ID3D11ShaderResourceView* flowmap = nullptr;
+	if (auto& unifiedWater = globals::features::unifiedWater; unifiedWater.loaded && !Util::IsInterior()) {
+		flowmap = unifiedWater.GetFlowmapSRV();
+		if (flowmap && unifiedWater.GetFlowmapMapping(data.FlowOffset.x, data.FlowOffset.y, data.FlowSize.x, data.FlowSize.y))
+			data.FlowStep = kDyeFlowSpeed * a_deltaTime;
+		else
+			flowmap = nullptr;
+	}
+	std::erase_if(dyeLeaks, [this](const DyeLeak& a_leak) { return simulationTime - a_leak.start > kDyeLeakTime; });
+	for (const auto& leak : dyeLeaks) {
+		if (data.BlobCount >= 8)
+			break;
+		const float amount = kDyeLeakRate * a_deltaTime * (1.0f - (simulationTime - leak.start) / kDyeLeakTime);
+		data.Blobs[data.BlobCount++] = { leak.position.x, leak.position.y, leak.radius, leak.green ? -amount : amount };
+	}
+	dyeConstants->Update(data);
+
+	const uint32_t next = 1 - dyeCurrent;
+	ID3D11Buffer* constants = dyeConstants->CB();
+	ID3D11ShaderResourceView* resources[3] = { dyeTextures[dyeCurrent]->srv.get(), dyeDeposits->srv.get(), flowmap };
+	ID3D11UnorderedAccessView* output = dyeTextures[next]->uav.get();
+	ID3D11SamplerState* sampler = linearSampler.get();
+	context->CSSetConstantBuffers(0, 1, &constants);
+	context->CSSetShaderResources(0, 3, resources);
+	context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
+	context->CSSetSamplers(0, 1, &sampler);
+	context->CSSetShader(dyeCS.get(), nullptr, 0);
+	context->Dispatch(kDyeSize / 8, kDyeSize / 8, 1);
+	ID3D11ShaderResourceView* nullResources[3] = {};
+	ID3D11UnorderedAccessView* nullOutput = nullptr;
+	context->CSSetShaderResources(0, 3, nullResources);
+	context->CSSetUnorderedAccessViews(0, 1, &nullOutput, nullptr);
+
+	const UINT clearDeposits[4]{};
+	context->ClearUnorderedAccessViewUint(dyeDeposits->uav.get(), clearDeposits);
+	dyeCurrent = next;
+	dyeCentre = centre;
+	dyeWaterConstants->Update(float4{ centre.x, centre.y, kDyeExtent, 1.0f });
+}
+
+void ParticleSim::BindWaterDye()
+{
+	if (!loaded || !dyeWaterConstants)
+		return;
+	ID3D11Buffer* constants = dyeWaterConstants->CB();
+	globals::d3d::context->PSSetConstantBuffers(10, 1, &constants);
+	if (dyeActive) {
+		auto& shadowState = globals::game::shadowState->GetRuntimeData();
+		shadowState.PSTexture[kDyeTextureSlot] = dyeTextures[dyeCurrent]->srv.get();
+		shadowState.PSResourceModifiedBits |= 1u << kDyeTextureSlot;
+	}
+}
+
+ID3D11VertexShader* ParticleSim::GetParticleVS()
+{
+	if (!particleVS && !shaderCompileFailed) {
+		particleVS.attach(static_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\ParticleSim\\ParticleVS.hlsl", {}, "vs_5_0")));
+		shaderCompileFailed = !particleVS;
+	}
+	return particleVS.get();
+}
+
+ID3D11PixelShader* ParticleSim::GetParticlePS()
+{
+	if (!particlePS && !shaderCompileFailed) {
+		auto defines = GetFeatureDefines();
+		if (globals::features::ibl.loaded)
+			defines.push_back({ "IBL", nullptr });
+		if (globals::features::exponentialHeightFog.loaded)
+			defines.push_back({ "EXP_HEIGHT_FOG", nullptr });
+		if (globals::features::lightLimitFix.loaded)
+			defines.push_back({ "LIGHT_LIMIT_FIX", nullptr });
+		if (globals::features::terrainShadows.loaded)
+			defines.push_back({ "TERRAIN_SHADOWS", nullptr });
+		if (globals::features::cloudShadows.loaded)
+			defines.push_back({ "CLOUD_SHADOWS", nullptr });
+		if (globals::features::physicalSky.loaded)
+			defines.push_back({ "PHYSICAL_SKY", nullptr });
+		particlePS.attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\ParticleSim\\ParticlePS.hlsl", defines, "ps_5_0")));
+		shaderCompileFailed = !particlePS;
+	}
+	return particlePS.get();
+}
+
+void ParticleSim::PostPostLoad()
+{
+	stl::detour_thunk<BSShaderAccumulator_RenderEffects>(REL::RelocationID(99940, 106585));
+	stl::write_vfunc<0x1, BGSImpactManager_ProcessCombatImpact>(RE::VTABLE_BGSImpactManager[1]);
+	stl::write_vfunc<0x6, BSWaterShader_SetupGeometry>(RE::VTABLE_BSWaterShader[0]);
+	if (!REL::Module::IsVR()) {
+		stl::detour_thunk<BSTempEffectParticle_Spawn>(REL::RelocationID(29219, 30072));
+		effectHookInstalled = true;
+	}
+	logger::info("[ParticleSim] Installed hooks");
+}
+
+void ParticleSim::DataLoaded()
+{
+	if (const auto module = REX::W32::GetModuleHandleW(L"Precision.dll")) {
+		const auto request = reinterpret_cast<PrecisionInterop::RequestPluginAPI>(REX::W32::GetProcAddress(module, "RequestPluginAPI"));
+		const auto api = request ? static_cast<PrecisionInterop::IVPrecision1*>(request(PrecisionInterop::InterfaceVersion::V1)) : nullptr;
+		if (api) {
+			const auto result = api->AddPostHitCallback(SKSE::GetPluginHandle(), [](const PrecisionInterop::PrecisionHitData& a_precision, const RE::HitData& a_hit) {
+				globals::features::particleSim.QueuePrecisionHit(a_precision.hitPos, a_precision.separatingNormal, a_precision.hitPointVelocity, a_hit);
+			});
+			precisionFound = result == PrecisionInterop::APIResult::OK || result == PrecisionInterop::APIResult::AlreadyRegistered;
+			logger::info("[ParticleSim] Precision post-hit callback {}", precisionFound ? "registered" : "rejected");
+		} else {
+			logger::info("[ParticleSim] Precision.dll found but its API is unavailable; blood uses estimated contact points");
+		}
+	}
+
+	if (auto holder = RE::ScriptEventSourceHolder::GetSingleton())
+		holder->AddEventSink<RE::TESDeathEvent>(DeathEventSink::GetSingleton());
+	dataLoaded = true;
+	UpdateVanillaBlood();
+
+	if (auto manager = RE::BGSFootstepManager::GetSingleton()) {
+		manager->AddEventSink(FootstepEventSink::GetSingleton());
+		logger::info("[ParticleSim] Registered footstep event sink");
+	} else {
+		logger::warn("[ParticleSim] BGSFootstepManager unavailable; footsteps will not spawn particles");
+	}
+}
+
+void ParticleSim::QueueFootstep(RE::ActorHandle a_actor, const RE::BSFixedString& a_tag)
+{
+	if (!loaded || !settings.Enabled)
+		return;
+
+	const uint32_t tagFlags = ClassifyTag(std::string_view(a_tag.c_str()));
+	std::scoped_lock lock(pendingMutex);
+	if (pendingFootsteps.size() < kMaxPendingFootsteps)
+		pendingFootsteps.push_back({ a_actor, tagFlags });
+}
+
+bool ParticleSim::BuildEvent(const PendingFootstep& a_pending, const RE::NiPoint3& a_cameraPosition, SpawnEvent& a_event)
+{
+	auto actorPointer = a_pending.actor.get();
+	auto actor = actorPointer.get();
+	if (!actor || !actor->Is3DLoaded() || actor->IsDisabled())
+		return false;
+
+	const bool isPlayer = actor->IsPlayerRef();
+	if (!isPlayer && !settings.IncludeNPCs)
+		return false;
+
+	const RE::NiPoint3 actorPosition = actor->GetPosition();
+	const float maxDistance = std::max(settings.MaxDistance, 256.0f);
+	if (a_cameraPosition.GetSquaredDistance(actorPosition) > maxDistance * maxDistance)
+		return false;
+
+	const uint32_t tag = a_pending.tagFlags;
+	const float heading = actor->GetAngleZ();
+	const RE::NiPoint3 forward{ std::sin(heading), std::cos(heading), 0.0f };
+	const RE::NiPoint3 rightDirection{ std::cos(heading), -std::sin(heading), 0.0f };
+	const float height = actor->GetHeight();
+	const float scale = std::clamp(std::isfinite(height) && height > 0.0f ? height / 128.0f : 1.0f, 0.35f, 4.0f);
+
+	RE::NiPoint3 footPosition = actorPosition;
+	bool foundNode = false;
+	auto camera = RE::PlayerCamera::GetSingleton();
+	const bool firstPerson = isPlayer && camera && camera->IsInFirstPerson();
+	if (!firstPerson && (tag & (kTagLeft | kTagRight))) {
+		if (auto root = actor->Get3D(false)) {
+			static const RE::BSFixedString leftFoot{ "NPC L Foot [Lft ]" };
+			static const RE::BSFixedString rightFoot{ "NPC R Foot [Rft ]" };
+			if (auto node = root->GetObjectByName((tag & kTagLeft) ? leftFoot : rightFoot)) {
+				footPosition = node->world.translate;
+				foundNode = true;
+			}
+		}
+	}
+	if (!foundNode) {
+		const float side = (tag & kTagLeft) ? -1.0f : ((tag & kTagRight) ? 1.0f : 0.0f);
+		const float along = (tag & kTagFront) ? 0.3f : ((tag & kTagBack) ? -0.3f : 0.0f);
+		footPosition += rightDirection * (side * 9.0f * scale) + forward * (along * 40.0f * scale);
+	}
+	footPosition.z = actorPosition.z;
+
+	RE::MATERIAL_ID material = RE::MATERIAL_ID::kNone;
+	if (auto controller = actor->GetCharController())
+		material = controller->surfaceMaterial;
+
+	auto tes = globals::game::tes;
+	bool onLand = false;
+	if (tes) {
+		float landHeight = 0.0f;
+		if (tes->GetLandHeight(footPosition, landHeight)) {
+			const float landOffset = std::abs(landHeight - actorPosition.z);
+			onLand = landOffset < 12.0f * scale;
+			if (onLand)
+				footPosition.z = landHeight;
+			if (onLand && (material == RE::MATERIAL_ID::kNone || landOffset < 4.0f * scale)) {
+				const auto landMaterial = tes->GetLandMaterialType(footPosition);
+				if (landMaterial != RE::MATERIAL_ID::kNone)
+					material = landMaterial;
+			}
+		}
+	}
+
+	float waterZ = kNoWater;
+	if (auto cell = actor->GetParentCell()) {
+		float waterHeight = 0.0f;
+		if (cell->GetWaterHeight(footPosition, waterHeight) && std::isfinite(waterHeight)) {
+			if (waterHeight > footPosition.z + 2.0f)
+				return false;
+			if (waterHeight > footPosition.z - 400.0f)
+				waterZ = waterHeight;
+		}
+	}
+
+	const Surface surface = settings.SurfaceOverride > 0 && settings.SurfaceOverride <= static_cast<uint>(Surface::Count) ?
+	                            static_cast<Surface>(settings.SurfaceOverride - 1) :
+	                            ClassifyMaterial(material);
+
+	RE::NiPoint3 velocity;
+	actor->GetLinearVelocity(velocity);
+	if (!std::isfinite(velocity.x) || !std::isfinite(velocity.y) || !std::isfinite(velocity.z))
+		velocity = {};
+	const float horizontalSpeed = std::sqrt(velocity.x * velocity.x + velocity.y * velocity.y);
+
+	float strength = std::clamp(0.35f + horizontalSpeed / 420.0f, 0.35f, 1.6f);
+	if (tag & kTagSprint)
+		strength *= 1.2f;
+	if (tag & kTagScuff)
+		strength *= 0.5f;
+	if (tag & kTagJump)
+		strength *= 0.8f;
+	if (actor->IsSneaking())
+		strength *= 0.6f;
+
+	uint flags = 0;
+	if (tag & kTagLand) {
+		flags |= kEventFlagLanding;
+		strength = std::max(strength, 1.0f);
+	}
+
+	if (isPlayer) {
+		debug.lastPlayerMaterial = std::string(RE::MaterialIDToString(material));
+		debug.lastPlayerSurface = surface;
+		debug.lastPlayerLeaves = {};
+		debug.lastPlayerTexture.clear();
+	}
+
+	uint32_t leafCount = 0;
+	uint32_t leafKind = 0;
+	uint32_t leafEventFlags = 0;
+	float2 landSlope{ 0.0f, 0.0f };
+	if (settings.LeafIntensity > 0.0f && (onLand || leafOverride != 0)) {
+		LeafCover cover{};
+		if (leafOverride == static_cast<uint32_t>(LeafKind::Autumn)) {
+			cover.autumn = 1.0f;
+		} else if (leafOverride == static_cast<uint32_t>(LeafKind::Green)) {
+			cover.green = 1.0f;
+			cover.needles = 0.5f;
+		} else if (leafOverride == static_cast<uint32_t>(LeafKind::Grass)) {
+			cover.grass = 1.0f;
+		} else if (tes) {
+			cover = GetLeafCover(tes->GetCell(footPosition), footPosition, isPlayer ? &debug.lastPlayerTexture : nullptr);
+		}
+		if (isPlayer)
+			debug.lastPlayerLeaves = cover;
+
+		const float amount = std::max(cover.autumn, cover.green);
+		const float count = kLeavesPerStep * amount * settings.LeafIntensity * strength * ((flags & kEventFlagLanding) ? 1.5f : 1.0f);
+		leafCount = std::min(kMaxLeavesPerEvent, static_cast<uint32_t>(std::lround(std::max(count, 0.0f))));
+		if (leafCount > 0) {
+			const auto kind = cover.autumn >= cover.green ? LeafKind::Autumn : LeafKind::Green;
+			const auto needles = static_cast<uint32_t>(std::lround(std::clamp(cover.needles, 0.0f, 1.0f) * 255.0f));
+			leafKind = static_cast<uint32_t>(kind) | (needles << 8);
+			lastLeafTime = simulationTime;
+			debug.leavesThisSecond += leafCount;
+
+			if (onLand && tes && GetLandSlope(tes, footPosition, landSlope))
+				leafEventFlags |= kLeafEventLandSlope;
+		}
+	}
+
+	eventSeed = eventSeed * 1664525u + 1013904223u;
+
+	a_event.Position = { footPosition.x, footPosition.y, footPosition.z };
+	a_event.FirstSlot = ReserveSlots(kSlotsPerEvent);
+	a_event.Velocity = { velocity.x, velocity.y, velocity.z };
+	a_event.Surface = static_cast<uint>(surface);
+	a_event.Forward = { forward.x, forward.y };
+	a_event.Strength = strength;
+	a_event.Scale = scale;
+	a_event.Seed = eventSeed;
+	a_event.Flags = flags;
+	a_event.SlotCount = kSlotsPerEvent;
+	a_event.Clearance = 0.0f;
+	a_event.LeafSlot = leafCount > 0 ? ReserveLeafSlots(leafCount) : 0;
+	a_event.LeafCount = leafCount;
+	a_event.LeafKind = leafKind;
+	a_event.WaterZ = waterZ;
+	a_event.LandSlope = landSlope;
+	a_event.LeafEventFlags = leafEventFlags;
+	return true;
+}
+
+uint32_t ParticleSim::ReserveSlots(uint32_t a_count)
+{
+	const uint32_t first = nextSlot;
+	nextSlot = (nextSlot + a_count) % kMaxParticles;
+	return first;
+}
+
+uint32_t ParticleSim::ReserveDecalSlots(uint32_t a_count)
+{
+	if (nextDecalSlot + a_count > kSprayDecals)
+		nextDecalSlot = 0;
+	const uint32_t first = nextDecalSlot;
+	nextDecalSlot += a_count;
+	return first;
+}
+
+uint32_t ParticleSim::ReservePuddleSlot()
+{
+	const uint32_t slot = kSprayDecals + nextPuddleSlot;
+	nextPuddleSlot = (nextPuddleSlot + 1) % kMaxPuddles;
+	return slot;
+}
+
+uint32_t ParticleSim::ReserveLeafSlots(uint32_t a_count)
+{
+	const uint32_t first = nextLeafSlot;
+	nextLeafSlot = (nextLeafSlot + a_count) % kMaxLeaves;
+	return first;
+}
+
+void ParticleSim::BuildMovers(const RE::NiPoint3& a_cameraPosition)
+{
+	movers.clear();
+	if (!settings.LeavesReact)
+		return;
+
+	const float maxDistance = std::max(settings.MaxDistance, 256.0f);
+	auto add = [&](RE::Actor* a_actor) {
+		if (!a_actor || !a_actor->Is3DLoaded() || a_actor->IsDisabled())
+			return;
+		const RE::NiPoint3 position = a_actor->GetPosition();
+		if (a_cameraPosition.GetSquaredDistance(position) > maxDistance * maxDistance)
+			return;
+		RE::NiPoint3 velocity;
+		a_actor->GetLinearVelocity(velocity);
+		if (!std::isfinite(velocity.x) || !std::isfinite(velocity.y) || !std::isfinite(velocity.z))
+			return;
+		if (velocity.x * velocity.x + velocity.y * velocity.y < kMoverMinSpeed * kMoverMinSpeed)
+			return;
+		const float height = a_actor->GetHeight();
+		const float scale = std::clamp(std::isfinite(height) && height > 0.0f ? height / 128.0f : 1.0f, 0.35f, 4.0f);
+		movers.push_back({ position, velocity, 30.0f * scale, 60.0f * scale });
+	};
+
+	add(globals::game::player);
+	if (settings.IncludeNPCs) {
+		for (const auto& actor : nearbyActors)
+			add(actor.get());
+	}
+
+	if (movers.size() > kMaxMovers) {
+		std::partial_sort(movers.begin(), movers.begin() + kMaxMovers, movers.end(), [&a_cameraPosition](const Mover& a_left, const Mover& a_right) {
+			return a_cameraPosition.GetSquaredDistance(a_left.position) < a_cameraPosition.GetSquaredDistance(a_right.position);
+		});
+		movers.resize(kMaxMovers);
+	}
+}
+
+void ParticleSim::BuildAmbientEvents(const RE::NiPoint3& a_cameraPosition, float a_deltaTime)
+{
+	auto tes = globals::game::tes;
+	auto camera = RE::Main::WorldRootCamera();
+	if ((settings.FallingLeafIntensity <= 0.0f && settings.SeedPuffIntensity <= 0.0f) || !tes || !camera || Util::IsInterior()) {
+		ambientBudget = 0.0f;
+		return;
+	}
+	if (a_deltaTime <= 0.0f)
+		return;
+
+	auto random = [this]() {
+		eventSeed = eventSeed * 1664525u + 1013904223u;
+		return static_cast<float>((eventSeed >> 8) & 0xFFFFu) / 65535.0f;
+	};
+	auto smoothstep = [](float a_edge0, float a_edge1, float a_value) {
+		const float t = std::clamp((a_value - a_edge0) / (a_edge1 - a_edge0), 0.0f, 1.0f);
+		return t * t * (3.0f - 2.0f * t);
+	};
+
+	auto sky = globals::game::sky;
+	const float windStrength = sky ? std::clamp(sky->windSpeed, 0.0f, 1.0f) : 0.0f;
+	const float windAngle = sky ? sky->windAngle : 0.0f;
+	const RE::NiPoint3 windDirection{ std::cos(windAngle), std::sin(windAngle), 0.0f };
+	const bool precipitation = sky && sky->currentWeather && sky->currentWeather->data.flags.any(RE::TESWeather::WeatherDataFlag::kRainy, RE::TESWeather::WeatherDataFlag::kSnow);
+	const auto& rotate = camera->world.rotate;
+	const float cameraYaw = std::atan2(rotate.entry[1][0], rotate.entry[0][0]);
+	const float farDistance = std::max(settings.AmbientDistance, 200.0f);
+	const float nearDistance = std::min(kAmbientNear, farDistance * 0.5f);
+	const float rangeScale = farDistance / kAmbientFar;
+	const auto perFrame = std::min(kMaxAmbientPerFrameCap, static_cast<uint32_t>(std::ceil(static_cast<float>(kMaxAmbientPerFrame) * std::max(rangeScale, 1.0f))));
+
+	debug.ambientWind = windStrength;
+	ambientBudget = std::min(ambientBudget + kAmbientAttemptsPerSecond * rangeScale * a_deltaTime, static_cast<float>(perFrame) * 1.5f);
+	uint32_t emitted = 0;
+	while (ambientBudget >= 1.0f && emitted < perFrame && frameEvents.size() < kMaxEventsPerFrame) {
+		ambientBudget -= 1.0f;
+		++debug.ambientProbesThisSecond;
+		const float angle = cameraYaw + (random() * 2.0f - 1.0f) * kAmbientHalfAngle;
+		const float distance = nearDistance + (farDistance - nearDistance) * random();
+		RE::NiPoint3 point{ a_cameraPosition.x + std::cos(angle) * distance, a_cameraPosition.y + std::sin(angle) * distance, a_cameraPosition.z };
+		point -= windDirection * (std::min(distance * 0.3f, 300.0f) * windStrength);
+
+		float landZ = 0.0f;
+		auto cell = tes->GetLandHeight(point, landZ) && std::isfinite(landZ) ? tes->GetCell(RE::NiPoint3{ point.x, point.y, landZ }) : nullptr;
+		float waterHeight = 0.0f;
+		if (!cell || !cell->IsExteriorCell() || (cell->GetWaterHeight(RE::NiPoint3{ point.x, point.y, landZ }, waterHeight) && std::isfinite(waterHeight) && waterHeight > landZ)) {
+			++debug.ambientMissesThisSecond;
+			continue;
+		}
+		point.z = landZ;
+
+		LeafCover cover{};
+		if (leafOverride == static_cast<uint32_t>(LeafKind::Autumn)) {
+			cover.autumn = 1.0f;
+		} else if (leafOverride == static_cast<uint32_t>(LeafKind::Green)) {
+			cover.green = 1.0f;
+			cover.needles = 0.5f;
+		} else if (leafOverride == static_cast<uint32_t>(LeafKind::Grass)) {
+			cover.grass = 1.0f;
+		} else {
+			cover = GetLeafCover(cell, point, &debug.lastAmbientTexture);
+		}
+		debug.lastAmbientCover = cover;
+
+		const float puffRate = precipitation ? 0.0f : cover.grass * (0.5f + 0.5f * smoothstep(0.05f, 0.4f, windStrength)) * kSeedPuffShare * settings.SeedPuffIntensity;
+		const float leafRate = std::max(cover.autumn, cover.green) * (0.6f + 0.4f * windStrength) * settings.FallingLeafIntensity;
+		const bool grass = puffRate > leafRate;
+		const float rate = std::max(puffRate, leafRate);
+		const auto count = std::min(kMaxAmbientCluster, static_cast<uint32_t>(std::lround(kAmbientCluster * rate * (0.6f + 0.8f * random()))));
+		if (count == 0) {
+			++debug.ambientBareThisSecond;
+			continue;
+		}
+
+		const auto kind = grass ? LeafKind::Grass : (cover.autumn >= cover.green ? LeafKind::Autumn : LeafKind::Green);
+		const auto needles = static_cast<uint32_t>(std::lround(std::clamp(cover.needles, 0.0f, 1.0f) * 255.0f));
+		eventSeed = eventSeed * 1664525u + 1013904223u;
+
+		SpawnEvent ambientEvent{};
+		ambientEvent.Position = { point.x, point.y, point.z };
+		ambientEvent.Surface = static_cast<uint>(ClassifyMaterial(tes->GetLandMaterialType(point)));
+		ambientEvent.Forward = { windDirection.x, windDirection.y };
+		ambientEvent.Strength = windStrength;
+		ambientEvent.Scale = 1.0f;
+		ambientEvent.Seed = eventSeed;
+		ambientEvent.SlotCount = 0;
+		ambientEvent.Clearance = grass ? kGrassHeight : kCanopyHeight;
+		ambientEvent.LeafSlot = ReserveLeafSlots(count);
+		ambientEvent.LeafCount = count;
+		ambientEvent.LeafKind = static_cast<uint32_t>(kind) | (needles << 8);
+		ambientEvent.WaterZ = kNoWater;
+		ambientEvent.LeafEventFlags = kLeafEventAmbient;
+		float2 slope{ 0.0f, 0.0f };
+		if (GetLandSlope(tes, point, slope)) {
+			ambientEvent.LandSlope = slope;
+			ambientEvent.LeafEventFlags |= kLeafEventLandSlope;
+		}
+		frameEvents.push_back(ambientEvent);
+
+		++emitted;
+		lastLeafTime = simulationTime;
+		debug.ambientThisSecond += count;
+	}
+}
+
+float ParticleSim::GetFireflyActivity()
+{
+	auto smoothstep = [](float a_edge0, float a_edge1, float a_value) {
+		const float t = std::clamp((a_value - a_edge0) / (a_edge1 - a_edge0), 0.0f, 1.0f);
+		return t * t * (3.0f - 2.0f * t);
+	};
+
+	debug.fireflyNight = 0.0f;
+	debug.fireflySeason = 0.0f;
+	auto calendar = RE::Calendar::GetSingleton();
+	if (!calendar)
+		return 0.0f;
+
+	const float hour = calendar->GetHour();
+	const float night = std::max(smoothstep(19.5f, 21.0f, hour), 1.0f - smoothstep(3.5f, 5.0f, hour));
+	float season = 1.0f;
+	if (settings.FirefliesWarmMonthsOnly) {
+		const uint32_t month = calendar->GetMonth();
+		season = (month >= 3 && month <= 8) ? 1.0f : ((month == 2 || month == 9) ? 0.5f : 0.0f);
+	}
+	debug.fireflyNight = night;
+	debug.fireflySeason = season;
+	return night * season;
+}
+
+void ParticleSim::BuildFireflyEvents(const RE::NiPoint3& a_cameraPosition, float a_deltaTime)
+{
+	auto tes = globals::game::tes;
+	auto camera = RE::Main::WorldRootCamera();
+	if (settings.FireflyIntensity <= 0.0f || !tes || !camera || Util::IsInterior()) {
+		fireflyBudget = 0.0f;
+		return;
+	}
+	if (a_deltaTime <= 0.0f)
+		return;
+
+	auto sky = globals::game::sky;
+	const float windStrength = sky ? std::clamp(sky->windSpeed, 0.0f, 1.0f) : 0.0f;
+	const bool precipitation = sky && sky->currentWeather && sky->currentWeather->data.flags.any(RE::TESWeather::WeatherDataFlag::kRainy, RE::TESWeather::WeatherDataFlag::kSnow);
+	const float calm = 1.0f - std::clamp((windStrength - 0.3f) / 0.35f, 0.0f, 1.0f);
+	const float activity = precipitation ? 0.0f : GetFireflyActivity() * calm;
+	if (activity <= 0.0f) {
+		fireflyBudget = 0.0f;
+		return;
+	}
+
+	auto random = [this]() {
+		eventSeed = eventSeed * 1664525u + 1013904223u;
+		return static_cast<float>((eventSeed >> 8) & 0xFFFFu) / 65535.0f;
+	};
+
+	const auto& rotate = camera->world.rotate;
+	const float cameraYaw = std::atan2(rotate.entry[1][0], rotate.entry[0][0]);
+	const float farDistance = std::max(settings.AmbientDistance, 200.0f);
+	const float nearDistance = std::min(kFireflyNear, farDistance * 0.5f);
+	const float rangeScale = farDistance / kFireflyFar;
+
+	fireflyBudget = std::min(fireflyBudget + kFireflyProbesPerSecond * settings.FireflyIntensity * activity * rangeScale * a_deltaTime, 4.0f);
+	uint32_t emitted = 0;
+	while (fireflyBudget >= 1.0f && emitted < kMaxFireflyPerFrame && frameEvents.size() < kMaxEventsPerFrame) {
+		fireflyBudget -= 1.0f;
+		const float angle = random() < 0.75f ? cameraYaw + (random() * 2.0f - 1.0f) * 1.2f : random() * 6.2831853f;
+		const float distance = nearDistance + (farDistance - nearDistance) * random();
+		RE::NiPoint3 point{ a_cameraPosition.x + std::cos(angle) * distance, a_cameraPosition.y + std::sin(angle) * distance, a_cameraPosition.z };
+
+		float landZ = 0.0f;
+		auto cell = tes->GetLandHeight(point, landZ) && std::isfinite(landZ) ? tes->GetCell(RE::NiPoint3{ point.x, point.y, landZ }) : nullptr;
+		if (!cell || !cell->IsExteriorCell())
+			continue;
+		point.z = landZ;
+		float waterZ = kNoWater;
+		float waterHeight = 0.0f;
+		if (cell->GetWaterHeight(point, waterHeight) && std::isfinite(waterHeight) && waterHeight > landZ - 400.0f)
+			waterZ = waterHeight;
+		if (waterZ > landZ + 150.0f)
+			continue;
+
+		const LeafCover cover = leafOverride == static_cast<uint32_t>(LeafKind::Firefly) ? LeafCover{ 0.0f, 0.0f, 0.0f, 1.0f } : GetLeafCover(cell, point, nullptr);
+		const float vegetation = std::max({ cover.grass, cover.green, cover.autumn });
+		const auto count = std::min(kMaxFireflyCluster, static_cast<uint32_t>(std::lround(kFireflyCluster * vegetation * (0.5f + random()))));
+		if (count == 0)
+			continue;
+
+		eventSeed = eventSeed * 1664525u + 1013904223u;
+		SpawnEvent fireflyEvent{};
+		fireflyEvent.Position = { point.x, point.y, point.z };
+		fireflyEvent.Surface = static_cast<uint>(ClassifyMaterial(tes->GetLandMaterialType(point)));
+		fireflyEvent.Forward = { 1.0f, 0.0f };
+		fireflyEvent.Strength = windStrength;
+		fireflyEvent.Scale = 1.0f;
+		fireflyEvent.Seed = eventSeed;
+		fireflyEvent.SlotCount = 0;
+		fireflyEvent.Clearance = kFireflyHover;
+		fireflyEvent.LeafSlot = ReserveLeafSlots(count);
+		fireflyEvent.LeafCount = count;
+		fireflyEvent.LeafKind = static_cast<uint32_t>(LeafKind::Firefly);
+		fireflyEvent.WaterZ = waterZ;
+		fireflyEvent.LeafEventFlags = kLeafEventAmbient;
+		float2 slope{ 0.0f, 0.0f };
+		if (GetLandSlope(tes, point, slope)) {
+			fireflyEvent.LandSlope = slope;
+			fireflyEvent.LeafEventFlags |= kLeafEventLandSlope;
+		}
+		frameEvents.push_back(fireflyEvent);
+
+		++emitted;
+		lastLeafTime = simulationTime;
+		debug.firefliesThisSecond += count;
+	}
+}
+
+void ParticleSim::BuildWadeEvents(const RE::NiPoint3& a_cameraPosition, float a_deltaTime)
+{
+	auto& snowDeformation = globals::features::snowDeformation;
+	const uint32_t frame = globals::state->frameCount;
+	if (settings.WadeIntensity <= 0.0f || settings.SnowIntensity <= 0.0f || !snowDeformation.loaded || snowDeformation.GetWadeFrame() != frame) {
+		wadeTravel.clear();
+		return;
+	}
+	if (a_deltaTime <= 0.0f)
+		return;
+
+	const auto& emitters = snowDeformation.GetWadeEmitters();
+	auto tes = globals::game::tes;
+	const float maxDistance = std::max(settings.MaxDistance, 256.0f);
+	const RE::FormID playerID = globals::game::player ? globals::game::player->GetFormID() : 0;
+	auto random = [this]() {
+		eventSeed = eventSeed * 1664525u + 1013904223u;
+		return static_cast<float>((eventSeed >> 8) & 0xFFFFu) / 65535.0f;
+	};
+	uint32_t wadeEvents = 0;
+
+	for (size_t i = 0; i < emitters.size(); ++i) {
+		const RE::FormID owner = emitters[i].owner;
+		if (std::any_of(emitters.begin(), emitters.begin() + i, [owner](const auto& a_emitter) { return a_emitter.owner == owner; }))
+			continue;
+		if (owner != playerID && !settings.IncludeNPCs)
+			continue;
+
+		const SnowDeformation::WadeEmitter* source = nullptr;
+		float sourceScore = -1.0f;
+		float sourceMotion = 0.0f;
+		float travel = 0.0f;
+		for (size_t j = i; j < emitters.size(); ++j) {
+			const auto& emitter = emitters[j];
+			if (emitter.owner != owner)
+				continue;
+			const float motion = std::sqrt(emitter.motionX * emitter.motionX + emitter.motionY * emitter.motionY);
+			travel = std::max(travel, motion);
+			const float score = emitter.trail ? motion * 0.75f : motion;
+			if (score > sourceScore) {
+				source = &emitter;
+				sourceScore = score;
+				sourceMotion = motion;
+			}
+		}
+		if (!source)
+			continue;
+
+		auto& state = wadeTravel[owner];
+		if (state.frame + 1 != frame) {
+			state.distance = kWadeSpacing * 0.6f;
+			state.speed = 0.0f;
+		}
+		state.frame = frame;
+		const float rawSpeed = std::min(travel / a_deltaTime, kMaxWadeSpeed);
+		state.speed += (rawSpeed - state.speed) * (1.0f - std::exp(-a_deltaTime / kWadeSpeedSmoothing));
+		state.distance += state.speed * a_deltaTime;
+
+		const RE::NiPoint3 sourcePosition{ source->x, source->y, source->landZ };
+		const float speed = state.speed;
+		const float strength = std::clamp((speed - kWadeMinSpeed) / 500.0f, 0.0f, 1.5f);
+		const float amount = strength * settings.WadeIntensity * settings.SnowIntensity;
+		const uint32_t slots = std::min(kWadeSlots, static_cast<uint32_t>(std::lround(kWadePowder * amount) + std::lround(kWadeClods * amount)));
+		if (slots == 0 || sourceMotion <= 1e-3f || a_cameraPosition.GetSquaredDistance(sourcePosition) > maxDistance * maxDistance) {
+			state.distance = std::min(state.distance, kWadeSpacing);
+			continue;
+		}
+
+		const float directionX = source->motionX / sourceMotion;
+		const float directionY = source->motionY / sourceMotion;
+		const float radius = std::max(source->radius, 1.0f);
+		const float halfWidth = source->halfWidth > 0.0f ? source->halfWidth : radius;
+		float extent = radius;
+		if (source->halfWidth > 0.0f) {
+			const float along = (directionX * source->forwardX + directionY * source->forwardY) / radius;
+			const float across = (directionY * source->forwardX - directionX * source->forwardY) / halfWidth;
+			extent = 1.0f / std::max(std::sqrt(along * along + across * across), 1e-3f);
+		}
+		const float width = std::clamp(halfWidth, 2.0f, 48.0f);
+		const float scale = std::clamp((source->trail ? width * 0.5f : width) / 9.0f, 0.6f, 2.5f);
+		const float bottomZ = source->landZ + source->clearance;
+
+		uint32_t emitted = 0;
+		while (state.distance >= kWadeSpacing && emitted < kMaxWadesPerOwner && wadeEvents < kMaxWadeEventsPerFrame && frameEvents.size() < kMaxEventsPerFrame) {
+			state.distance -= kWadeSpacing;
+			const float ahead = extent + kWadeFrontMargin * (1.0f + random());
+			const float side = (random() - 0.5f) * width * 1.2f;
+			RE::NiPoint3 front{ source->x + directionX * ahead + directionY * side, source->y + directionY * ahead - directionX * side, source->landZ };
+			float frontLandZ = 0.0f;
+			if (tes && tes->GetLandHeight(front, frontLandZ) && std::abs(frontLandZ - source->landZ) < 2.0f * ahead)
+				front.z = frontLandZ;
+
+			SpawnEvent wadeEvent{};
+			wadeEvent.Position = { front.x, front.y, front.z };
+			wadeEvent.FirstSlot = ReserveSlots(slots);
+			wadeEvent.Velocity = { directionX * speed, directionY * speed, 0.0f };
+			wadeEvent.Surface = static_cast<uint>(Surface::Snow);
+			wadeEvent.Forward = { directionX, directionY };
+			wadeEvent.Strength = strength;
+			wadeEvent.Scale = scale;
+			wadeEvent.Seed = eventSeed;
+			wadeEvent.Flags = kEventFlagWade;
+			wadeEvent.SlotCount = slots;
+			wadeEvent.Clearance = bottomZ - front.z;
+			frameEvents.push_back(wadeEvent);
+			++emitted;
+			++wadeEvents;
+		}
+		state.distance = std::min(state.distance, kWadeSpacing);
+		debug.wadesThisSecond += emitted;
+	}
+
+	for (auto it = wadeTravel.begin(); it != wadeTravel.end();)
+		it = it->second.frame + kWadeForgetFrames < frame ? wadeTravel.erase(it) : std::next(it);
+}
+
+void ParticleSim::UpdateActorBreath(RE::Actor* a_actor, const RE::NiPoint3& a_cameraPosition, float a_deltaTime)
+{
+	if (!a_actor || !a_actor->Is3DLoaded() || a_actor->IsDisabled() || a_actor->IsDead())
+		return;
+	const RE::NiPoint3 actorPosition = a_actor->GetPosition();
+	if (a_cameraPosition.GetSquaredDistance(actorPosition) > kBreathMaxDistance * kBreathMaxDistance)
+		return;
+
+	auto random = [this]() {
+		eventSeed = eventSeed * 1664525u + 1013904223u;
+		return static_cast<float>((eventSeed >> 8) & 0xFFFFu) / 65535.0f;
+	};
+
+	const uint32_t frame = globals::state->frameCount;
+	auto& breath = actorBreath[a_actor->GetFormID()];
+	if (breath.frame == 0) {
+		breath.breathes = CanBreathe(a_actor);
+		breath.timer = random() * kBreathInterval;
+	}
+	breath.frame = frame;
+	if (!breath.breathes)
+		return;
+
+	RE::NiPoint3 velocity;
+	a_actor->GetLinearVelocity(velocity);
+	if (!std::isfinite(velocity.x) || !std::isfinite(velocity.y) || !std::isfinite(velocity.z))
+		velocity = {};
+	const float exertion = std::clamp(std::sqrt(velocity.x * velocity.x + velocity.y * velocity.y) / 350.0f, 0.0f, 1.0f);
+
+	breath.timer -= a_deltaTime;
+	if (breath.exhale <= 0.0f) {
+		if (breath.timer > 0.0f)
+			return;
+		breath.timer = kBreathInterval * (1.0f - 0.45f * exertion) + (random() - 0.5f) * 0.8f;
+		if (!IsColdAt(a_actor, actorPosition))
+			return;
+		breath.exhale = kBreathExhale;
+		breath.emit = 0.0f;
+	}
+
+	breath.exhale -= a_deltaTime;
+	breath.emit -= a_deltaTime;
+	if (breath.emit > 0.0f || frameEvents.size() >= kMaxEventsPerFrame)
+		return;
+	breath.emit = kBreathEmitInterval;
+
+	static const RE::BSFixedString headNode{ "NPC Head [Head]" };
+	static const RE::BSFixedString eyeNode{ "NPCEyeBone" };
+	auto root = a_actor->Get3D(false);
+	auto head = root ? root->GetObjectByName(headNode) : nullptr;
+	if (!head) {
+		breath.breathes = false;
+		return;
+	}
+
+	const float heading = a_actor->GetAngleZ();
+	const RE::NiPoint3 forward{ std::sin(heading), std::cos(heading), 0.0f };
+	const float height = a_actor->GetHeight();
+	const float scale = std::clamp(std::isfinite(height) && height > 0.0f ? height / 128.0f : 1.0f, 0.35f, 4.0f);
+	const auto eye = root->GetObjectByName(eyeNode);
+	const RE::NiPoint3 mouth = eye ? eye->world.translate + forward * (2.0f * scale) - RE::NiPoint3{ 0.0f, 0.0f, 5.0f * scale } :
+	                                 head->world.translate + forward * (8.0f * scale) - RE::NiPoint3{ 0.0f, 0.0f, 1.0f * scale };
+
+	if (auto cell = a_actor->GetParentCell()) {
+		float waterHeight = 0.0f;
+		if (cell->GetWaterHeight(mouth, waterHeight) && waterHeight > mouth.z)
+			return;
+	}
+
+	eventSeed = eventSeed * 1664525u + 1013904223u;
+
+	SpawnEvent breathEvent{};
+	breathEvent.Position = { mouth.x, mouth.y, mouth.z };
+	breathEvent.FirstSlot = ReserveSlots(kBreathSlots);
+	breathEvent.Velocity = { velocity.x, velocity.y, velocity.z };
+	breathEvent.Forward = { forward.x, forward.y };
+	breathEvent.Strength = settings.BreathIntensity * (1.0f + 0.3f * exertion);
+	breathEvent.Scale = scale;
+	breathEvent.Seed = eventSeed;
+	breathEvent.Flags = kEventFlagBreath;
+	breathEvent.SlotCount = kBreathSlots;
+	frameEvents.push_back(breathEvent);
+}
+
+void ParticleSim::BuildBreathEvents(const RE::NiPoint3& a_cameraPosition, float a_deltaTime)
+{
+	if (settings.BreathIntensity <= 0.0f || Util::IsInterior()) {
+		actorBreath.clear();
+		return;
+	}
+	if (a_deltaTime <= 0.0f)
+		return;
+
+	auto camera = RE::PlayerCamera::GetSingleton();
+	if (auto player = globals::game::player; player && !(camera && camera->IsInFirstPerson()))
+		UpdateActorBreath(player, a_cameraPosition, a_deltaTime);
+
+	if (settings.IncludeNPCs) {
+		for (const auto& actor : nearbyActors)
+			UpdateActorBreath(actor.get(), a_cameraPosition, a_deltaTime);
+	}
+
+	const uint32_t frame = globals::state->frameCount;
+	for (auto it = actorBreath.begin(); it != actorBreath.end();)
+		it = it->second.frame + kBreathForgetFrames < frame ? actorBreath.erase(it) : std::next(it);
+}
+
+void ParticleSim::GatherNearbyActors(const RE::NiPoint3& a_cameraPosition)
+{
+	nearbyActors.clear();
+	auto lists = RE::ProcessLists::GetSingleton();
+	if (!lists)
+		return;
+	const float reach = std::max(settings.MaxDistance, kBreathMaxDistance);
+	for (auto& handle : lists->highActorHandles) {
+		auto actor = handle.get();
+		if (!actor || !actor->Is3DLoaded() || actor->IsDisabled())
+			continue;
+		if (a_cameraPosition.GetSquaredDistance(actor->GetPosition()) <= reach * reach)
+			nearbyActors.push_back(std::move(actor));
+	}
+}
+
+void ParticleSim::BuildBlockers(FrameData& o_data) const
+{
+	uint32_t count = 0;
+	uint32_t boneActors = 0;
+	const bool bloodActive = simulationTime - lastBloodTime < kBoneBlockerWindow;
+	auto addBones = [&](RE::Actor* a_actor, RE::NiAVObject* a_root) {
+		struct Sphere
+		{
+			uint8_t from;
+			uint8_t to;
+			float radius;
+		};
+		static const RE::BSFixedString names[16]{ "NPC Head [Head]", "NPC Spine2 [Spn2]", "NPC Spine [Spn0]", "NPC Pelvis [Pelv]", "NPC L Thigh [LThg]", "NPC L Calf [LClf]", "NPC L Foot [Lft ]", "NPC R Thigh [RThg]",
+			"NPC R Calf [RClf]", "NPC R Foot [Rft ]", "NPC L UpperArm [LUar]", "NPC L Forearm [LLar]", "NPC L Hand [LHnd]", "NPC R UpperArm [RUar]", "NPC R Forearm [RLar]", "NPC R Hand [RHnd]" };
+		static constexpr std::array<Sphere, 24> spheres{ { { 0, 0, 12.0f }, { 1, 1, 17.0f }, { 2, 2, 16.0f }, { 3, 3, 16.0f }, { 4, 4, 11.0f }, { 4, 5, 11.0f }, { 5, 5, 10.0f }, { 5, 6, 9.0f }, { 6, 6, 8.0f }, { 7, 7, 11.0f }, { 7, 8, 11.0f },
+			{ 8, 8, 10.0f }, { 8, 9, 9.0f }, { 9, 9, 8.0f }, { 10, 10, 9.0f }, { 10, 11, 9.0f }, { 11, 11, 8.0f }, { 11, 12, 8.0f }, { 12, 12, 7.0f }, { 13, 13, 9.0f }, { 13, 14, 9.0f }, { 14, 14, 8.0f }, { 14, 15, 8.0f }, { 15, 15, 7.0f } } };
+		if (count + spheres.size() > kMaxBlockers)
+			return false;
+		std::array<RE::NiPoint3, 16> positions{};
+		std::array<bool, 16> found{};
+		uint32_t foundCount = 0;
+		for (size_t i = 0; i < std::size(names); ++i) {
+			found[i] = GetNodePosition(a_root, names[i], positions[i]) && IsFinite(positions[i]);
+			foundCount += found[i] ? 1u : 0u;
+		}
+		if (foundCount < 8)
+			return false;
+		const float height = a_actor->GetHeight();
+		const float scale = std::clamp((std::isfinite(height) && height > 16.0f ? height : 128.0f) / 128.0f, 0.5f, 3.0f);
+		for (const auto& sphere : spheres) {
+			if (!found[sphere.from] || !found[sphere.to])
+				continue;
+			const RE::NiPoint3 centre = (positions[sphere.from] + positions[sphere.to]) * 0.5f;
+			o_data.Blockers[count++] = { centre.x, centre.y, centre.z, -sphere.radius * scale };
+		}
+		return true;
+	};
+	std::array<RE::Actor*, kBoneBlockerActors> boneCandidates{};
+	if (bloodActive) {
+		std::array<float, kBoneBlockerActors> boneDistances;
+		boneDistances.fill(kBoneBlockerReach);
+		auto consider = [&](RE::Actor* a_actor) {
+			if (!a_actor || !a_actor->Is3DLoaded() || a_actor->IsDisabled())
+				return;
+			float distance = a_actor->GetPosition().GetDistance(lastBloodPosition);
+			if (!(distance < boneDistances.back()))
+				return;
+			size_t slot = kBoneBlockerActors - 1;
+			while (slot > 0 && distance < boneDistances[slot - 1]) {
+				boneDistances[slot] = boneDistances[slot - 1];
+				boneCandidates[slot] = boneCandidates[slot - 1];
+				--slot;
+			}
+			boneDistances[slot] = distance;
+			boneCandidates[slot] = a_actor;
+		};
+		consider(globals::game::player);
+		for (const auto& actor : nearbyActors) {
+			if (actor.get() != globals::game::player)
+				consider(actor.get());
+		}
+	}
+	auto add = [&](RE::Actor* a_actor) {
+		if (count >= kMaxBlockers || !a_actor || !a_actor->Is3DLoaded() || a_actor->IsDisabled())
+			return;
+		const auto root = a_actor->Get3D(false);
+		if (!root)
+			return;
+		if (boneActors < kBoneBlockerActors && std::ranges::find(boneCandidates, a_actor) != boneCandidates.end() && addBones(a_actor, root)) {
+			++boneActors;
+			return;
+		}
+		if (a_actor->IsDead()) {
+			const auto& bound = root->worldBound;
+			if (!IsFinite(bound.center) || !std::isfinite(bound.radius) || bound.radius <= 1.0f)
+				return;
+			o_data.Blockers[count++] = { bound.center.x, bound.center.y, bound.center.z, -bound.radius * kBlockerRagdollShrink };
+			return;
+		}
+		const RE::NiPoint3 position = a_actor->GetPosition();
+		const float height = a_actor->GetHeight();
+		const float tall = std::isfinite(height) && height > 16.0f ? height : 128.0f;
+		if (!IsFinite(position))
+			return;
+		o_data.Blockers[count++] = { position.x, position.y, position.z + tall * 0.5f, tall * kBlockerStandingRadius };
+	};
+	if (globals::game::player)
+		add(globals::game::player);
+	for (const auto& actor : nearbyActors) {
+		if (actor.get() != globals::game::player)
+			add(actor.get());
+	}
+	o_data.ForceParams.w = static_cast<float>(count);
+}
+
+void ParticleSim::NoteWeaponHit(const RE::HitData& a_hit)
+{
+	if (!spdlog::should_log(spdlog::level::debug))
+		return;
+	const auto aggressor = a_hit.aggressor.get();
+	if (!aggressor || !aggressor->IsPlayerRef() || !IsFinite(a_hit.hitPosition))
+		return;
+	const bool leftHand = a_hit.flags.any(RE::HitData::Flag::kLeftHand);
+	const auto entry = aggressor->GetEquippedEntryData(leftHand);
+	const RE::EnchantmentItem* enchantment = entry ? entry->GetEnchantment() : nullptr;
+	if (!enchantment && a_hit.weapon)
+		enchantment = a_hit.weapon->formEnchanting;
+	bool report = false;
+	std::vector<std::pair<std::string, float>> earlier;
+	{
+		std::scoped_lock lock(effectProbeMutex);
+		lastWeaponHitTime = std::chrono::steady_clock::now();
+		lastWeaponHitPosition = a_hit.hitPosition;
+		weaponHitSeen = true;
+		report = reportedWeapons.size() < 16 && reportedWeapons.insert(a_hit.weapon ? a_hit.weapon->GetFormID() : 0u).second;
+		for (const auto& effect : recentEffects) {
+			const float seconds = std::chrono::duration<float>(lastWeaponHitTime - effect.time).count();
+			if (effect.model.empty() || seconds > 0.25f || effect.position.GetDistance(a_hit.hitPosition) > 600.0f)
+				continue;
+			if ((effectSpawnCounts.size() < 64 || effectSpawnCounts.contains(effect.model)) && ++effectSpawnCounts[effect.model] <= 3)
+				earlier.emplace_back(effect.model, seconds);
+		}
+	}
+	for (const auto& [model, seconds] : earlier)
+		logger::debug("[ParticleSim] Effect mesh '{}' spawned {:.2f} s before a player weapon hit", model, seconds);
+	if (!report)
+		return;
+	const auto name = [](const RE::TESForm* a_form) { return a_form && a_form->GetName() && a_form->GetName()[0] ? a_form->GetName() : "none"; };
+	logger::debug("[ParticleSim] Player weapon hit with '{}' (form {:08X}): enchantment '{}', critical effect '{}', attack spell '{}', hit flags {:#x}", name(a_hit.weapon), a_hit.weapon ? a_hit.weapon->GetFormID() : 0u, name(enchantment),
+		name(a_hit.criticalEffect), name(a_hit.attackDataSpell), a_hit.flags.underlying());
+}
+
+void ParticleSim::NoteEffectSpawn(const char* a_modelName, const RE::NiPoint3& a_position)
+{
+	if (!a_modelName || !a_modelName[0] || !spdlog::should_log(spdlog::level::debug))
+		return;
+	float seconds = 0.0f;
+	float distance = 0.0f;
+	{
+		std::scoped_lock lock(effectProbeMutex);
+		const auto now = std::chrono::steady_clock::now();
+		auto& recent = recentEffects[recentEffectIndex++ % recentEffects.size()];
+		recent.model = a_modelName;
+		recent.time = now;
+		recent.position = a_position;
+		if (!weaponHitSeen)
+			return;
+		seconds = std::chrono::duration<float>(now - lastWeaponHitTime).count();
+		if (seconds > 0.75f)
+			return;
+		distance = a_position.GetDistance(lastWeaponHitPosition);
+		if (effectSpawnCounts.size() >= 64 && !effectSpawnCounts.contains(a_modelName))
+			return;
+		if (++effectSpawnCounts[a_modelName] > 3)
+			return;
+	}
+	logger::debug("[ParticleSim] Effect mesh '{}' spawned {:.2f} s after a player weapon hit, {:.0f} units from the hit point", a_modelName, seconds, distance);
+}
+
+bool ParticleSim::HandleEffectSpawn(const char* a_modelName, const RE::NiPoint3& a_position, RE::NiAVObject* a_target)
+{
+	if (!a_modelName || !a_modelName[0])
+		return false;
+	{
+		std::scoped_lock lock(bloodModelMutex);
+		if (bloodModels.empty() || !bloodModels.contains(NormalizeModelPath(a_modelName)))
+			return false;
+	}
+	const bool suppress = suppressBloodMeshes.load(std::memory_order_relaxed);
+	if (!loaded || !settings.Enabled || (settings.BloodSprayIntensity <= 0.0f && !globals::features::bloodAndDirt.WantsHits()) || !IsFinite(a_position))
+		return suppress;
+	RE::ActorHandle target;
+	if (const auto owner = a_target ? a_target->GetUserData() : nullptr) {
+		if (const auto actor = owner->As<RE::Actor>())
+			target = actor->GetHandle();
+	}
+	std::scoped_lock lock(hitMutex);
+	if (pendingHits.size() < kMaxPendingHits)
+		pendingHits.push_back({ a_position, {}, {}, target, {}, 0, false, false, true });
+	return suppress;
+}
+
+void ParticleSim::QueueCombatImpact(const RE::HitData& a_hit)
+{
+	NoteWeaponHit(a_hit);
+	if (!loaded || !settings.Enabled || (settings.ForceIntensity <= 0.0f && settings.BloodSprayIntensity <= 0.0f && !globals::features::bloodAndDirt.WantsHits()) || !IsFinite(a_hit.hitPosition))
+		return;
+	std::scoped_lock lock(hitMutex);
+	if (pendingHits.size() >= kMaxPendingHits)
+		return;
+	pendingHits.push_back({ a_hit.hitPosition, IsFinite(a_hit.hitDirection) ? a_hit.hitDirection : RE::NiPoint3{}, a_hit.aggressor, a_hit.target, a_hit.sourceRef, a_hit.flags.underlying() });
+}
+
+void ParticleSim::QueuePrecisionHit(const RE::NiPoint3& a_position, const RE::NiPoint3& a_normal, const RE::NiPoint3& a_velocity, const RE::HitData& a_hit)
+{
+	if (!loaded || !settings.Enabled || (settings.ForceIntensity <= 0.0f && settings.BloodSprayIntensity <= 0.0f && !globals::features::bloodAndDirt.WantsHits()) || !IsFinite(a_position) || !a_hit.target)
+		return;
+	RE::NiPoint3 into{};
+	if (IsFinite(a_velocity) && a_velocity.Length() > 1.0f) {
+		const RE::NiPoint3 normal = IsFinite(a_normal) ? Normalized(a_normal, {}) : RE::NiPoint3{};
+		const RE::NiPoint3 reflected = a_velocity - normal * (2.0f * a_velocity.Dot(normal));
+		into = Normalized(reflected, {}) * -1.0f;
+	}
+	std::scoped_lock lock(hitMutex);
+	if (pendingHits.size() >= kMaxPendingHits)
+		return;
+	pendingHits.push_back({ a_position, into, a_hit.aggressor, a_hit.target, {}, a_hit.flags.underlying(), true, false });
+}
+
+void ParticleSim::AddForce(const RE::NiPoint3& a_position, const RE::NiPoint3& a_direction, float a_radius, float a_strength, float a_lifetime, uint32_t a_key)
+{
+	if (settings.ForceIntensity <= 0.0f || !IsFinite(a_position) || !(a_radius > 1.0f) || !(a_lifetime > 0.0f))
+		return;
+	const RE::NiPoint3 direction = IsFinite(a_direction) ? a_direction : RE::NiPoint3{};
+	if (a_key != 0) {
+		for (auto& field : forces) {
+			if (field.key == a_key) {
+				field = { a_position, direction, a_radius, a_strength, 0.0f, a_lifetime, a_key };
+				return;
+			}
+		}
+	}
+	if (forces.size() >= kMaxForceSources)
+		forces.erase(forces.begin());
+	forces.push_back({ a_position, direction, a_radius, a_strength, 0.0f, a_lifetime, a_key });
+}
+
+void ParticleSim::UpdateForces(float a_deltaTime)
+{
+	for (auto it = forces.begin(); it != forces.end();) {
+		it->age += a_deltaTime;
+		it = it->age >= it->lifetime ? forces.erase(it) : std::next(it);
+	}
+	debug.activeForces = static_cast<uint32_t>(forces.size());
+}
+
+void ParticleSim::BuildHitEvents(const RE::NiPoint3& a_cameraPosition, float a_deltaTime)
+{
+	processingHits.clear();
+	{
+		std::scoped_lock lock(hitMutex);
+		processingHits.swap(pendingHits);
+	}
+	if (a_deltaTime <= 0.0f) {
+		deferredHits.clear();
+		deferredEffectHits.clear();
+		return;
+	}
+
+	std::erase_if(recentBursts, [this](const RecentBurst& a_burst) { return simulationTime - a_burst.time > 1.0f; });
+	for (const auto& hit : processingHits) {
+		if (!hit.effect)
+			recentBursts.push_back({ hit.position, hit.target, simulationTime, true });
+	}
+	std::vector<PendingHit> effectHits;
+	for (auto& hit : deferredEffectHits) {
+		if (!hit.target) {
+			float nearest = 200.0f;
+			const auto consider = [&](RE::Actor* a_actor) {
+				if (!a_actor || !a_actor->Is3DLoaded() || a_actor->IsDisabled())
+					return;
+				const float distance = GetTorsoPosition(a_actor).GetDistance(hit.position);
+				if (distance < nearest) {
+					nearest = distance;
+					hit.target = a_actor->GetHandle();
+				}
+			};
+			consider(globals::game::player);
+			if (const auto lists = RE::ProcessLists::GetSingleton()) {
+				for (auto& handle : lists->highActorHandles)
+					consider(handle.get().get());
+			}
+		}
+		const bool duplicate = std::ranges::any_of(recentBursts, [&](const RecentBurst& a_burst) {
+			const bool sameTarget = hit.target && a_burst.target == hit.target;
+			const float distance = a_burst.position.GetDistance(hit.position);
+			const float age = simulationTime - a_burst.time;
+			return a_burst.melee ? (age < 0.5f && (sameTarget || distance < 160.0f)) : (age < 0.2f && distance < 48.0f);
+		});
+		if (duplicate)
+			continue;
+		recentBursts.push_back({ hit.position, hit.target, simulationTime, false });
+		effectHits.push_back(hit);
+	}
+	deferredEffectHits.clear();
+	std::erase_if(processingHits, [this](const PendingHit& a_hit) {
+		if (a_hit.effect)
+			deferredEffectHits.push_back(a_hit);
+		return a_hit.effect;
+	});
+
+	const uint32_t frame = globals::state->frameCount;
+	for (const auto& hit : processingHits) {
+		if (hit.exact)
+			recentExactHits.emplace_back(HitPairKey(hit.aggressor, hit.target), frame);
+	}
+	std::erase_if(recentExactHits, [frame](const auto& a_entry) { return a_entry.second + 3 < frame; });
+	auto isDuplicate = [this](const PendingHit& a_hit) {
+		const uint64_t key = HitPairKey(a_hit.aggressor, a_hit.target);
+		return std::ranges::any_of(recentExactHits, [key](const auto& a_entry) { return a_entry.first == key; });
+	};
+	for (auto& hit : deferredHits)
+		processingHits.push_back(hit);
+	deferredHits.clear();
+	if (precisionFound) {
+		std::erase_if(processingHits, [&](PendingHit& a_hit) {
+			if (a_hit.exact || a_hit.source)
+				return false;
+			if (isDuplicate(a_hit))
+				return true;
+			if (!a_hit.deferred) {
+				a_hit.deferred = true;
+				deferredHits.push_back(a_hit);
+				return true;
+			}
+			return false;
+		});
+	}
+	processingHits.insert(processingHits.end(), effectHits.begin(), effectHits.end());
+	if (processingHits.empty())
+		return;
+
+	static const RE::BSFixedString weaponNode{ "WEAPON" };
+	static const RE::BSFixedString shieldNode{ "SHIELD" };
+	static const RE::BSFixedString rightHandNode{ "NPC R Hand [RHnd]" };
+	static const RE::BSFixedString leftHandNode{ "NPC L Hand [LHnd]" };
+	const auto player = globals::game::player;
+	auto& bloodAndDirt = globals::features::bloodAndDirt;
+	const bool stainsWanted = bloodAndDirt.WantsHits();
+	const float sprayDistanceSquared = settings.MaxDistance * settings.MaxDistance;
+	const float stainDistanceSquared = bloodAndDirt.settings.MaxDistance * bloodAndDirt.settings.MaxDistance;
+	for (const auto& hit : processingHits) {
+		const auto target = hit.target.get();
+		if (!target || !target->Is3DLoaded())
+			continue;
+		const auto aggressor = hit.aggressor.get();
+		const RE::NiPoint3 targetPosition = target->GetPosition();
+		const float cameraDistanceSquared = a_cameraPosition.GetSquaredDistance(targetPosition);
+		const bool sprayWanted = (hit.effect || settings.IncludeNPCs || target.get() == player || aggressor.get() == player) && cameraDistanceSquared <= sprayDistanceSquared;
+		if (!sprayWanted && !(stainsWanted && cameraDistanceSquared <= stainDistanceSquared))
+			continue;
+
+		const auto flags = REX::EnumSet<RE::HitData::Flag, std::uint32_t>(static_cast<RE::HitData::Flag>(hit.flags));
+		const bool blocked = flags.any(RE::HitData::Flag::kBlocked);
+		const auto race = target->GetRace();
+		const BloodType blood = blocked ? BloodType::None : ClassifyBlood(target.get(), settings.UndeadBleed);
+		const bool bleeds = blood != BloodType::None;
+
+		RE::NiPoint3 attackerPoint = aggressor ? GetTorsoPosition(aggressor.get()) : targetPosition;
+		if (aggressor && !GetNodePosition(aggressor->Get3D(false), flags.any(RE::HitData::Flag::kLeftHand) ? shieldNode : weaponNode, attackerPoint))
+			GetNodePosition(aggressor->Get3D(false), flags.any(RE::HitData::Flag::kLeftHand) ? leftHandNode : rightHandNode, attackerPoint);
+
+		RE::NiPoint3 position;
+		bool havePosition = false;
+		if (hit.position.SqrLength() > 1.0f && hit.position.GetDistance(targetPosition) <= kHitMaxOffset) {
+			position = hit.position;
+			havePosition = true;
+		}
+		if (!havePosition) {
+			if (const auto source = hit.source.get(); source && source.get() != aggressor.get() && IsFinite(source->GetPosition()) && source->GetPosition().GetDistance(targetPosition) <= kHitMaxOffset) {
+				position = source->GetPosition();
+				havePosition = true;
+			}
+		}
+		if (!havePosition) {
+			const RE::NiPoint3 torso = GetTorsoPosition(target.get());
+			const RE::NiPoint3 toAttacker = attackerPoint - torso;
+			const float height = target->GetHeight();
+			const float reach = std::clamp((std::isfinite(height) ? height : 128.0f) * 0.18f, 12.0f, 60.0f);
+			position = torso + Normalized(toAttacker, { 0.0f, 0.0f, 1.0f }) * std::min(toAttacker.Length(), reach);
+		}
+		if (!IsFinite(position) || position.GetDistance(targetPosition) > kHitMaxOffset)
+			continue;
+
+		const bool heavy = flags.any(RE::HitData::Flag::kPowerAttack, RE::HitData::Flag::kBash);
+		if (heavy && sprayWanted)
+			AddForce(position, {}, 110.0f, 450.0f, 0.2f);
+		RE::NiPoint3 direction = hit.direction;
+		if (hit.effect)
+			direction = GetTorsoPosition(target.get()) - position;
+		else if (direction.Length() < 1e-3f)
+			direction = position - attackerPoint;
+		const RE::NiPoint3 aim = Normalized(direction, { 0.0f, 0.0f, -1.0f });
+
+		if (diagnosticTimer >= 1.0f) {
+			diagnosticTimer = 0.0f;
+			const auto raceMaterial = race ? race->bloodImpactMaterial : nullptr;
+			const char* raceName = race ? race->GetFormEditorID() : nullptr;
+			const char* materialName = raceMaterial ? raceMaterial->materialName.c_str() : nullptr;
+			debug.lastHit = std::format("target '{}' race '{}' blood material '{}' ({}), {}{}{}", target->GetName() ? target->GetName() : "", raceName ? raceName : "none", materialName ? materialName : "none",
+				raceMaterial ? static_cast<uint32_t>(raceMaterial->materialID) : 0u, bleeds ? "bleeds" : "no blood", blocked ? ", blocked" : "", hit.exact ? ", Precision contact" : hit.effect ? ", from an engine blood effect" : "");
+			logger::debug("[ParticleSim] Hit: {}", debug.lastHit);
+		}
+		if (!bleeds)
+			continue;
+
+		if (blood == BloodType::Red && stainsWanted)
+			bloodAndDirt.AddHit(target.get(), aggressor.get(), position, aim, heavy, !hit.source && !hit.effect);
+		if (sprayWanted && settings.BloodSprayIntensity > 0.0f && frameEvents.size() < kMaxEventsPerFrame) {
+			const uint32_t count = std::min(kSlotsPerEvent, static_cast<uint32_t>(std::lround(kBloodDropletsPerHit * settings.BloodSprayIntensity * (heavy ? 1.5f : 1.0f) * EmitterLod(a_cameraPosition, position, settings.MaxDistance))));
+			if (count > 0) {
+				float waterZ = kNoWater;
+				float waterHeight = 0.0f;
+				if (const auto cell = target->GetParentCell(); cell && cell->GetWaterHeight(position, waterHeight) && std::isfinite(waterHeight) && waterHeight > target->GetPositionZ() - 400.0f) {
+					waterZ = waterHeight;
+					if (settings.BloodInWater && waterHeight > target->GetPositionZ() - 150.0f)
+						dyeEndTime = std::max(dyeEndTime, simulationTime + kDyeLifetime);
+				}
+				eventSeed = eventSeed * 1664525u + 1013904223u;
+				SpawnEvent bloodEvent{};
+				bloodEvent.Position = { position.x, position.y, position.z };
+				bloodEvent.FirstSlot = ReserveDecalSlots(count);
+				bloodEvent.Surface = ReserveSlots(count);
+				bloodEvent.Forward = { aim.x, aim.y };
+				bloodEvent.LeafPad = aim.z;
+				bloodEvent.Strength = 1.0f;
+				bloodEvent.Scale = std::clamp(target->GetHeight() / 128.0f, 0.5f, 3.0f);
+				bloodEvent.Seed = eventSeed;
+				bloodEvent.Flags = kEventFlagDecal;
+				bloodEvent.SlotCount = count;
+				bloodEvent.Clearance = 1.0f;
+				bloodEvent.LeafKind = kDecalStyleBlood;
+				bloodEvent.LeafCount = blood == BloodType::Green ? 1u : 0u;
+				bloodEvent.LeafSlot = std::bit_cast<uint32_t>(target->GetPositionZ());
+				bloodEvent.LandSlope = { position.x, position.y };
+				bloodEvent.WaterZ = waterZ;
+				frameEvents.push_back(bloodEvent);
+				lastBloodTime = simulationTime;
+				lastBloodPosition = position;
+				debug.bloodThisSecond += count;
+			}
+		}
+		++debug.hitsThisSecond;
+		if (hit.exact)
+			++debug.exactHitsThisSecond;
+	}
+}
+
+void ParticleSim::QueueDeath(RE::ActorHandle a_actor)
+{
+	if (!loaded || !settings.Enabled || !settings.BloodPools || settings.BloodSprayIntensity <= 0.0f)
+		return;
+	std::scoped_lock lock(hitMutex);
+	if (pendingPuddles.size() < kMaxPendingHits)
+		pendingPuddles.push_back({ a_actor, -1.0f });
+}
+
+void ParticleSim::BuildPuddleEvents(const RE::NiPoint3& a_cameraPosition, float a_deltaTime)
+{
+	{
+		std::scoped_lock lock(hitMutex);
+		for (auto& pending : pendingPuddles) {
+			pending.readyTime = simulationTime + kPuddleDelay;
+			waitingPuddles.push_back(pending);
+		}
+		pendingPuddles.clear();
+	}
+	if (a_deltaTime <= 0.0f)
+		return;
+
+	static const RE::BSFixedString bones[]{ "NPC Pelvis [Pelv]", "NPC Spine2 [Spn2]", "NPC Head [Head]", "NPC L Hand [LHnd]", "NPC R Hand [RHnd]", "NPC L Foot [Lft ]", "NPC R Foot [Rft ]" };
+	const float maxDistanceSquared = settings.MaxDistance * settings.MaxDistance;
+	for (auto it = waitingPuddles.begin(); it != waitingPuddles.end();) {
+		if (simulationTime < it->readyTime) {
+			++it;
+			continue;
+		}
+		const auto actor = it->actor.get();
+		it = waitingPuddles.erase(it);
+		if (!actor || !actor->Is3DLoaded() || !actor->IsDead() || frameEvents.size() >= kMaxEventsPerFrame)
+			continue;
+		const BloodType blood = ClassifyBlood(actor.get(), settings.UndeadBleed);
+		if (blood == BloodType::None)
+			continue;
+		const RE::NiPoint3 torso = GetTorsoPosition(actor.get());
+		if (!IsFinite(torso) || a_cameraPosition.GetSquaredDistance(torso) > maxDistanceSquared)
+			continue;
+
+		float groundZ = actor->GetPositionZ();
+		float lowest = std::numeric_limits<float>::max();
+		const auto root = actor->Get3D(false);
+		for (const auto& bone : bones) {
+			RE::NiPoint3 bonePosition;
+			if (GetNodePosition(root, bone, bonePosition))
+				lowest = std::min(lowest, bonePosition.z);
+		}
+		if (lowest < std::numeric_limits<float>::max())
+			groundZ = lowest - kPuddleBoneClearance;
+		float waterHeight = 0.0f;
+		if (const auto cell = actor->GetParentCell(); cell && cell->GetWaterHeight(torso, waterHeight) && std::isfinite(waterHeight) && waterHeight > groundZ) {
+			if (settings.BloodInWater && dyeLeaks.size() < 8) {
+				const float height = actor->GetHeight();
+				dyeLeaks.push_back({ torso, simulationTime, kDyeLeakRadius * std::clamp((std::isfinite(height) && height > 16.0f ? height : 128.0f) / 128.0f, 0.5f, 3.0f), blood == BloodType::Green });
+				dyeEndTime = std::max(dyeEndTime, simulationTime + kDyeLeakTime + kDyeLifetime);
+			}
+			continue;
+		}
+
+		const float height = actor->GetHeight();
+		const float scale = std::clamp((std::isfinite(height) && height > 16.0f ? height : 128.0f) / 128.0f, 0.5f, 3.0f);
+		eventSeed = eventSeed * 1664525u + 1013904223u;
+		const float pick = static_cast<float>((eventSeed >> 8) & 0xFFFFu) / 65535.0f;
+		const float lifetime = std::max(settings.BloodStainTime * 2.0f, kPuddleMinLifetime);
+
+		SpawnEvent puddleEvent{};
+		puddleEvent.Position = { torso.x, torso.y, groundZ };
+		puddleEvent.FirstSlot = ReservePuddleSlot();
+		if (const auto tes = globals::game::tes) {
+			float landZ = 0.0f;
+			float2 slope{ 0.0f, 0.0f };
+			const RE::NiPoint3 ground{ torso.x, torso.y, groundZ };
+			if (tes->GetLandHeight(ground, landZ) && std::isfinite(landZ) && std::abs(landZ - groundZ) < 16.0f && GetLandSlope(tes, ground, slope))
+				puddleEvent.LandSlope = slope;
+		}
+		puddleEvent.Strength = lifetime;
+		puddleEvent.Scale = (kPuddleMinSize + (kPuddleMaxSize - kPuddleMinSize) * pick) * scale;
+		puddleEvent.Seed = eventSeed;
+		puddleEvent.Flags = kEventFlagDecal;
+		puddleEvent.SlotCount = 1;
+		puddleEvent.LeafKind = kDecalStylePuddle;
+		puddleEvent.LeafCount = blood == BloodType::Green ? 1u : 0u;
+		frameEvents.push_back(puddleEvent);
+		puddleEndTime = std::max(puddleEndTime, simulationTime + lifetime);
+	}
+}
+
+void ParticleSim::BuildBloodModels()
+{
+	bloodModelsBuilt = true;
+	const auto dataHandler = RE::TESDataHandler::GetSingleton();
+	if (!dataHandler || !effectHookInstalled)
+		return;
+	std::unordered_set<std::string> flesh;
+	std::unordered_set<std::string> other;
+	for (const auto set : dataHandler->GetFormArray<RE::BGSImpactDataSet>()) {
+		if (!set)
+			continue;
+		for (const auto& [material, impact] : set->impactMap) {
+			if (!material || !impact || impact->model.empty())
+				continue;
+			(ClassifyHitBody(material) == HitBody::Flesh ? flesh : other).insert(NormalizeModelPath(impact->model.c_str()));
+		}
+	}
+	std::erase_if(flesh, [&other](const std::string& a_model) { return other.contains(a_model); });
+	logger::info("[ParticleSim] Blood effect meshes: {} are used only by flesh impacts and now drive this feature's blood", flesh.size());
+	uint32_t listed = 0;
+	for (const auto& model : flesh) {
+		if (listed++ < 12)
+			logger::info("[ParticleSim]   blood mesh '{}'", model);
+	}
+	std::scoped_lock lock(bloodModelMutex);
+	bloodModels = std::move(flesh);
+}
+
+void ParticleSim::UpdateVanillaBlood()
+{
+	vanillaBloodUpdateQueued = false;
+	if (!bloodModelsBuilt)
+		BuildBloodModels();
+	const bool hide = WantsVanillaBloodHidden();
+	if (hide == vanillaBloodHidden)
+		return;
+	vanillaBloodHidden = hide;
+	suppressBloodMeshes.store(hide, std::memory_order_relaxed);
+
+	if (!hide) {
+		for (auto& silenced : silencedImpacts) {
+			silenced.impact->model = silenced.model;
+			silenced.impact->decalTextureSet = silenced.decal;
+			silenced.impact->decalTextureSet2 = silenced.decal2;
+			silenced.impact->data.flags = silenced.flags;
+		}
+		logger::info("[ParticleSim] Vanilla blood restored on {} impact records", silencedImpacts.size());
+		silencedImpacts.clear();
+		return;
+	}
+
+	const auto dataHandler = RE::TESDataHandler::GetSingleton();
+	if (!dataHandler)
+		return;
+	uint32_t blanked = 0;
+	for (const auto set : dataHandler->GetFormArray<RE::BGSImpactDataSet>()) {
+		if (!set)
+			continue;
+		for (const auto& [material, impact] : set->impactMap) {
+			if (!material || !impact || ClassifyHitBody(material) != HitBody::Flesh)
+				continue;
+			if (std::ranges::any_of(silencedImpacts, [impact](const SilencedImpact& a_entry) { return a_entry.impact == impact; }))
+				continue;
+			silencedImpacts.push_back({ impact, impact->model, impact->decalTextureSet, impact->decalTextureSet2, impact->data.flags });
+			if (!impact->model.empty() && !bloodModels.contains(NormalizeModelPath(impact->model.c_str()))) {
+				impact->model = "";
+				++blanked;
+			}
+			impact->decalTextureSet = nullptr;
+			impact->decalTextureSet2 = nullptr;
+			impact->data.flags.set(RE::BGSImpactData::IMPACT_DATA_DATA::Flag::kNoDecalData);
+		}
+	}
+	logger::info("[ParticleSim] Vanilla blood hidden: {} flesh impact records lose their decals, {} of them also lose a mesh they share with other surfaces, the rest have their mesh replaced when it spawns", silencedImpacts.size(), blanked);
+}
+
+void ParticleSim::BuildLifeEvents(const RE::NiPoint3& a_cameraPosition, float a_deltaTime)
+{
+	auto tes = globals::game::tes;
+	auto camera = RE::Main::WorldRootCamera();
+	auto calendar = RE::Calendar::GetSingleton();
+	debug.daylight = 0.0f;
+	if ((settings.PollenIntensity <= 0.0f && settings.InsectIntensity <= 0.0f) || !tes || !camera || !calendar || Util::IsInterior()) {
+		pollenBudget = 0.0f;
+		gnatBudget = 0.0f;
+		return;
+	}
+	if (a_deltaTime <= 0.0f)
+		return;
+
+	auto smoothstep = [](float a_edge0, float a_edge1, float a_value) {
+		const float t = std::clamp((a_value - a_edge0) / (a_edge1 - a_edge0), 0.0f, 1.0f);
+		return t * t * (3.0f - 2.0f * t);
+	};
+	const float hour = calendar->GetHour();
+	const uint32_t month = calendar->GetMonth();
+	const float season = (month >= 3 && month <= 8) ? 1.0f : ((month == 2 || month == 9) ? 0.5f : 0.0f);
+	const float day = smoothstep(6.0f, 8.0f, hour) * (1.0f - smoothstep(18.0f, 20.0f, hour));
+	const float dusk = std::max(1.0f - smoothstep(0.0f, 1.5f, std::abs(hour - 6.5f)), 1.0f - smoothstep(0.0f, 1.5f, std::abs(hour - 19.5f)));
+	const float gnatHours = smoothstep(5.0f, 7.0f, hour) * (1.0f - smoothstep(21.0f, 22.5f, hour)) * (0.4f + 0.6f * dusk);
+	debug.daylight = day;
+
+	auto sky = globals::game::sky;
+	const float windStrength = sky ? std::clamp(sky->windSpeed, 0.0f, 1.0f) : 0.0f;
+	const bool precipitation = sky && sky->currentWeather && sky->currentWeather->data.flags.any(RE::TESWeather::WeatherDataFlag::kRainy, RE::TESWeather::WeatherDataFlag::kSnow);
+	const float pollenActivity = precipitation ? 0.0f : day * season * (1.0f - smoothstep(0.5f, 0.85f, windStrength));
+	const float gnatActivity = precipitation ? 0.0f : gnatHours * season * (1.0f - smoothstep(0.55f, 0.85f, windStrength));
+
+	auto random = [this]() {
+		eventSeed = eventSeed * 1664525u + 1013904223u;
+		return static_cast<float>((eventSeed >> 8) & 0xFFFFu) / 65535.0f;
+	};
+
+	const auto& rotate = camera->world.rotate;
+	const float cameraYaw = std::atan2(rotate.entry[1][0], rotate.entry[0][0]);
+	const float farDistance = std::max(settings.AmbientDistance, 200.0f);
+	const float pollenFar = std::min(farDistance, kPollenFar);
+	const float gnatFar = std::min(farDistance, kGnatFar);
+	auto probe = [&](LeafKind a_kind) {
+		const bool pollenProbe = a_kind == LeafKind::Pollen;
+		const float probeNear = pollenProbe ? std::min(kPollenNear, pollenFar * 0.5f) : std::min(kGnatNear, gnatFar * 0.5f);
+		const float probeFar = pollenProbe ? pollenFar : gnatFar;
+		const float angle = random() < 0.75f ? cameraYaw + (random() * 2.0f - 1.0f) * 1.2f : random() * 6.2831853f;
+		const float distance = probeNear + (probeFar - probeNear) * std::sqrt(random());
+		RE::NiPoint3 point{ a_cameraPosition.x + std::cos(angle) * distance, a_cameraPosition.y + std::sin(angle) * distance, a_cameraPosition.z };
+
+		float landZ = 0.0f;
+		auto cell = tes->GetLandHeight(point, landZ) && std::isfinite(landZ) ? tes->GetCell(RE::NiPoint3{ point.x, point.y, landZ }) : nullptr;
+		if (!cell || !cell->IsExteriorCell())
+			return;
+		point.z = landZ;
+		float waterZ = kNoWater;
+		float waterHeight = 0.0f;
+		if (cell->GetWaterHeight(point, waterHeight) && std::isfinite(waterHeight) && waterHeight > landZ - 400.0f)
+			waterZ = waterHeight;
+
+		uint32_t count = 0;
+		float hover = 0.0f;
+		if (a_kind == LeafKind::Pollen) {
+			if (waterZ > landZ + 20.0f)
+				return;
+			const LeafCover cover = leafOverride == static_cast<uint32_t>(LeafKind::Pollen) ? LeafCover{ 0.0f, 0.0f, 0.0f, 1.0f } : GetLeafCover(cell, point, nullptr);
+			count = std::min(kMaxPollenCluster, static_cast<uint32_t>(std::lround(10.0f * cover.grass * (0.5f + random()))));
+			hover = kPollenHover;
+		} else {
+			float wet = 0.3f;
+			if (leafOverride == static_cast<uint32_t>(LeafKind::Gnat))
+				wet = 1.0f;
+			else if (waterZ > landZ - 40.0f && waterZ < landZ + 150.0f)
+				wet = 1.0f;
+			else if (waterZ > landZ + 150.0f)
+				wet = 0.0f;
+			else if (ClassifyMaterial(tes->GetLandMaterialType(point)) == Surface::Mud)
+				wet = 0.8f;
+			if (random() > wet)
+				return;
+			count = 26 + static_cast<uint32_t>(random() * 14.0f);
+			hover = 30.0f + 70.0f * random();
+		}
+		if (count == 0)
+			return;
+
+		eventSeed = eventSeed * 1664525u + 1013904223u;
+		SpawnEvent lifeEvent{};
+		lifeEvent.Position = { point.x, point.y, point.z };
+		lifeEvent.Surface = static_cast<uint>(ClassifyMaterial(tes->GetLandMaterialType(point)));
+		lifeEvent.Forward = { 1.0f, 0.0f };
+		lifeEvent.Strength = windStrength;
+		lifeEvent.Scale = 1.0f;
+		lifeEvent.Seed = eventSeed;
+		lifeEvent.SlotCount = 0;
+		lifeEvent.Clearance = hover;
+		lifeEvent.LeafSlot = ReserveLeafSlots(count);
+		lifeEvent.LeafCount = count;
+		lifeEvent.LeafKind = static_cast<uint32_t>(a_kind);
+		lifeEvent.WaterZ = waterZ;
+		lifeEvent.LeafEventFlags = kLeafEventAmbient;
+		float2 slope{ 0.0f, 0.0f };
+		if (GetLandSlope(tes, point, slope)) {
+			lifeEvent.LandSlope = slope;
+			lifeEvent.LeafEventFlags |= kLeafEventLandSlope;
+		}
+		frameEvents.push_back(lifeEvent);
+		lastLeafTime = simulationTime;
+		(a_kind == LeafKind::Pollen ? debug.pollenThisSecond : debug.gnatsThisSecond) += count;
+	};
+
+	pollenBudget = pollenActivity > 0.0f ? std::min(pollenBudget + kPollenProbesPerSecond * settings.PollenIntensity * pollenActivity * (pollenFar / kPollenFar) * a_deltaTime, 4.0f) : 0.0f;
+	gnatBudget = gnatActivity > 0.0f ? std::min(gnatBudget + kGnatProbesPerSecond * settings.InsectIntensity * gnatActivity * (gnatFar / kGnatFar) * a_deltaTime, 2.0f) : 0.0f;
+	for (uint32_t emitted = 0; pollenBudget >= 1.0f && emitted < 2 && frameEvents.size() < kMaxEventsPerFrame; ++emitted) {
+		pollenBudget -= 1.0f;
+		probe(LeafKind::Pollen);
+	}
+	if (gnatBudget >= 1.0f && frameEvents.size() < kMaxEventsPerFrame) {
+		gnatBudget -= 1.0f;
+		probe(LeafKind::Gnat);
+	}
+}
+
+void ParticleSim::BuildEvents(const RE::NiPoint3& a_cameraPosition)
+{
+	frameEvents.clear();
+
+	std::vector<PendingFootstep> pending;
+	{
+		std::scoped_lock lock(pendingMutex);
+		pending.swap(pendingFootsteps);
+	}
+
+	if (testBurstQueued) {
+		testBurstQueued = false;
+		if (auto player = globals::game::player) {
+			const auto handle = player->GetHandle();
+			pending.push_back({ handle, kTagLeft });
+			pending.push_back({ handle, kTagRight | kTagLand });
+		}
+	}
+
+	for (const auto& footstep : pending) {
+		if (frameEvents.size() >= kMaxEventsPerFrame)
+			break;
+		SpawnEvent footstepEvent{};
+		if (BuildEvent(footstep, a_cameraPosition, footstepEvent))
+			frameEvents.push_back(footstepEvent);
+	}
+
+	debug.eventsThisSecond += static_cast<uint32_t>(frameEvents.size());
+}
+
+ParticleSim::FrameData ParticleSim::BuildFrameData(float a_deltaTime, uint32_t a_eventCount) const
+{
+	FrameData data{};
+
+	auto& wetnessEffects = globals::features::wetnessEffects;
+	if (settings.UseWetnessEffects && wetnessEffects.loaded && wetnessEffects.settings.EnableWetnessEffects)
+		data.FrameFlags |= kFrameFlagWetness;
+
+	auto& snowCover = globals::features::snowCover;
+	if (settings.UseSnowCover && snowCover.loaded && snowCover.wsettings.EnableSnowCover && snowCover.views[6])
+		data.FrameFlags |= kFrameFlagSnowCover;
+
+	if (Util::IsInterior())
+		data.FrameFlags |= kFrameFlagInterior;
+
+	if (auto smState = globals::game::smState) {
+		if (auto sceneNode = smState->shadowSceneNode[0]) {
+			if (auto& fog = sceneNode->GetRuntimeData().fogProperty) {
+				const float range = fog->farDistance - fog->nearDistance;
+				if (range > 1.0f && std::isfinite(range)) {
+					data.FogParams = { fog->nearDistance / range, 1.0f / range, std::max(fog->power, 0.0f), std::clamp(fog->clamp, 0.0f, 1.0f) };
+					data.FogNearColor = ToFloat4(fog->nearColor);
+					data.FogFarColor = ToFloat4(fog->farColor);
+					auto sky = globals::game::sky;
+					const bool colorsMissing = data.FogNearColor.x + data.FogNearColor.y + data.FogNearColor.z + data.FogFarColor.x + data.FogFarColor.y + data.FogFarColor.z <= 0.0f;
+					if (colorsMissing && sky) {
+						data.FogNearColor = ToFloat4(sky->skyColor[RE::TESWeather::ColorTypes::kFogNear]);
+						data.FogFarColor = ToFloat4(sky->skyColor[RE::TESWeather::ColorTypes::kFogFar]);
+					}
+					data.FrameFlags |= kFrameFlagFog;
+				}
+			}
+		}
+	}
+
+	data.DeltaTime = a_deltaTime;
+	data.Gravity = kGravity;
+	data.EventCount = a_eventCount;
+	data.MaxParticles = kMaxParticles;
+	data.DustIntensity = settings.DustIntensity;
+	data.SnowIntensity = settings.SnowIntensity;
+	data.SplashIntensity = settings.SplashIntensity;
+	data.WadeIntensity = settings.WadeIntensity;
+	data.SizeScale = settings.ParticleSize;
+	data.LifetimeScale = settings.Lifetime;
+	data.Opacity = settings.Opacity;
+	data.SoftDistance = kSoftDistance;
+	data.Time = simulationTime;
+
+	data.LeafBase = kMaxParticles;
+	data.LeafMax = kMaxLeaves;
+	data.LeafGroundTime = settings.LeafGroundTime;
+	data.LeafSizeScale = settings.LeafSize;
+	if (settings.LeavesInWind) {
+		const float windStrength = globals::game::sky ? std::clamp(globals::game::sky->windSpeed, 0.0f, 1.0f) : 0.0f;
+		const float gust = std::max(0.3f, 0.8f + 0.3f * std::sin(simulationTime * 0.63f) + 0.15f * std::sin(simulationTime * 1.7f + 2.1f));
+		data.LeafWind = (100.0f + 300.0f * windStrength) * gust / 60.0f;
+	}
+	data.LeafFlags = (settings.LeavesReact ? kLeafFlagReact : 0u) | (highlightDebris ? kLeafFlagHighlight : 0u);
+	data.MoverCount = static_cast<uint>(std::min<size_t>(movers.size(), kMaxMovers));
+	for (uint i = 0; i < data.MoverCount; ++i) {
+		const auto& mover = movers[i];
+		data.Movers[i * 2] = { mover.position.x, mover.position.y, mover.position.z, mover.radius };
+		data.Movers[i * 2 + 1] = { mover.velocity.x, mover.velocity.y, mover.velocity.z, mover.height };
+	}
+	data.FireflyParams = { settings.FireflyBrightness, 0.0f, 0.0f, 0.0f };
+	BuildBlockers(data);
+
+	if (settings.ForceIntensity > 0.0f && !forces.empty()) {
+		std::array<const ForceField*, kMaxForceSources> nearest{};
+		uint32_t candidates = 0;
+		for (const auto& field : forces) {
+			if (candidates < kMaxForceSources)
+				nearest[candidates++] = &field;
+		}
+		std::sort(nearest.begin(), nearest.begin() + candidates, [this](const ForceField* a_left, const ForceField* a_right) {
+			return lastCameraPosition.GetSquaredDistance(a_left->position) < lastCameraPosition.GetSquaredDistance(a_right->position);
+		});
+		const uint32_t count = std::min(candidates, kMaxForces);
+		for (uint32_t i = 0; i < count; ++i) {
+			const auto& field = *nearest[i];
+			const float remaining = 1.0f - std::clamp(field.age / std::max(field.lifetime, 1e-3f), 0.0f, 1.0f);
+			data.Forces[i * 2] = { field.position.x, field.position.y, field.position.z, field.radius };
+			data.Forces[i * 2 + 1] = { field.direction.x, field.direction.y, field.direction.z, field.strength * settings.ForceIntensity * remaining * remaining };
+		}
+		data.ForceParams.x = static_cast<float>(count);
+	}
+	data.ForceParams.y = settings.BloodStainTime;
+	data.ForceParams.z = static_cast<float>(kMaxDecals);
+
+	if (auto sky = globals::game::sky; sky && !(data.FrameFlags & kFrameFlagInterior)) {
+		const float windSpeed = std::clamp(sky->windSpeed, 0.0f, 1.0f) * 60.0f;
+		data.Wind = { std::cos(sky->windAngle) * windSpeed, std::sin(sky->windAngle) * windSpeed };
+	}
+
+	return data;
+}
+
+void ParticleSim::Render(RE::BSShaderAccumulator* a_accumulator)
+{
+	if (!loaded || !a_accumulator)
+		return;
+
+	if (!settings.Enabled) {
+		{
+			std::scoped_lock hitLock(hitMutex);
+			pendingHits.clear();
+		}
+		forces.clear();
+		std::scoped_lock lock(pendingMutex);
+		pendingFootsteps.clear();
+		// Frozen particles would otherwise reappear at their old positions when the feature is switched back on.
+		clearRequested = true;
+		StopWaterDye();
+		hasLastCamera = false;
+		return;
+	}
+
+	auto state = globals::state;
+	if (!state || !state->inWorld || !globals::shaderCache->IsEnabled())
+		return;
+	if (state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections))
+		return;
+
+	auto smState = globals::game::smState;
+	const auto* accumulatorData = a_accumulator->GetRuntimeData();
+	if (!accumulatorData || accumulatorData->firstPerson || !smState || accumulatorData->activeShadowSceneNode != smState->shadowSceneNode[0])
+		return;
+
+	if (lastRenderedFrame == state->frameCount)
+		return;
+	lastRenderedFrame = state->frameCount;
+
+	if (!particleBuffer || !eventBuffer || !frameConstants)
+		return;
+
+	const bool paused = globals::game::ui && globals::game::ui->GameIsPaused();
+	const float deltaTime = paused ? 0.0f : std::clamp(RE::GetSecondsSinceLastFrame(), 0.0f, kMaxDeltaTime);
+	simulationTime += deltaTime;
+	diagnosticTimer += deltaTime;
+
+	debug.secondTimer += deltaTime;
+	if (debug.secondTimer >= 1.0f) {
+		debug.eventsLastSecond = debug.eventsThisSecond;
+		debug.eventsThisSecond = 0;
+		debug.wadesLastSecond = debug.wadesThisSecond;
+		debug.wadesThisSecond = 0;
+		debug.leavesLastSecond = debug.leavesThisSecond;
+		debug.leavesThisSecond = 0;
+		debug.ambientLastSecond = debug.ambientThisSecond;
+		debug.ambientThisSecond = 0;
+		debug.ambientProbesLastSecond = debug.ambientProbesThisSecond;
+		debug.ambientProbesThisSecond = 0;
+		debug.ambientMissesLastSecond = debug.ambientMissesThisSecond;
+		debug.ambientMissesThisSecond = 0;
+		debug.ambientBareLastSecond = debug.ambientBareThisSecond;
+		debug.ambientBareThisSecond = 0;
+		debug.firefliesLastSecond = debug.firefliesThisSecond;
+		debug.firefliesThisSecond = 0;
+		debug.hitsLastSecond = debug.hitsThisSecond;
+		debug.hitsThisSecond = 0;
+		debug.exactHitsLastSecond = debug.exactHitsThisSecond;
+		debug.exactHitsThisSecond = 0;
+		debug.bloodLastSecond = debug.bloodThisSecond;
+		debug.bloodThisSecond = 0;
+		debug.pollenLastSecond = debug.pollenThisSecond;
+		debug.pollenThisSecond = 0;
+		debug.gnatsLastSecond = debug.gnatsThisSecond;
+		debug.gnatsThisSecond = 0;
+		debug.secondTimer = 0.0f;
+	}
+
+	const RE::NiPoint3 cameraPosition = Util::GetEyePosition();
+	bool clear = clearRequested;
+	if (hasLastCamera && cameraPosition.GetDistance(lastCameraPosition) > kTeleportDistance)
+		clear = true;
+	lastCameraPosition = cameraPosition;
+	hasLastCamera = true;
+
+	GatherNearbyActors(cameraPosition);
+	BuildEvents(cameraPosition);
+	BuildHitEvents(cameraPosition, deltaTime);
+	BuildPuddleEvents(cameraPosition, deltaTime);
+	BuildWadeEvents(cameraPosition, deltaTime);
+	BuildBreathEvents(cameraPosition, deltaTime);
+	BuildAmbientEvents(cameraPosition, deltaTime);
+	BuildFireflyEvents(cameraPosition, deltaTime);
+	BuildLifeEvents(cameraPosition, deltaTime);
+	UpdateForces(deltaTime);
+	if (!frameEvents.empty())
+		lastSpawnTime = simulationTime;
+
+	const bool leavesAlive = (simulationTime - lastLeafTime) < (kLeafFlightTime + settings.LeafGroundTime) * 2.5f + 0.5f;
+	if (leavesAlive)
+		BuildMovers(cameraPosition);
+	else
+		movers.clear();
+
+	const bool bloodAlive = (simulationTime - lastBloodTime) < settings.BloodStainTime * 1.25f + 3.0f || simulationTime < puddleEndTime + 1.0f;
+	const bool active = !frameEvents.empty() || leavesAlive || bloodAlive || simulationTime < dyeEndTime || (simulationTime - lastSpawnTime) < kMaxParticleLifetime * std::max(settings.Lifetime, 0.1f) + 0.5f;
+	if (active || clear)
+		Dispatch(deltaTime, clear);
+	nearbyActors.clear();
+}
+
+void ParticleSim::Dispatch(float a_deltaTime, bool a_clear)
+{
+	auto context = globals::d3d::context;
+	auto renderer = globals::game::renderer;
+	if (!context || !renderer)
+		return;
+
+	auto spawn = GetSpawnCS();
+	auto simulate = GetSimulateCS();
+	auto vertexShader = GetParticleVS();
+	auto pixelShader = GetParticlePS();
+	if (!spawn || !simulate || !vertexShader || !pixelShader)
+		return;
+
+	auto& runtimeData = renderer->GetRuntimeData();
+	auto mainTarget = runtimeData.renderTargets[globals::deferred->forwardRenderTargets[0]];
+	auto albedo = runtimeData.renderTargets[ALBEDO];
+	auto normalRoughness = runtimeData.renderTargets[NORMALROUGHNESS];
+	auto shadowMask = runtimeData.renderTargets[RE::RENDER_TARGET::kSHADOW_MASK];
+	auto sceneDepth = Util::GetCurrentSceneDepthSRV(false);
+	if (!mainTarget.RTV || !sceneDepth)
+		return;
+
+	auto& snowCover = globals::features::snowCover;
+	auto& skylighting = globals::features::skylighting;
+	const uint32_t eventCount = static_cast<uint32_t>(frameEvents.size());
+
+	PipelineBackup backup;
+	backup.Save(context);
+
+	auto profiler = globals::profiler;
+	profiler->BeginPass("ParticleSim");
+
+	if (a_clear) {
+		const UINT zeros[4] = {};
+		context->ClearUnorderedAccessViewUint(particleBuffer->uav.get(), zeros);
+		clearRequested = false;
+	}
+
+	auto& snowDeformation = globals::features::snowDeformation;
+	const auto surface = snowDeformation.loaded ? snowDeformation.GetSurfaceView() : SnowDeformation::SurfaceView{};
+
+	D3D11_TEXTURE2D_DESC textureDesc{};
+	mainTarget.texture->GetDesc(&textureDesc);
+	const float2 resolution = Util::ConvertToDynamic(float2{ static_cast<float>(textureDesc.Width), static_cast<float>(textureDesc.Height) });
+
+	if (a_clear) {
+		dyeEndTime = -1000.0f;
+		StopWaterDye();
+	}
+	const bool dye = PrepareWaterDye();
+	auto frameData = BuildFrameData(a_deltaTime, eventCount);
+	if (dye)
+		frameData.DyeField = { dyeCentre.x, dyeCentre.y, kDyeExtent / static_cast<float>(kDyeSize), 0.0f };
+	frameData.RenderHeight = resolution.y;
+	if (surface.blanket) {
+		frameData.FrameFlags |= kFrameFlagBlanket;
+		frameData.BlanketCell[0] = surface.blanketMinX;
+		frameData.BlanketCell[1] = surface.blanketMinY;
+	}
+	if (surface.field) {
+		frameData.FrameFlags |= kFrameFlagField;
+		frameData.FieldTile[0] = surface.fieldTileX;
+		frameData.FieldTile[1] = surface.fieldTileY;
+	}
+	frameData.SurfaceParams = { SnowDeformation::kBlanketCell, SnowDeformation::kCellSize, static_cast<float>(SnowDeformation::kTileTexels), static_cast<float>(SnowDeformation::kWindowTiles) };
+	frameData.SurfaceMasks[0] = static_cast<uint32_t>(SnowDeformation::kBlanketTexels - 1);
+	frameData.SurfaceMasks[1] = SnowDeformation::kTexels - 1;
+	frameData.WadeCounts = { kWadePowder, kWadeClods };
+	frameConstants->Update(frameData);
+
+	if (eventCount > 0) {
+		D3D11_MAPPED_SUBRESOURCE mapped{};
+		DX::ThrowIfFailed(context->Map(eventBuffer->resource.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped));
+		memcpy_s(mapped.pData, sizeof(SpawnEvent) * kMaxEventsPerFrame, frameEvents.data(), sizeof(SpawnEvent) * eventCount);
+		context->Unmap(eventBuffer->resource.get(), 0);
+	}
+
+	context->OMSetRenderTargets(0, nullptr, nullptr);
+
+	ID3D11Buffer* frameBuffer = frameConstants->CB();
+	ID3D11Buffer* perFrame = *globals::game::perFrame.get();
+	ID3D11Buffer* sharedBuffers[2] = { globals::state->sharedDataCB->CB(), globals::state->featureDataCB->CB() };
+	ID3D11SamplerState* sampler = linearSampler.get();
+	ID3D11UnorderedAccessView* particleUAV = particleBuffer->uav.get();
+	ID3D11UnorderedAccessView* depositUAV = dye ? dyeDeposits->uav.get() : nullptr;
+
+	context->CSSetConstantBuffers(0, 1, &frameBuffer);
+	context->CSSetConstantBuffers(5, 2, sharedBuffers);
+	context->CSSetConstantBuffers(12, 1, &perFrame);
+	context->CSSetSamplers(0, 1, &sampler);
+	context->CSSetUnorderedAccessViews(0, 1, &particleUAV, nullptr);
+
+	if (eventCount > 0) {
+		ID3D11ShaderResourceView* resources[kCSResourceSlots] = {
+			sceneDepth,
+			albedo.SRV,
+			normalRoughness.SRV,
+			snowCover.loaded ? snowCover.views[6].get() : nullptr,
+			eventBuffer->srv.get(),
+			skylighting.loaded && skylighting.texProbeArray ? skylighting.texProbeArray->srv.get() : nullptr,
+			surface.blanket,
+			surface.field
+		};
+		context->CSSetShaderResources(0, kCSResourceSlots, resources);
+		context->CSSetShader(spawn, nullptr, 0);
+		context->Dispatch(eventCount, 1, 1);
+
+		ID3D11ShaderResourceView* nullResources[kCSResourceSlots] = {};
+		context->CSSetShaderResources(0, kCSResourceSlots, nullResources);
+	}
+
+	ID3D11ShaderResourceView* simulateResources[2] = { sceneDepth, skylighting.loaded && skylighting.texZenithOcclusion ? skylighting.texZenithOcclusion->srv.get() : nullptr };
+	context->CSSetShaderResources(0, 2, simulateResources);
+	context->CSSetUnorderedAccessViews(1, 1, &depositUAV, nullptr);
+	context->CSSetShader(simulate, nullptr, 0);
+	context->Dispatch(kMaxBuffered / 64, 1, 1);
+	ID3D11ShaderResourceView* nullSimulateResources[2] = {};
+	context->CSSetShaderResources(0, 2, nullSimulateResources);
+
+	ID3D11UnorderedAccessView* nullUAVs[2] = {};
+	context->CSSetUnorderedAccessViews(0, 2, nullUAVs, nullptr);
+	if (dye && a_deltaTime > 0.0f)
+		UpdateWaterDye(a_deltaTime);
+
+	const D3D11_VIEWPORT viewport{ 0.0f, 0.0f, resolution.x, resolution.y, 0.0f, 1.0f };
+	context->RSSetViewports(1, &viewport);
+
+	ID3D11RenderTargetView* renderTarget = mainTarget.RTV;
+	context->OMSetRenderTargets(1, &renderTarget, nullptr);
+	context->OMSetBlendState(blendState.get(), nullptr, 0xFFFFFFFF);
+	context->OMSetDepthStencilState(depthStencilState.get(), 0);
+	context->RSSetState(rasterizerState.get());
+	context->IASetInputLayout(nullptr);
+	context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+
+	ID3D11ShaderResourceView* particleSRV = particleBuffer->srv.get();
+	context->VSSetConstantBuffers(0, 1, &frameBuffer);
+	context->VSSetConstantBuffers(12, 1, &perFrame);
+	context->VSSetShaderResources(0, 1, &particleSRV);
+	context->VSSetShader(vertexShader, nullptr, 0);
+
+	ID3D11ShaderResourceView* pixelResources[kPSResourceSlots] = { sceneDepth, shadowMask.SRV };
+	ID3D11SamplerState* pixelSamplers[kPSSamplerSlots] = { sampler };
+	context->PSSetConstantBuffers(0, 1, &frameBuffer);
+	context->PSSetConstantBuffers(5, 2, sharedBuffers);
+	context->PSSetConstantBuffers(12, 1, &perFrame);
+	context->PSSetShaderResources(0, kPSResourceSlots, pixelResources);
+	context->PSSetSamplers(0, kPSSamplerSlots, pixelSamplers);
+	context->PSSetShader(pixelShader, nullptr, 0);
+
+	context->DrawInstanced(4, kMaxBuffered, 0, 0);
+
+	profiler->EndPass();
+
+	backup.Restore(context);
+	debug.renderedFrames++;
+}
+
+void ParticleSim::DrawSettings()
+{
+	ImGui::Checkbox(T(TKEY("enabled"), "Enabled"), &settings.Enabled);
+	ImGui::Checkbox(T(TKEY("include_npcs"), "Include NPCs and Creatures"), &settings.IncludeNPCs);
+
+	ImGui::SliderFloat(T(TKEY("max_distance"), "Max Distance"), &settings.MaxDistance, 512.0f, 8192.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextWrapped("%s", T(TKEY("max_distance_tooltip"), "Footsteps, breath and hits further than this from the camera (in game units) spawn nothing."));
+
+	if (ImGui::TreeNodeEx(T(TKEY("surfaces"), "Surfaces"), ImGuiTreeNodeFlags_DefaultOpen)) {
+		ImGui::SliderFloat(T(TKEY("dust_intensity"), "Dust and Dirt"), &settings.DustIntensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderFloat(T(TKEY("snow_intensity"), "Snow"), &settings.SnowIntensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderFloat(T(TKEY("splash_intensity"), "Splashes"), &settings.SplashIntensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+
+		ImGui::BeginDisabled(!globals::features::snowDeformation.loaded);
+		ImGui::SliderFloat(T(TKEY("wade_intensity"), "Snow Wading"), &settings.WadeIntensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::EndDisabled();
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("wade_intensity_tooltip"), "Snow poofs from legs ploughing through the Snow Deformation blanket. 0 turns them off."));
+
+		ImGui::SliderFloat(T(TKEY("breath_intensity"), "Cold Breath"), &settings.BreathIntensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("breath_intensity_tooltip"), "Visible breath outdoors in snowy weather, on snow and above the Snow Cover snow line. Undead, daedra, automatons and vampires don't breathe. 0 turns it off."));
+
+		ImGui::BeginDisabled(!globals::features::snowCover.loaded);
+		ImGui::Checkbox(T(TKEY("use_snow_cover"), "Snow Cover Kicks Up Snow"), &settings.UseSnowCover);
+		ImGui::EndDisabled();
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("use_snow_cover_tooltip"), "Ground covered by Snow Cover snow behaves like snow, not just vanilla snow textures."));
+
+		ImGui::BeginDisabled(!globals::features::wetnessEffects.loaded);
+		ImGui::Checkbox(T(TKEY("use_wetness_effects"), "Rain Puddles Splash"), &settings.UseWetnessEffects);
+		ImGui::EndDisabled();
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("use_wetness_effects_tooltip"), "Splashes follow Wetness Effects puddles and rain wetness. Wet ground also stops dust."));
+		ImGui::TreePop();
+	}
+
+	if (ImGui::TreeNodeEx(T(TKEY("leaves"), "Leaves"), ImGuiTreeNodeFlags_DefaultOpen)) {
+		ImGui::SliderFloat(T(TKEY("leaf_intensity"), "Leaf Amount"), &settings.LeafIntensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("leaf_intensity_tooltip"), "Leaves kicked up per step on leafy forest floors: autumn leaves on Riften's forest textures, pine needles on pine forest floors, green leaves on other leafy ground. 0 turns them off."));
+		ImGui::SliderFloat(T(TKEY("leaf_size"), "Leaf Size"), &settings.LeafSize, 0.5f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderFloat(T(TKEY("leaf_ground_time"), "Time on the Ground"), &settings.LeafGroundTime, 2.0f, 30.0f, "%.0f s", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("leaf_ground_time_tooltip"), "How long a landed leaf stays before it fades. Leaves on water drift and sink sooner."));
+		ImGui::Checkbox(T(TKEY("leaves_react"), "Stirred by Movement"), &settings.LeavesReact);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("leaves_react_tooltip"), "Landed leaves are kicked up again by anyone moving through them, and flying leaves are dragged along in their wake."));
+		ImGui::Checkbox(T(TKEY("leaves_in_wind"), "Carried by Wind"), &settings.LeavesInWind);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("leaves_in_wind_tooltip"), "Flying leaves drift with the weather's wind, and strong gusts lift landed leaves off the ground."));
+		ImGui::SliderFloat(T(TKEY("falling_leaf_intensity"), "Falling Leaves"), &settings.FallingLeafIntensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("falling_leaf_intensity_tooltip"), "Needles and leaves drifting down from the trees in pine and autumn forests, more in wind. 0 turns them off."));
+		ImGui::SliderFloat(T(TKEY("seed_puff_intensity"), "Seed Puffs"), &settings.SeedPuffIntensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("seed_puff_intensity_tooltip"), "Seed puffs floating on the breeze over grassland, more in wind. Rain and snow stop them. 0 turns them off."));
+		ImGui::SliderFloat(T(TKEY("ambient_distance"), "Ambient Distance"), &settings.AmbientDistance, 200.0f, 3000.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("ambient_distance_tooltip"), "How far from the camera (in game units) falling leaves, seed puffs and fireflies appear. More are spawned the further it reaches, so the density stays about the same."));
+		ImGui::TreePop();
+	}
+
+	if (ImGui::TreeNodeEx(T(TKEY("fireflies"), "Fireflies"), ImGuiTreeNodeFlags_DefaultOpen)) {
+		ImGui::SliderFloat(T(TKEY("firefly_intensity"), "Firefly Amount"), &settings.FireflyIntensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("firefly_intensity_tooltip"), "Fireflies drifting and blinking over grass and forest floors from dusk to dawn. Rain, snow, snowy ground and strong wind keep them away. 0 turns them off."));
+		ImGui::SliderFloat(T(TKEY("firefly_brightness"), "Firefly Brightness"), &settings.FireflyBrightness, 0.1f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::Checkbox(T(TKEY("fireflies_warm_months"), "Warm Months Only"), &settings.FirefliesWarmMonthsOnly);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("fireflies_warm_months_tooltip"), "Fireflies only from Rain's Hand to Hearthfire, fewer in the months either side, none in winter."));
+		ImGui::TreePop();
+	}
+
+	if (ImGui::TreeNodeEx(T(TKEY("combat"), "Combat"), ImGuiTreeNodeFlags_DefaultOpen)) {
+		ImGui::SliderFloat(T(TKEY("blood_spray_intensity"), "Blood Spray"), &settings.BloodSprayIntensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("blood_spray_intensity_tooltip"), "Blood sprays from flesh hits and splats where it lands: on the ground, on walls and on anything else in view, or spreads into water. With Precision installed it comes from where the weapon actually touched. 0 turns it off; Blood and Dirt still stains the characters."));
+		ImGui::SliderFloat(T(TKEY("blood_stain_time"), "Blood Stain Time"), &settings.BloodStainTime, 10.0f, 600.0f, "%.0f s", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("blood_stain_time_tooltip"), "How long blood splats stay on the ground and walls before fading. They start wet and glossy and dry darker within a minute."));
+		ImGui::Checkbox(T(TKEY("blood_pools"), "Blood Pools"), &settings.BloodPools);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("blood_pools_tooltip"), "A pool of blood spreads under a body a few seconds after it dies and stays about twice as long as the splats. Spiders and chaurus leave green pools."));
+		ImGui::Checkbox(T(TKEY("blood_in_water"), "Blood Dyes Water"), &settings.BloodInWater);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("blood_in_water_tooltip"), "Blood that lands in water, and a body that dies in it, colours the water. The colour spreads, drifts with the current where the water flows, and fades within a minute or two. Off shows a small floating patch per drop instead."));
+		ImGui::Checkbox(T(TKEY("undead_bleed"), "Undead Bleed"), &settings.UndeadBleed);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("undead_bleed_tooltip"), "Draugr and other undead creatures bleed when struck. Skeletons, ghosts and dwarven machines never do; vampires always do."));
+		ImGui::Checkbox(T(TKEY("hide_vanilla_blood"), "Hide Vanilla Blood"), &settings.HideVanillaBlood);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("hide_vanilla_blood_tooltip"), "Removes the game's own blood spray and blood decals from hits on flesh so only this feature's blood shows. Hit sounds are kept. Turn it off if another blood mod should draw the blood."));
+		ImGui::SliderFloat(T(TKEY("force_intensity"), "Blast Waves"), &settings.ForceIntensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("force_intensity_tooltip"), "Power attacks and shield bashes push the leaves, dust and insects around them, and blow landed leaves off the ground. 0 turns it off."));
+		ImGui::TreePop();
+	}
+
+	if (ImGui::TreeNodeEx(T(TKEY("wildlife"), "Wildlife"), ImGuiTreeNodeFlags_DefaultOpen)) {
+		ImGui::SliderFloat(T(TKEY("pollen_intensity"), "Pollen"), &settings.PollenIntensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("pollen_intensity_tooltip"), "Pollen drifting over grass and meadows on dry days from spring to autumn, catching the light when the sun is behind it. 0 turns it off."));
+		ImGui::SliderFloat(T(TKEY("insect_intensity"), "Gnat Swarms"), &settings.InsectIntensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("insect_intensity_tooltip"), "Small swarms of gnats hovering over water, shores and mud in the warm months, most of all around dawn and dusk. Rain, snow and wind keep them away. 0 turns them off."));
+		ImGui::TreePop();
+	}
+
+	if (ImGui::TreeNodeEx(T(TKEY("appearance"), "Appearance"), ImGuiTreeNodeFlags_DefaultOpen)) {
+		ImGui::SliderFloat(T(TKEY("particle_size"), "Particle Size"), &settings.ParticleSize, 0.25f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderFloat(T(TKEY("lifetime"), "Lifetime"), &settings.Lifetime, 0.25f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderFloat(T(TKEY("opacity"), "Opacity"), &settings.Opacity, 0.0f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::TreePop();
+	}
+
+	QueueVanillaBloodUpdate();
+}
+
+void ParticleSim::QueueVanillaBloodUpdate()
+{
+	if (!dataLoaded || vanillaBloodUpdateQueued || WantsVanillaBloodHidden() == vanillaBloodHidden)
+		return;
+	if (const auto tasks = SKSE::GetTaskInterface()) {
+		vanillaBloodUpdateQueued = true;
+		tasks->AddTask([] { globals::features::particleSim.UpdateVanillaBlood(); });
+	}
+}
+
+void ParticleSim::DrawDebugSection()
+{
+	Util::DebugSection section;
+	if (!section)
+		return;
+
+	int surfaceOverride = static_cast<int>(settings.SurfaceOverride);
+	if (ImGui::Combo(T(TKEY("surface_override"), "Surface Override"), &surfaceOverride, kSurfaceNames.data(), static_cast<int>(kSurfaceNames.size())))
+		settings.SurfaceOverride = static_cast<uint>(surfaceOverride);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextWrapped("%s", T(TKEY("surface_override_tooltip"), "Forces every footstep to use one surface type, for testing."));
+
+	const char* leafOverrideNames[] = { T(TKEY("leaf_override_auto"), "Auto"), T(TKEY("leaf_override_autumn"), "Autumn Leaves"), T(TKEY("leaf_override_green"), "Green Leaves and Needles"), T(TKEY("leaf_override_grass"), "Seed Puffs"), T(TKEY("leaf_override_firefly"), "Fireflies"), T(TKEY("leaf_override_pollen"), "Pollen"), T(TKEY("leaf_override_gnat"), "Gnats") };
+	int leafOverrideIndex = static_cast<int>(leafOverride);
+	if (ImGui::Combo(T(TKEY("leaf_override"), "Leaf Override"), &leafOverrideIndex, leafOverrideNames, static_cast<int>(std::size(leafOverrideNames))))
+		leafOverride = static_cast<uint32_t>(std::clamp(leafOverrideIndex, 0, static_cast<int>(LeafKind::Count) - 1));
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextWrapped("%s", T(TKEY("leaf_override_tooltip"), "Makes footsteps on land, falling leaves, seed puffs and fireflies use one kind, whatever the ground texture. Seed Puffs and Fireflies only affect the ambient effects. Not saved."));
+
+	ImGui::Checkbox(T(TKEY("highlight_debris"), "Highlight Leaves and Debris"), &highlightDebris);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextWrapped("%s", T(TKEY("highlight_debris_tooltip"), "Draws every leaf, needle and piece of chaff four times larger in bright magenta, through walls and terrain, to check they spawn and where they go. Not saved."));
+
+	if (Util::Button(T(TKEY("test_burst"), "Spawn Test Footsteps")))
+		testBurstQueued = true;
+
+	ImGui::Text("%s: %u", T(TKEY("footsteps_per_second"), "Footsteps per second"), debug.eventsLastSecond);
+	ImGui::Text("%s: %u", T(TKEY("wades_per_second"), "Snow poofs per second"), debug.wadesLastSecond);
+	ImGui::Text("%s: %u", T(TKEY("leaves_per_second"), "Leaves per second"), debug.leavesLastSecond);
+	ImGui::Text("%s: %u", T(TKEY("ambient_per_second"), "Falling leaves and seed puffs per second"), debug.ambientLastSecond);
+	ImGui::Text(T(TKEY("firefly_status"), "Fireflies per second: %u (night %.2f, season %.2f)"), debug.firefliesLastSecond, debug.fireflyNight, debug.fireflySeason);
+	ImGui::Text(T(TKEY("ambient_probes"), "Debris probes per second: %u (no land or under water %u, bare ground or no wind %u)"), debug.ambientProbesLastSecond, debug.ambientMissesLastSecond, debug.ambientBareLastSecond);
+	ImGui::Text(T(TKEY("ambient_wind"), "Weather wind speed: %.2f"), debug.ambientWind);
+	ImGui::Text(T(TKEY("ambient_cover"), "Last probe cover: autumn %.2f, green %.2f, grass %.2f"), debug.lastAmbientCover.autumn, debug.lastAmbientCover.green, debug.lastAmbientCover.grass);
+	ImGui::Text("%s: %s", T(TKEY("ambient_texture"), "Last probe texture"), debug.lastAmbientTexture.empty() ? "-" : debug.lastAmbientTexture.c_str());
+	ImGui::Text("%s: %s (%s)", T(TKEY("player_surface"), "Player surface"), kSurfaceNames[static_cast<size_t>(debug.lastPlayerSurface) + 1], debug.lastPlayerMaterial.empty() ? "-" : debug.lastPlayerMaterial.c_str());
+	ImGui::Text(T(TKEY("player_leaves"), "Player leaf cover: autumn %.2f, green %.2f (needles %.2f), grass %.2f"), debug.lastPlayerLeaves.autumn, debug.lastPlayerLeaves.green, debug.lastPlayerLeaves.needles, debug.lastPlayerLeaves.grass);
+	ImGui::Text("%s: %s", T(TKEY("player_texture"), "Player ground texture"), debug.lastPlayerTexture.empty() ? "-" : debug.lastPlayerTexture.c_str());
+	ImGui::Text("%s: %u", T(TKEY("movers"), "Actors stirring leaves"), static_cast<uint32_t>(movers.size()));
+	ImGui::Text("%s: %s", T(TKEY("last_hit"), "Last hit"), debug.lastHit.empty() ? "-" : debug.lastHit.c_str());
+	ImGui::Text(T(TKEY("hit_status"), "Hits drawing blood per second: %u, active blast waves: %u"), debug.hitsLastSecond, debug.activeForces);
+	ImGui::Text(T(TKEY("blood_status"), "Blood droplets per second: %u"), debug.bloodLastSecond);
+	ImGui::Text(T(TKEY("precision_status"), "Precision contact points: %s, exact hits per second: %u"), precisionFound ? T(TKEY("precision_active"), "in use") : T(TKEY("precision_missing"), "not found"), debug.exactHitsLastSecond);
+	ImGui::Text(T(TKEY("life_status"), "Pollen per second: %u, gnats per second: %u (daylight %.2f)"), debug.pollenLastSecond, debug.gnatsLastSecond, debug.daylight);
+	ImGui::Text("%s: %llu", T(TKEY("rendered_frames"), "Rendered frames"), debug.renderedFrames);
+}
+
+void ParticleSim::LoadSettings(json& o_json)
+{
+	settings = o_json;
+	const Settings defaults{};
+	auto sanitize = [](float& a_value, float a_default, float a_min, float a_max) {
+		a_value = std::clamp(std::isfinite(a_value) ? a_value : a_default, a_min, a_max);
+	};
+	sanitize(settings.MaxDistance, defaults.MaxDistance, 512.0f, 8192.0f);
+	sanitize(settings.DustIntensity, defaults.DustIntensity, 0.0f, 3.0f);
+	sanitize(settings.SnowIntensity, defaults.SnowIntensity, 0.0f, 3.0f);
+	sanitize(settings.SplashIntensity, defaults.SplashIntensity, 0.0f, 3.0f);
+	sanitize(settings.WadeIntensity, defaults.WadeIntensity, 0.0f, 3.0f);
+	sanitize(settings.BreathIntensity, defaults.BreathIntensity, 0.0f, 3.0f);
+	sanitize(settings.LeafIntensity, defaults.LeafIntensity, 0.0f, 3.0f);
+	sanitize(settings.LeafSize, defaults.LeafSize, 0.5f, 2.0f);
+	sanitize(settings.LeafGroundTime, defaults.LeafGroundTime, 2.0f, 30.0f);
+	sanitize(settings.FallingLeafIntensity, defaults.FallingLeafIntensity, 0.0f, 3.0f);
+	sanitize(settings.SeedPuffIntensity, defaults.SeedPuffIntensity, 0.0f, 3.0f);
+	sanitize(settings.AmbientDistance, defaults.AmbientDistance, 200.0f, 3000.0f);
+	sanitize(settings.FireflyIntensity, defaults.FireflyIntensity, 0.0f, 3.0f);
+	sanitize(settings.FireflyBrightness, defaults.FireflyBrightness, 0.1f, 4.0f);
+	sanitize(settings.BloodSprayIntensity, defaults.BloodSprayIntensity, 0.0f, 3.0f);
+	sanitize(settings.BloodStainTime, defaults.BloodStainTime, 10.0f, 600.0f);
+	sanitize(settings.ForceIntensity, defaults.ForceIntensity, 0.0f, 3.0f);
+	sanitize(settings.PollenIntensity, defaults.PollenIntensity, 0.0f, 3.0f);
+	sanitize(settings.InsectIntensity, defaults.InsectIntensity, 0.0f, 3.0f);
+	sanitize(settings.ParticleSize, defaults.ParticleSize, 0.25f, 3.0f);
+	sanitize(settings.Lifetime, defaults.Lifetime, 0.25f, 2.0f);
+	sanitize(settings.Opacity, defaults.Opacity, 0.0f, 2.0f);
+	if (settings.SurfaceOverride > static_cast<uint>(Surface::Count))
+		settings.SurfaceOverride = 0;
+	QueueVanillaBloodUpdate();
+}
+
+void ParticleSim::SaveSettings(json& o_json)
+{
+	o_json = settings;
+}
+
+void ParticleSim::RestoreDefaultSettings()
+{
+	settings = {};
+	clearRequested = true;
+	QueueVanillaBloodUpdate();
+}
+
+#undef I18N_KEY_PREFIX

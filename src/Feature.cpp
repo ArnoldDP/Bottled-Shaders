@@ -3,6 +3,7 @@
 #include "CSEditor/SceneManager/SceneManager.h"
 #include "FeatureIssues.h"
 #include "FeatureVersions.h"
+#include "Features/BloodAndDirt.h"
 #include "Features/CSEditor.h"
 #include "Features/CameraFX.h"
 #include "Features/CapsuleShadows.h"
@@ -14,16 +15,14 @@
 #include "Features/ExponentialHeightFog.h"
 #include "Features/ExtendedMaterials.h"
 #include "Features/ExtendedTranslucency.h"
-#include "Features/FootstepParticles.h"
 #include "Features/FurShells.h"
 #include "Features/GrassCollision.h"
 #include "Features/GrassLighting.h"
 #include "Features/GrassOptimizations.h"
-#include "Features/HairBacklighting.h"
 #include "Features/HDRDisplay.h"
+#include "Features/HairBacklighting.h"
 #include "Features/HairSpecular.h"
 #include "Features/HeatHaze.h"
-#include "Features/Rainbows.h"
 #include "Features/HiZOcclusion.h"
 #include "Features/HorizonFix.h"
 #include "Features/IBL.h"
@@ -32,23 +31,26 @@
 #include "Features/LandscapeSeams.h"
 #include "Features/LightLimitFix.h"
 #include "Features/LinearLighting.h"
+#include "Features/NRD.h"
 #include "Features/NightEye.h"
+#include "Features/ParticleSim.h"
 #include "Features/PerformanceOverlay.h"
 #include "Features/PhysicalSky.h"
 #include "Features/PostProcessing.h"
 #include "Features/ProceduralLightning.h"
 #include "Features/ProceduralNightSky.h"
 #include "Features/RainRefraction.h"
-#include "Features/NRD.h"
+#include "Features/Rainbows.h"
+#include "Features/ReverseZ.h"
 #include "Features/ScreenSpaceGI.h"
 #include "Features/ScreenSpaceReflections.h"
 #include "Features/ScreenSpaceShadows.h"
 #include "Features/ScreenshotFeature.h"
 #include "Features/Skin.h"
-#include "Features/SnowCover.h"
-#include "Features/SnowDeformation.h"
 #include "Features/SkySync.h"
 #include "Features/Skylighting.h"
+#include "Features/SnowCover.h"
+#include "Features/SnowDeformation.h"
 #include "Features/SubsurfaceScattering.h"
 #include "Features/TerrainBlending.h"
 #include "Features/TerrainHelper.h"
@@ -60,7 +62,6 @@
 #include "Features/ViewAtmosphere.h"
 #include "Features/VolumetricLighting.h"
 #include "Features/VolumetricShadows.h"
-#include "Features/ReverseZ.h"
 #include "Features/WaterCustomization.h"
 #include "Features/WaterEffects.h"
 #include "Features/WetnessEffects.h"
@@ -268,7 +269,8 @@ const std::vector<Feature*>& Feature::GetFeatureList()
 		&globals::features::postProcessing,
 		&globals::features::skin,
 		&globals::features::snowCover,
-		&globals::features::footstepParticles,
+		&globals::features::particleSim,
+		&globals::features::bloodAndDirt,
 		&globals::features::proceduralLightning,
 		&globals::features::proceduralNightSky,
 		&globals::features::heatHaze,

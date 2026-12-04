@@ -8,6 +8,8 @@ struct WaterReflectionCubemapFix : EngineFix
 
 	void Install() override;
 
+	static bool HasExteriorCapture() { return captureCell != nullptr; }
+
 private:
 	static void ResetCubemapOnSceneChange();
 	/** @brief Renders the reflection cubemap on sky-lit exterior frames where no water reflection rendered it. */
@@ -15,6 +17,7 @@ private:
 
 	/** @brief CS's own dynamic reflection, built like an exterior water's; it lives for the session. */
 	static inline RE::TESWaterReflections* exteriorReflections = nullptr;
+	static inline const RE::TESObjectCELL* captureCell = nullptr;
 	/** @brief Frame in which a reflection cubemap face last rendered. */
 	static inline uint lastCubemapFrame = UINT32_MAX;
 

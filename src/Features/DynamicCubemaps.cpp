@@ -5,6 +5,7 @@
 #include <cassert>
 
 #include "Deferred.h"
+#include "EngineFixes/WaterReflectionCubemapFix.h"
 #include "I18n/I18n.h"
 #include "LinearLighting.h"
 #include "PhysicalSky.h"
@@ -901,7 +902,7 @@ void DynamicCubemaps::SetupResources()
 
 void DynamicCubemaps::Reset()
 {
-	if (globals::state->activeReflections)
+	if (globals::state->activeReflections || (WaterReflectionCubemapFix::HasExteriorCapture() && !Util::IsInterior()))
 		framesWithoutReflections = 0;
 	else if (framesWithoutReflections < ReflectionsGraceFrames)
 		framesWithoutReflections++;
