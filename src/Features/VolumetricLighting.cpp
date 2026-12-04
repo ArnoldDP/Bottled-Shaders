@@ -1,7 +1,10 @@
 #include "VolumetricLighting.h"
 
 #include "CSEditor/SceneManager/WeatherTransition.h"
+#include "CloudShadows.h"
+#include "Deferred.h"
 #include "Effects11.h"
+#include "Effects11/D3D11StateBackup.h"
 #include "I18n/I18n.h"
 #include "InteriorSun.h"
 #include "PhysicalSky.h"
@@ -9,6 +12,9 @@
 #include "SkySync.h"
 #include "State.h"
 #include "Utils/Game.h"
+#include "Utils/MathUtils.h"
+#include "Utils/Moon.h"
+#include "Utils/Sun.h"
 #include "Utils/UI.h"
 
 #define I18N_KEY_PREFIX "feature.volumetric_lighting."
@@ -33,7 +39,16 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	InteriorStrength,
 	InteriorSunFocus,
 	InteriorShaftDefinition,
-	Effects11Priority);
+	Effects11Priority,
+	SunRays,
+	MoonRays,
+	SunRaysIntensity,
+	MoonRaysIntensity,
+	RaysSkyColorAmount,
+	RaysQuality,
+	SunRaysShape,
+	MoonRaysShape,
+	RaysLinearColor);
 
 void VolumetricLighting::DrawSettings()
 {
@@ -54,6 +69,46 @@ void VolumetricLighting::DrawSettings()
 	}
 
 	DrawEffects11PrioritySetting();
+
+	ImGui::SeparatorText(T(TKEY("sun_rays_header"), "Sun and Moon Rays"));
+	if (globals::features::effects11.loaded && globals::features::effects11.enableEffect)
+		ImGui::TextDisabled("%s", T(TKEY("sun_rays_effects11_note"), "An Effects 11 preset is active and draws its own rays."));
+
+	ImGui::Checkbox(T(TKEY("sun_rays"), "Sun Rays"), &settings.SunRays);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextUnformatted(T(TKEY("sun_rays_tooltip"), "Screen-space rays from the sun, cut by clouds and anything in front of it."));
+	ImGui::Checkbox(T(TKEY("moon_rays"), "Moon Rays"), &settings.MoonRays);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextUnformatted(T(TKEY("moon_rays_tooltip"), "Rays from the moon that lights the night, following Sky Sync's moon light source."));
+
+	ImGui::SliderFloat(T(TKEY("sun_rays_intensity"), "Sun Rays Intensity"), &settings.SunRaysIntensity, 0.0f, 10.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+	ImGui::SliderFloat(T(TKEY("moon_rays_intensity"), "Moon Rays Intensity"), &settings.MoonRaysIntensity, 0.0f, 10.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+	ImGui::SliderFloat(T(TKEY("rays_sky_color_amount"), "Rays Sky Colour Amount"), &settings.RaysSkyColorAmount, 0.0f, 10.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextUnformatted(T(TKEY("rays_sky_color_amount_tooltip"), "Adds the horizon sky colour to the sun rays."));
+
+	const char* raysQualityNames[] = {
+		T(TKEY("rays_quality_low"), "Low"),
+		T(TKEY("rays_quality_medium"), "Medium"),
+		T(TKEY("rays_quality_high"), "High"),
+		T(TKEY("rays_quality_very_high"), "Very High"),
+		T(TKEY("rays_quality_extreme"), "Extreme")
+	};
+	ImGui::Combo(T(TKEY("rays_quality"), "Rays Quality"), &settings.RaysQuality, raysQualityNames, IM_ARRAYSIZE(raysQualityNames));
+
+	const char* raysShapeNames[] = {
+		T(TKEY("rays_shape_short"), "Short"),
+		T(TKEY("rays_shape_medium"), "Medium"),
+		T(TKEY("rays_shape_even"), "Even"),
+		T(TKEY("rays_shape_long"), "Long"),
+		T(TKEY("rays_shape_wide"), "Wide")
+	};
+	ImGui::Combo(T(TKEY("sun_rays_shape"), "Sun Rays Shape"), &settings.SunRaysShape, raysShapeNames, IM_ARRAYSIZE(raysShapeNames));
+	ImGui::Combo(T(TKEY("moon_rays_shape"), "Moon Rays Shape"), &settings.MoonRaysShape, raysShapeNames, IM_ARRAYSIZE(raysShapeNames));
+
+	ImGui::Checkbox(T(TKEY("rays_linear_color"), "Rays Linear Colour"), &settings.RaysLinearColor);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextUnformatted(T(TKEY("rays_linear_color_tooltip"), "Colours the sun rays by the sun's hue alone, without its brightness."));
 }
 
 void VolumetricLighting::DrawGodRaySettings(float& strength, float& sunFocus, float& shaftDefinition, const bool isInterior)
@@ -208,6 +263,13 @@ void VolumetricLighting::LoadSettings(json& o_json)
 	settings.ExteriorShaftDefinition = std::clamp(settings.ExteriorShaftDefinition, -1.0f, 1.0f);
 	settings.InteriorShaftDefinition = std::clamp(settings.InteriorShaftDefinition, -1.0f, 1.0f);
 	settings.Effects11Priority = std::clamp(settings.Effects11Priority, 0, static_cast<int32_t>(GodRayPriority::Count) - 1);
+	const Settings defaults{};
+	settings.SunRaysIntensity = Util::ClampFinite(settings.SunRaysIntensity, defaults.SunRaysIntensity, 0.0f, 10.0f);
+	settings.MoonRaysIntensity = Util::ClampFinite(settings.MoonRaysIntensity, defaults.MoonRaysIntensity, 0.0f, 10.0f);
+	settings.RaysSkyColorAmount = Util::ClampFinite(settings.RaysSkyColorAmount, defaults.RaysSkyColorAmount, 0.0f, 10.0f);
+	settings.RaysQuality = std::clamp(settings.RaysQuality, 0, SunRaysQualityCount - 1);
+	settings.SunRaysShape = std::clamp(settings.SunRaysShape, 0, SunRaysShapeCount - 1);
+	settings.MoonRaysShape = std::clamp(settings.MoonRaysShape, 0, SunRaysShapeCount - 1);
 	// Custom sizes are stored in texels; the sliders only offer whole 32/32/10 texel steps
 	for (auto* size : { &settings.ExteriorCustomSize, &settings.InteriorCustomSize }) {
 		size->Width = std::clamp(size->Width, 32, 640);
@@ -607,6 +669,278 @@ void VolumetricLighting::SetGroupCountsVCS(uint32_t& threadGroupCountX, uint32_t
 	// One group per column, so the game's full-width count would blur columns outside the dynamic resolution area.
 	threadGroupCountX = static_cast<uint32_t>(vlData.screenX);
 	threadGroupCountY = (vlData.screenY + BlurThreadGroupSizeY - BlurWindow * 2u - 1u) / (BlurThreadGroupSizeY - BlurWindow * 2u);
+}
+
+void VolumetricLighting::ClearShaderCache()
+{
+	sunRaysVS = nullptr;
+	sunRaysMaskPS = nullptr;
+	sunRaysBlurPS = nullptr;
+	sunRaysCompositePS = nullptr;
+	sunRaysShadersFailed = false;
+}
+
+bool VolumetricLighting::SelectSunRaysLight(RE::Sky* a_sky, SunRaysLight& a_light) const
+{
+	const auto& skySync = globals::features::skySync;
+	const auto viewer = a_sky->root ? a_sky->root->world.translate : RE::NiPoint3{};
+
+	if (settings.SunRays && Util::Sun::GetVisibility() > 0.0f && a_sky->sun && a_sky->sun->sunBase) {
+		if (const auto prop = skyrim_cast<RE::BSSkyShaderProperty*>(a_sky->sun->sunBase->GetGeometryRuntimeData().shaderProperty.get())) {
+			const auto& blend = prop->kBlendColor;
+			a_light = { float3(blend.red, blend.green, blend.blue) * blend.alpha, skySync.GetCelestialDirection(a_sky, SkySync::Caster::Sun),
+				Util::GetBillboardHalfTan(a_sky->sun->sunBase.get(), viewer, 425.0f / 400.0f), 32.0f, true, 1.0f, SkySync::Caster::Sun };
+			return true;
+		}
+	}
+
+	if (!settings.MoonRays)
+		return false;
+
+	const auto caster = skySync.GetMoonLightCaster(a_sky);
+	if (caster == SkySync::Caster::Zenith)
+		return false;
+
+	const bool masser = caster == SkySync::Caster::Masser;
+	auto* moon = masser ? a_sky->masser : a_sky->secunda;
+	if (!moon || !moon->moonMesh)
+		return false;
+
+	const auto moonColor = Util::Moon::GetLightColor(moon, masser ? Util::Moon::MasserBaseColor : Util::Moon::SecundaBaseColor,
+		skySync.settings.NewMoonIntensity, skySync.settings.CrescentMoonIntensity, skySync.settings.FullMoonIntensity)
+	                           .GetColor();
+	a_light = { float3(moonColor.x, moonColor.y, moonColor.z), skySync.GetCelestialDirection(a_sky, caster),
+		Util::GetBillboardHalfTan(moon->moonMesh.get(), viewer, 0.0f), 4.0f, false, moonColor.w, caster };
+	return true;
+}
+
+float3 VolumetricLighting::GetSunRaysColor(const SunRaysLight& a_light, float a_lightPeak, RE::Sky* a_sky) const
+{
+	if (!a_light.isSun)
+		return a_light.color * settings.MoonRaysIntensity;
+
+	const auto& horizon = a_sky->skyColor[RE::TESWeather::ColorTypes::kHorizon];
+	const float3 skyColor{ horizon.red, horizon.green, horizon.blue };
+	const float3 tint = (a_light.color + float3(1e-5f)) / a_lightPeak;
+	const float multiplier = settings.SunRaysIntensity;
+	const float skyAmount = settings.RaysSkyColorAmount * multiplier;
+	if (settings.RaysLinearColor)
+		return tint * multiplier + skyColor * skyAmount;
+
+	const float sunAmount = std::clamp((a_light.color.x + a_light.color.y + a_light.color.z) * 3.0f, 0.0f, 1.0f);
+	return a_light.color * tint * (1.5f * multiplier) + skyColor * tint * (sunAmount * skyAmount * 0.5f);
+}
+
+bool VolumetricLighting::EnsureSunRaysResources(uint32_t a_width, uint32_t a_height)
+{
+	if (sunRaysShadersFailed)
+		return false;
+
+	if (!sunRaysVS || !sunRaysMaskPS || !sunRaysBlurPS || !sunRaysCompositePS) {
+		static constexpr auto psPath = L"Data\\Shaders\\VolumetricLighting\\SunRaysPS.hlsl";
+		auto compilePS = [](winrt::com_ptr<ID3D11PixelShader>& a_shader, std::vector<std::pair<const char*, const char*>> a_defines) {
+			a_shader = nullptr;
+			if (auto* shader = static_cast<ID3D11PixelShader*>(Util::CompileShader(psPath, a_defines, "ps_5_0")))
+				a_shader.attach(shader);
+			return a_shader != nullptr;
+		};
+
+		std::vector<std::pair<const char*, const char*>> maskDefines = { { "MASK", nullptr } };
+		if (globals::features::cloudShadows.loaded)
+			maskDefines.push_back({ "CLOUD_SHADOWS", nullptr });
+		std::vector<std::pair<const char*, const char*>> compositeDefines = { { "COMPOSITE", nullptr } };
+		if (globals::features::physicalSky.loaded) {
+			maskDefines.push_back({ "PHYSICAL_SKY", nullptr });
+			compositeDefines.push_back({ "PHYSICAL_SKY", nullptr });
+		}
+
+		sunRaysVS = nullptr;
+		if (auto* shader = static_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\VolumetricLighting\\SunRaysVS.hlsl", {}, "vs_5_0")))
+			sunRaysVS.attach(shader);
+
+		if (!sunRaysVS || !compilePS(sunRaysMaskPS, maskDefines) || !compilePS(sunRaysBlurPS, { { "BLUR", nullptr } }) || !compilePS(sunRaysCompositePS, compositeDefines)) {
+			logger::error("[VolumetricLighting] Sun rays shaders failed to compile, sun and moon rays are disabled");
+			sunRaysShadersFailed = true;
+			return false;
+		}
+	}
+
+	if (!sunRaysBlendState) {
+		D3D11_BLEND_DESC blendDesc{};
+		blendDesc.RenderTarget[0].BlendEnable = TRUE;
+		blendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+		blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+		blendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+		blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+		blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+		blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+		blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
+		if (FAILED(globals::d3d::device->CreateBlendState(&blendDesc, sunRaysBlendState.put())))
+			return false;
+		Util::SetResourceName(sunRaysBlendState.get(), "VolumetricLighting::SunRaysBlendState");
+	}
+
+	if (!sunRaysTexA || sunRaysTexA->desc.Width != a_width || sunRaysTexA->desc.Height != a_height) {
+		auto makeTarget = [&](const char* a_name) {
+			D3D11_TEXTURE2D_DESC desc{};
+			desc.Width = a_width;
+			desc.Height = a_height;
+			desc.MipLevels = 1;
+			desc.ArraySize = 1;
+			desc.Format = DXGI_FORMAT_R16_FLOAT;
+			desc.SampleDesc.Count = 1;
+			desc.Usage = D3D11_USAGE_DEFAULT;
+			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+			auto texture = std::make_unique<Texture2D>(desc, a_name);
+			texture->CreateSRV({ .Format = desc.Format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = { .MostDetailedMip = 0, .MipLevels = 1 } });
+			texture->CreateRTV({ .Format = desc.Format, .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D, .Texture2D = { .MipSlice = 0 } });
+			return texture;
+		};
+		sunRaysTexA = makeTarget("VolumetricLighting::SunRaysTexA");
+		sunRaysTexB = makeTarget("VolumetricLighting::SunRaysTexB");
+	}
+
+	if (!sunRaysCB)
+		sunRaysCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<SunRaysData>(), "VolumetricLighting::SunRaysCB");
+
+	return true;
+}
+
+void VolumetricLighting::DrawSunRays()
+{
+	if (!settings.SunRays && !settings.MoonRays)
+		return;
+
+	if (globals::features::effects11.loaded && globals::features::effects11.enableEffect)
+		return;
+
+	if (Util::IsInterior() || globals::state->IsFullScreenMenuOpen() || globals::state->isMapMenuOpen)
+		return;
+
+	auto* sky = globals::game::sky;
+	if (!sky || sky->mode.get() != RE::Sky::Mode::kFull || sky->flags.any(RE::Sky::Flags::kHideSky))
+		return;
+
+	SunRaysLight light;
+	if (!SelectSunRaysLight(sky, light))
+		return;
+
+	const float lightPeak = std::max({ light.color.x, light.color.y, light.color.z });
+	if (lightPeak <= 1e-4f || light.billboardTan <= 0.0f)
+		return;
+
+	const auto viewProj = globals::game::frameBufferCached.GetCameraViewProj().Transpose();
+	const auto clip = DirectX::SimpleMath::Vector4::Transform(DirectX::SimpleMath::Vector4(light.direction.x, light.direction.y, light.direction.z, 0.0f), viewProj);
+	if (clip.w <= 1e-6f)
+		return;
+
+	const float2 lightNdc = { clip.x / clip.w, clip.y / clip.w };
+	if (std::max(std::abs(lightNdc.x), std::abs(lightNdc.y)) * 0.4f >= 0.99999f)
+		return;
+
+	auto& physicalSky = globals::features::physicalSky;
+	const bool physicalSkyRendering = physicalSky.IsActive() && physicalSky.IsRendering();
+
+	SunRaysData data{};
+	data.maskBrightness = lightPeak;
+	if (physicalSkyRendering && physicalSky.settings.overrideDirLight) {
+		const auto& cb = physicalSky.cbData;
+		const float3 working = light.caster == SkySync::Caster::Sun ? cb.sunlightColor : (light.caster == SkySync::Caster::Masser ? cb.masserColor : cb.secundaColor);
+		data.raysColor = working * (light.alpha * (light.isSun ? 1.5f * settings.SunRaysIntensity : settings.MoonRaysIntensity) / RE::NI_PI);
+		data.maskBrightness = 1.0f;
+		data.usePhysicalSkyLight = 1;
+	} else {
+		data.raysColor = GetSunRaysColor(light, lightPeak, sky);
+	}
+	data.usePhysicalSkyClouds = physicalSkyRendering && physicalSky.VolumetricCloudsEnabled();
+	if (data.raysColor.x <= 0.0f && data.raysColor.y <= 0.0f && data.raysColor.z <= 0.0f)
+		return;
+
+	auto context = globals::d3d::context;
+	auto& main = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
+
+	D3D11_TEXTURE2D_DESC mainTexDesc{};
+	main.texture->GetDesc(&mainTexDesc);
+	const float2 resolution = Util::ConvertToDynamic(float2{ static_cast<float>(mainTexDesc.Width), static_cast<float>(mainTexDesc.Height) });
+	const uint32_t halfTexWidth = (mainTexDesc.Width + 1) / 2;
+	const uint32_t halfTexHeight = (mainTexDesc.Height + 1) / 2;
+	const uint32_t halfDynWidth = (static_cast<uint32_t>(resolution.x) + 1) / 2;
+	const uint32_t halfDynHeight = (static_cast<uint32_t>(resolution.y) + 1) / 2;
+
+	if (!EnsureSunRaysResources(halfTexWidth, halfTexHeight))
+		return;
+
+	static constexpr uint32_t blurSteps[3][SunRaysQualityCount] = { { 4, 4, 5, 6, 7 }, { 4, 5, 6, 6, 7 }, { 4, 5, 6, 7, 7 } };
+	static constexpr uint32_t compositeSteps[SunRaysQualityCount] = { 4, 6, 7, 8, 8 };
+	static constexpr float shortBlur[SunRaysShapeCount] = { 0.15f, 0.3f, 0.6f, 0.3f, 0.9f };
+	static constexpr float longBlur[SunRaysShapeCount] = { 0.4f, 0.7f, 0.6f, 1.0f, 0.9f };
+	const int quality = std::clamp(settings.RaysQuality, 0, SunRaysQualityCount - 1);
+	const int shape = std::clamp(light.isSun ? settings.SunRaysShape : settings.MoonRaysShape, 0, SunRaysShapeCount - 1);
+
+	data.lightUV = { lightNdc.x * 0.5f + 0.5f, 0.5f - lightNdc.y * 0.5f };
+	data.uvScale = { static_cast<float>(halfDynWidth) / halfTexWidth, static_cast<float>(halfDynHeight) / halfTexHeight };
+	data.uvMax = { (halfDynWidth - 0.5f) / halfTexWidth, (halfDynHeight - 0.5f) / halfTexHeight };
+	data.lightDirection = { light.direction.x, light.direction.y, light.direction.z };
+	data.lightBillboardTan = light.billboardTan;
+	data.maskExponent = light.maskExponent;
+	data.invScreenWidth = 1.0f / std::max(resolution.x, 1.0f);
+
+	Effects11Util::D3D11ScopedPostFxBackup stateBackup;
+	stateBackup.Save(context);
+
+	ID3D11SamplerState* sampler = Deferred::GetSingleton()->linearSampler;
+	const D3D11_VIEWPORT viewport{ 0, 0, resolution.x, resolution.y, 0, 1 };
+	const D3D11_VIEWPORT halfViewport{ 0, 0, static_cast<float>(halfDynWidth), static_cast<float>(halfDynHeight), 0, 1 };
+
+	context->IASetInputLayout(nullptr);
+	context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	context->VSSetShader(sunRaysVS.get(), nullptr, 0);
+	context->RSSetState(nullptr);
+	context->OMSetDepthStencilState(nullptr, 0);
+	context->PSSetSamplers(0, 1, &sampler);
+
+	auto* profiler = globals::profiler;
+	auto drawPass = [&](ID3D11PixelShader* a_shader, ID3D11RenderTargetView* a_rtv, ID3D11ShaderResourceView* a_srv, const D3D11_VIEWPORT& a_viewport, ID3D11BlendState* a_blendState, const char* a_name) {
+		profiler->BeginPass(a_name);
+		sunRaysCB->Update(data);
+		ID3D11Buffer* cb = sunRaysCB->CB();
+		context->PSSetConstantBuffers(1, 1, &cb);
+		ID3D11ShaderResourceView* nullSRV = nullptr;
+		context->PSSetShaderResources(0, 1, &nullSRV);
+		context->OMSetRenderTargets(1, &a_rtv, nullptr);
+		context->RSSetViewports(1, &a_viewport);
+		context->OMSetBlendState(a_blendState, nullptr, 0xFFFFFFFF);
+		context->PSSetShader(a_shader, nullptr, 0);
+		context->PSSetShaderResources(0, 1, &a_srv);
+		context->Draw(3, 0);
+		profiler->EndPass();
+	};
+
+	drawPass(sunRaysMaskPS.get(), sunRaysTexA->rtv.get(), nullptr, halfViewport, nullptr, "VolumetricLighting::SunRays Mask");
+
+	data.blurFactor = shortBlur[shape];
+	data.stepCount = blurSteps[0][quality];
+	drawPass(sunRaysBlurPS.get(), sunRaysTexB->rtv.get(), sunRaysTexA->srv.get(), halfViewport, nullptr, "VolumetricLighting::SunRays Blur 1");
+
+	data.blurFactor = longBlur[shape];
+	data.stepCount = blurSteps[1][quality];
+	data.weightedSteps = 1;
+	data.useNoise = 1;
+	drawPass(sunRaysBlurPS.get(), sunRaysTexA->rtv.get(), sunRaysTexB->srv.get(), halfViewport, nullptr, "VolumetricLighting::SunRays Blur 2");
+
+	data.blurFactor = shortBlur[shape];
+	data.stepCount = blurSteps[2][quality];
+	data.weightedSteps = 0;
+	drawPass(sunRaysBlurPS.get(), sunRaysTexB->rtv.get(), sunRaysTexA->srv.get(), halfViewport, nullptr, "VolumetricLighting::SunRays Blur 3");
+
+	data.stepCount = compositeSteps[quality];
+	data.useNoise = quality == 0;
+	drawPass(sunRaysCompositePS.get(), main.RTV, sunRaysTexB->srv.get(), viewport, sunRaysBlendState.get(), "VolumetricLighting::SunRays Composite");
+
+	ID3D11ShaderResourceView* nullSRV = nullptr;
+	context->PSSetShaderResources(0, 1, &nullSRV);
+	stateBackup.Restore(context);
+	stateBackup.Release();
 }
 
 #undef I18N_KEY_PREFIX

@@ -1,6 +1,8 @@
 #pragma once
 
+#include "Buffer.h"
 #include "RE/B/BSVolumetricLightingRenderData.h"
+#include "SkySync.h"
 
 /** @brief Adds configurable volumetric lighting with god rays and atmospheric scattering effects. */
 struct VolumetricLighting : Feature
@@ -31,6 +33,15 @@ public:
 		float InteriorSunFocus = 1.0f;
 		float InteriorShaftDefinition = 0.0f;
 		int32_t Effects11Priority = 0;
+		bool SunRays = false;
+		bool MoonRays = false;
+		float SunRaysIntensity = 1.0f;
+		float MoonRaysIntensity = 1.0f;
+		float RaysSkyColorAmount = 0.0f;
+		int32_t RaysQuality = 0;
+		int32_t SunRaysShape = 0;
+		int32_t MoonRaysShape = 0;
+		bool RaysLinearColor = false;
 
 		bool operator==(const Settings&) const = default;
 	};
@@ -77,6 +88,9 @@ public:
 	virtual void SetupResources() override;
 	/** @brief Updates screen dimensions, detects interior/exterior transitions, and configures VL quality. */
 	virtual void EarlyPrepass() override;
+	virtual void ClearShaderCache() override;
+
+	void DrawSunRays();
 
 	virtual bool IsCore() const override { return true; };
 
@@ -266,4 +280,53 @@ private:
 	RE::BSImagespaceShader* raymarchCS = nullptr;
 	RE::BSImagespaceShader* blurHCS = nullptr;
 	RE::BSImagespaceShader* blurVCS = nullptr;
+
+	struct SunRaysLight
+	{
+		float3 color;
+		RE::NiPoint3 direction;
+		float billboardTan = 0.0f;
+		float maskExponent = 4.0f;
+		bool isSun = false;
+		float alpha = 1.0f;
+		SkySync::Caster caster = SkySync::Caster::Sun;
+	};
+
+	struct SunRaysData
+	{
+		float2 lightUV;
+		float2 uvScale;
+		float2 uvMax;
+		float blurFactor;
+		uint32_t stepCount;
+		float3 lightDirection;
+		float lightBillboardTan;
+		float3 raysColor;
+		float maskBrightness;
+		float maskExponent;
+		uint32_t weightedSteps;
+		uint32_t useNoise;
+		float invScreenWidth;
+		uint32_t usePhysicalSkyLight;
+		uint32_t usePhysicalSkyClouds;
+		float2 pad0;
+	};
+	static_assert(sizeof(SunRaysData) == 96);
+
+	static constexpr int32_t SunRaysQualityCount = 5;
+	static constexpr int32_t SunRaysShapeCount = 5;
+
+	bool SelectSunRaysLight(RE::Sky* a_sky, SunRaysLight& a_light) const;
+	float3 GetSunRaysColor(const SunRaysLight& a_light, float a_lightPeak, RE::Sky* a_sky) const;
+	bool EnsureSunRaysResources(uint32_t a_width, uint32_t a_height);
+
+	winrt::com_ptr<ID3D11VertexShader> sunRaysVS;
+	winrt::com_ptr<ID3D11PixelShader> sunRaysMaskPS;
+	winrt::com_ptr<ID3D11PixelShader> sunRaysBlurPS;
+	winrt::com_ptr<ID3D11PixelShader> sunRaysCompositePS;
+	winrt::com_ptr<ID3D11BlendState> sunRaysBlendState;
+	std::unique_ptr<Texture2D> sunRaysTexA;
+	std::unique_ptr<Texture2D> sunRaysTexB;
+	std::unique_ptr<ConstantBuffer> sunRaysCB;
+	bool sunRaysShadersFailed = false;
 };

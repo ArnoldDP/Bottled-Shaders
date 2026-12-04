@@ -26,6 +26,7 @@
 #include "Features/SubsurfaceScattering.h"
 #include "Features/TerrainBlending.h"
 #include "Features/Upscaling.h"
+#include "Features/VolumetricLighting.h"
 
 #include "Hooks.h"
 
@@ -527,6 +528,9 @@ void Deferred::DeferredPasses()
 		globals::features::effects11.DrawVolumetricRays();
 		globals::features::effects11.DrawSunRays();
 	}
+
+	if (globals::features::volumetricLighting.loaded)
+		globals::features::volumetricLighting.DrawSunRays();
 }
 
 void Deferred::EndDeferred()
