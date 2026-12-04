@@ -359,6 +359,18 @@ namespace Modal
 				flex += double(out.tipUp[md]) * out.tipUp[md] / std::max(double(out.w[md]) * out.w[md], 1e-9);
 			}
 			out.tipK = flex > 0.0 && !out.nonlinear ? float((t.upRatio - 1.0) / flex) : 0.0f;
+			// how much of each mode's stiffness is the base sliding on the chest wall (its slide springs' energy over the mode's
+			// whole, w^2 for a mass-normalised mode): a flat breast's slowest mode is mostly that, a full one's mostly tissue
+			out.slide.assign(want, 0.0f);
+			for (int md = 0; md < want; ++md) {
+				double e = 0.0;
+				for (std::uint32_t k = 0; k < n; ++k)
+					if (cnt[k] == 2)
+						for (int i = 0; i < 2; ++i) e += kt * phi(first[k] + i, md) * phi(first[k] + i, md);
+				out.slide[md] = float(std::clamp(e / std::max(double(out.w[md]) * out.w[md], 1e-9), 0.0, 1.0));
+			}
+			logger::info("modal: {}: the slide's share of its three slowest modes: {:.2f}, {:.2f}, {:.2f}", pt.name, want > 0 ? out.slide[0] : 0.0f, want > 1 ? out.slide[1] : 0.0f,
+				want > 2 ? out.slide[2] : 0.0f);
 			logger::info("modal: {}: base of {} points slides on the chest wall ({:.2f} N/m each); the tip is {:.0f} N/m up and down, {:.0f} more against moving up",
 				pt.name, bases, kt, flex > 0.0 ? 1.0 / flex : 0.0, out.tipK);
 			return out;
@@ -368,7 +380,7 @@ namespace Modal
 	namespace
 	{
 		// the cache: one file per part, named by a hash of everything its modes come from
-		constexpr std::uint32_t kCacheVersion = 5;  // raise when the solve changes: the only thing that makes a cached part stale
+		constexpr std::uint32_t kCacheVersion = 6;  // raise when the solve changes: the only thing that makes a cached part stale
 
 		struct Hash
 		{
@@ -436,7 +448,7 @@ namespace Modal
 				f.write(reinterpret_cast<const char*>(&p.tipK), 4);
 				const std::uint32_t hy = p.nonlinear ? 1 : 0;
 				f.write(reinterpret_cast<const char*>(&hy), 4);
-				Put(f, p.w), Put(f, p.P), Put(f, p.tipUp), Put(f, p.field);
+				Put(f, p.w), Put(f, p.P), Put(f, p.tipUp), Put(f, p.slide), Put(f, p.field);
 				if (!f) return;
 			}
 			std::filesystem::rename(tmp, path, ec);  // whole or not at all
@@ -456,8 +468,8 @@ namespace Modal
 			std::uint32_t hy = 0;
 			f.read(reinterpret_cast<char*>(&hy), 4);
 			p.nonlinear = hy != 0;
-			if (!f || !Get(f, p.w) || !Get(f, p.P) || !Get(f, p.tipUp) || !Get(f, p.field)) return false;
-			return p.modes <= kModes && p.field.size() % kStride == 0 && p.w.size() >= p.modes && p.P.size() >= p.modes && p.tipUp.size() >= p.modes;
+			if (!f || !Get(f, p.w) || !Get(f, p.P) || !Get(f, p.tipUp) || !Get(f, p.slide) || !Get(f, p.field)) return false;
+			return p.modes <= kModes && p.field.size() % kStride == 0 && p.w.size() >= p.modes && p.P.size() >= p.modes && p.tipUp.size() >= p.modes && p.slide.size() >= p.modes;
 		}
 	}
 
@@ -533,7 +545,7 @@ namespace Modal
 	// how a mode's damping ratio grows with its frequency (1: in proportion, stiffness-proportional)
 	constexpr float kDampSlope = 1.0f;
 
-	void State::Step(const Part& a_part, float a_zeta, const std::array<float, 3>& a_f, float a_dt, float a_wScale, const float* a_extra)
+	void State::Step(const Part& a_part, float a_zeta, const std::array<float, 3>& a_f, float a_dt, float a_wScale, const float* a_extra, const float* a_wModes)
 	{
 		// damping that grows with frequency: tissue's loss is viscous (Kelvin-Voigt: its damping force follows the strain rate), so
 		// each mode's ratio grows with its frequency, ~stiffness-proportional (Rayleigh's beta); the lowest mode keeps a_zeta, so the
@@ -554,7 +566,7 @@ namespace Modal
 				push = -a_part.tipK * std::max(up, 0.0f);  // N on the tip, down, while it's above where it rests
 			}
 			for (std::uint32_t k = 0; k < a_part.modes; ++k) {
-				const float w = a_part.w[k] * a_wScale;
+				const float w = a_part.w[k] * a_wScale * (a_wModes ? a_wModes[k] : 1.0f);
 				if (w <= 0.0f) continue;
 				const float z = std::min(z0 * std::pow(a_part.w[k] / w0, kDampSlope), 0.95f);
 				float fm = a_part.P[k][0] * a_f[0] + a_part.P[k][1] * a_f[1] + a_part.P[k][2] * a_f[2];

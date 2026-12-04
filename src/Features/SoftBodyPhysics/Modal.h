@@ -54,6 +54,7 @@ namespace Modal
 		float                             zeta{ 0.2f };  // its damping ratio (from ForPart: set on every solve and load, not cached)
 		std::vector<float>                tipUp;        // per mode: the tip's upward travel (m per unit of the mode)
 		float                             tipK{ 0.0f }; // the extra stiffness (N/m) against the tip moving up from rest
+		std::vector<float>                slide;        // per mode: the share of its stiffness that is the base sliding on the chest wall (0 to 1), the rest tissue
 		// solved hyperelastic (Hyper.h, the breasts): its modes are about where it really hangs, gravity's turn is in its
 		// shapes (blended by the pose's gravity), so its modes feel only the frame's acceleration
 		bool                              nonlinear{ false };
@@ -74,7 +75,8 @@ namespace Modal
 	{
 		std::array<float, kModes> q{}, qd{};
 		// a_wScale: every mode's frequency scaled (1/sqrt of a weight scale: the same modes on a heavier part)
+		// a_wModes: per mode, its frequency scaled again (a part whose modes don't all stiffen alike)
 		// a_extra: per mode, a generalized force on top of the forcing's (sqrt kg m/s^2: a force's work along the mode), held over the step
-		void Step(const Part& a_part, float a_zeta, const std::array<float, 3>& a_f, float a_dt, float a_wScale = 1.0f, const float* a_extra = nullptr);
+		void Step(const Part& a_part, float a_zeta, const std::array<float, 3>& a_f, float a_dt, float a_wScale = 1.0f, const float* a_extra = nullptr, const float* a_wModes = nullptr);
 	};
 }

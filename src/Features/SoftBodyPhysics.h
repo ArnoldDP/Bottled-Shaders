@@ -41,6 +41,7 @@ struct SoftBodyPhysics : public Feature
 		float Range = 1500.0f;       ///< Game units from the camera within which a body is taken up.
 		float BreastWeight = 1.0f;   ///< Against the calibrated tissue; heavier swings slower and further.
 		float BreastDamping = 1.4f;  ///< 1 is the measured ratio (0.2 of critical); higher settles sooner.
+		float BreastSag = 3.0f;      ///< How much further the breasts settle under a held pose (leaning, lying down) than they bounce. 1 is none.
 		float ButtWeight = 1.0f;     ///< Against the measured tissue; heavier swings slower and further.
 		float ButtDamping = 1.0f;
 		float BellyWeight = 1.0f;

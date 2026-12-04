@@ -18,6 +18,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	Range,
 	BreastWeight,
 	BreastDamping,
+	BreastSag,
 	ButtWeight,
 	ButtDamping,
 	BellyWeight,
@@ -138,6 +139,7 @@ void SoftBodyPhysics::Apply()
 	settings.Range = std::clamp(finite(settings.Range, 1500.0f), 300.0f, 5000.0f);
 	settings.BreastWeight = std::clamp(finite(settings.BreastWeight, 1.0f), 0.25f, 4.0f);
 	settings.BreastDamping = std::clamp(finite(settings.BreastDamping, 1.4f), 0.25f, 4.0f);
+	settings.BreastSag = std::clamp(finite(settings.BreastSag, 3.0f), 1.0f, 6.0f);
 	settings.ButtWeight = std::clamp(finite(settings.ButtWeight, 1.0f), 0.25f, 4.0f);
 	settings.ButtDamping = std::clamp(finite(settings.ButtDamping, 1.0f), 0.25f, 4.0f);
 	settings.BellyWeight = std::clamp(finite(settings.BellyWeight, 1.0f), 0.25f, 4.0f);
@@ -152,6 +154,7 @@ void SoftBodyPhysics::Apply()
 	config.range = settings.Range;
 	config.breastWeight = settings.BreastWeight;
 	config.breastDamping = settings.BreastDamping;
+	config.breastSag = settings.BreastSag;
 	config.buttWeight = settings.ButtWeight;
 	config.buttDamping = settings.ButtDamping;
 	config.bellyWeight = settings.BellyWeight;
@@ -238,6 +241,9 @@ void SoftBodyPhysics::DrawSettings()
 		ImGui::PushID("breasts");
 		changed |= ImGui::SliderFloat(T(TKEY("weight"), "Weight"), &settings.BreastWeight, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		changed |= ImGui::SliderFloat(T(TKEY("damping"), "Damping"), &settings.BreastDamping, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		changed |= ImGui::SliderFloat(T(TKEY("sag"), "Sag"), &settings.BreastSag, 1.0f, 6.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("%s", T(TKEY("sag_tooltip"), "How much further the breasts settle when a pose is held (leaning, lying down) than they move in a bounce. 1 is no extra."));
 		ImGui::PopID();
 		ImGui::SeparatorText(T(TKEY("butt"), "Butt"));
 		ImGui::PushID("butt");
