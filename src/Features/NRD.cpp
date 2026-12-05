@@ -5,6 +5,7 @@
 #include "State.h"
 #include "Upscaling.h"
 #include "Util.h"
+#include "Utils/DebugSection.h"
 
 #define I18N_KEY_PREFIX "feature.nrd."
 
@@ -34,20 +35,23 @@ void NRD::DrawSettings()
 							  "When disabled, NRD skips the guide preparation pass and consumer "
 							  "features that depend on denoising will fall back to undenoised input."));
 	}
+}
 
-	if (ImGui::TreeNode(T(TKEY("buffer_viewer"), "Buffer Viewer"))) {
-		static float debugRescale = .3f;
-		ImGui::SliderFloat(T(TKEY("view_resize"), "View Resize"), &debugRescale, 0.f, 1.f);
+void NRD::DrawDebugSection()
+{
+	Util::DebugSection section;
+	if (!section)
+		return;
 
-		if (texNRDViewZ)
-			BUFFER_VIEWER_NODE(texNRDViewZ, debugRescale)
-		if (texNRDNormalRoughness)
-			BUFFER_VIEWER_NODE(texNRDNormalRoughness, debugRescale)
-		if (texNRDMV)
-			BUFFER_VIEWER_NODE(texNRDMV, debugRescale)
+	static float debugRescale = .3f;
+	ImGui::SliderFloat(T(TKEY("view_resize"), "View Resize"), &debugRescale, 0.f, 1.f);
 
-		ImGui::TreePop();
-	}
+	if (texNRDViewZ)
+		BUFFER_VIEWER_NODE(texNRDViewZ, debugRescale)
+	if (texNRDNormalRoughness)
+		BUFFER_VIEWER_NODE(texNRDNormalRoughness, debugRescale)
+	if (texNRDMV)
+		BUFFER_VIEWER_NODE(texNRDMV, debugRescale)
 }
 
 void NRD::LoadSettings(json& o_json)

@@ -3765,7 +3765,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		const float3 forwardLinAlbedo = ColorManagement::SceneToLinear(outputAlbedo / Color::PBRLightingScale);
 		float3 forwardIL = max(0, Color::YCoCgToRGB(forwardSSGI.xyz));
 		forwardIL = max(lerp(Color::RGBToLuminance(forwardIL), forwardIL, SharedData::ssgiSettings.ILSaturation), 0.0);
-		forwardIL *= (1.0 + clamp(characterLightFill, 0.0, 8.0)) * PreExposure::InverseScale;
+		forwardIL *= 1.0 + clamp(characterLightFill, 0.0, 8.0);
 		color.xyz = (color.xyz + forwardIL * forwardLinAlbedo) * sqrt(MultiBounceAO(forwardLinAlbedo, forwardSSGIAo));
 		indirectLobeWeights.specular *= SpecularAOLagarde(saturate(dot(worldNormal.xyz, viewDirection)), forwardSSGIAo, material.Roughness);
 	}

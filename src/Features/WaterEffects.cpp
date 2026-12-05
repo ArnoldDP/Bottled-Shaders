@@ -4,6 +4,7 @@
 
 #include "Utils/D3D.h"
 #include "Utils/UI.h"
+#include "Utils/WorldCamera.h"
 
 #define I18N_KEY_PREFIX "feature.water_effects."
 
@@ -53,7 +54,14 @@ bool WaterEffects::HasShaderDefine(RE::BSShader::Type)
 WaterEffects::PerFrame WaterEffects::GetCommonBufferData() const
 {
 	PerFrame data;
-	data.Underwater = settings.Underwater && causticsView ? 1u : 0u;
+	if (Util::WorldCameraData camera{}; Util::GetWorldCameraData(camera)) {
+		cameraEye = { camera.posAdjust.x, camera.posAdjust.y, camera.posAdjust.z, 0.0f };
+		cameraViewProjInverse = camera.viewProj.Invert();
+		hasCamera = true;
+	}
+	data.Underwater = settings.Underwater && causticsView && hasCamera ? 1u : 0u;
+	data.EyePosition = cameraEye;
+	data.ViewProjInverse = cameraViewProjInverse;
 	data.Clarity = settings.Clarity;
 	data.ColorShift = settings.ColorShift;
 	data.DepthDarkening = settings.DepthDarkening;

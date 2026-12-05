@@ -44,6 +44,9 @@ cbuffer SSGICB : register(b1)
 	float DiffuseCubemapMult;
 	uint UseDynamicCubemap;
 	uint MultiBounceMode;
+
+	uint NoiseFrameIndex;
+	float3 pad0;
 };
 
 SamplerState samplerPointClamp : register(s0);

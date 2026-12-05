@@ -10,7 +10,6 @@
 #include "I18n/I18n.h"
 #include "IBL.h"
 #include "NRD.h"
-#include "ReverseZ.h"
 #include "Skylighting.h"
 #include "State.h"
 #include "TerrainBlending.h"
@@ -547,7 +546,7 @@ void ScreenSpaceGI::SetupResources()
 
 		texDesc.BindFlags &= ~D3D11_BIND_RENDER_TARGET;
 		texDesc.MiscFlags &= ~D3D11_RESOURCE_MISC_GENERATE_MIPS;
-		texDesc.Format = srvDesc.Format = uavDesc.Format = globals::features::reverseZ.IsActive() ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT;
+		texDesc.Format = srvDesc.Format = uavDesc.Format = DXGI_FORMAT_R32_FLOAT;
 
 		{
 			texWorkingDepth = eastl::make_unique<Texture2D>(texDesc, "SSGI::WorkingDepth");
@@ -834,6 +833,7 @@ void ScreenSpaceGI::UpdateSB()
 		data.FrameDim = dynres;
 		data.RcpFrameDim = float2(1.0f) / dynres;
 		data.FrameIndex = globals::state->frameCount;
+		data.NoiseFrameIndex = (CanDenoise() || Util::GetTemporal()) ? globals::state->frameCount : 0u;
 
 		data.NumSteps = settings.NumSteps;
 

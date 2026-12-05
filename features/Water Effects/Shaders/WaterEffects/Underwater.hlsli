@@ -3,16 +3,14 @@
 
 namespace Underwater
 {
-	Texture2D<float4> Caustics : register(t65);
-
 	static const float3 Spectrum = float3(8.8, 2.2, 1.0);
 	static const float RefractionRatio = 1.0 / 1.333;
 	static const float FogExtinction = 3.0;
 	static const float MinVisibility = 64.0;
 	static const float MaxDistance = 65536.0;
-	static const float CausticsScale = 0.005;
-	static const uint ShaftMip = 3;
-	static const float ShaftPatternScale = 0.25;
+	static const float ShaftFrequency = 1.0 / 160.0;
+	static const float ShaftContrast = 2.5;
+	static const float ShaftDrift = 0.15;
 	static const float ShaftPhaseG = 0.5;
 	static const float ShaftScale = 0.25;
 	static const float MaxSunRatio = 4.0;
@@ -49,34 +47,49 @@ namespace Underwater
 		return (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * ShaftPhaseG * cosTheta, 1e-4), 1.5);
 	}
 
-	float LoadCaustics(float2 uv, uint2 size, uint mip)
+	float2 GetGradient(int2 cell)
 	{
-		const float2 texel = uv * float2(size) - 0.5;
-		const float2 wrapped = texel - float2(size) * floor(texel / float2(size));
-		const float2 corner = floor(wrapped);
-		const float2 f = wrapped - corner;
-		const uint2 a = min(uint2(corner), size - 1);
-		const uint2 b = (a + 1) % size;
-		const float c00 = Caustics.Load(int3(a.x, a.y, mip)).x;
-		const float c10 = Caustics.Load(int3(b.x, a.y, mip)).x;
-		const float c01 = Caustics.Load(int3(a.x, b.y, mip)).x;
-		const float c11 = Caustics.Load(int3(b.x, b.y, mip)).x;
-		return lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
+		uint h = asuint(cell.x) * 0x8da6b343u ^ asuint(cell.y) * 0xd8163841u;
+		h ^= h >> 13;
+		h *= 0x5bd1e995u;
+		h ^= h >> 15;
+		const float angle = float(h) * (6.28318531 / 4294967296.0);
+		return float2(cos(angle), sin(angle));
 	}
 
-	float GetShaftPattern(float2 position, uint2 size, uint mip, float pan)
+	float GetGradientNoise(float2 position)
 	{
-		const float2 uv = position * (CausticsScale * ShaftPatternScale * SharedData::waterCustomizationSettings.CausticsTiling);
-		const uint2 mipSize = max(size >> mip, 1u);
-		const float a = LoadCaustics(uv + float2(pan, 0.0), mipSize, mip);
-		const float b = LoadCaustics(uv * -0.5 + float2(pan * 2.0, 0.0), mipSize, mip);
-		return smoothstep(0.05, 0.45, min(a, b) * 2.0) * 2.0;
+		const float2 cornerPosition = floor(position);
+		const float2 f = position - cornerPosition;
+		const float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+		const int2 corner = int2(cornerPosition);
+		const float n00 = dot(GetGradient(corner), f);
+		const float n10 = dot(GetGradient(corner + int2(1, 0)), f - float2(1.0, 0.0));
+		const float n01 = dot(GetGradient(corner + int2(0, 1)), f - float2(0.0, 1.0));
+		const float n11 = dot(GetGradient(corner + int2(1, 1)), f - 1.0);
+		return lerp(lerp(n00, n10, w.x), lerp(n01, n11, w.x), w.y) * 1.41421356;
+	}
+
+	/**
+	 * Light reaching the water below a point on the surface, mean 1. Each octave's contrast falls
+	 * by 1 / sqrt(1 + (footprint / wavelength)^2), the spread of an average over that many features,
+	 * so a sample standing for a wide patch of surface carries its averaged, flatter value.
+	 */
+	float GetShaftPattern(float2 position, float footprint, float time)
+	{
+		const float frequency = ShaftFrequency * SharedData::waterCustomizationSettings.CausticsTiling;
+		const float2 coarse = position * frequency + time * float2(0.31, 0.17);
+		const float2 fine = mul(float2x2(0.8, -0.6, 0.6, 0.8), position) * (frequency * 2.3) + time * float2(-0.23, 0.29);
+		const float coarseContrast = rsqrt(1.0 + footprint * footprint * frequency * frequency);
+		const float fineContrast = rsqrt(1.0 + footprint * footprint * frequency * frequency * 5.29);
+		const float noise = GetGradientNoise(coarse) * (0.7 * coarseContrast) + GetGradientNoise(fine) * (0.3 * fineContrast);
+		return max(1.0 + ShaftContrast * noise, 0.0);
 	}
 
 	float GetSurface()
 	{
 		const float surface = SharedData::waterEffectsSettings.SurfaceHeight;
-		return surface > -1e30 ? surface - FrameBuffer::CameraPosAdjust.z : SharedData::GetWaterData(0.0).w;
+		return surface > -1e30 ? surface - SharedData::waterEffectsSettings.EyePosition.z : SharedData::GetWaterData(0.0).w;
 	}
 
 	float3 GetShafts(float3 direction, Segment segment, float surface, float3 extinction, float pixelAngle)
@@ -89,14 +102,9 @@ namespace Underwater
 		const float3 travel = refract(-toSun, float3(0.0, 0.0, 1.0), RefractionRatio);
 		if (travel.z >= -1e-3)
 			return 0.0;
-		uint width, height, levels;
-		Caustics.GetDimensions(0, width, height, levels);
-		if (levels <= ShaftMip || width == 0 || height == 0)
-			return 0.0;
-		const uint2 size = uint2(width, height);
 		const float marchLength = end - segment.start;
-		const float texelsPerUnit = CausticsScale * ShaftPatternScale * SharedData::waterCustomizationSettings.CausticsTiling * float(max(width, height));
-		const float pan = frac(SharedData::Timer * 0.1 * SharedData::waterCustomizationSettings.CausticsSpeed);
+		const float drift = length(direction.xy - travel.xy * (direction.z / travel.z));
+		const float time = SharedData::Timer * ShaftDrift * SharedData::waterCustomizationSettings.CausticsSpeed;
 		float3 sum = 0.0;
 		[loop] for (uint i = 0; i < steps; i++)
 		{
@@ -108,8 +116,10 @@ namespace Underwater
 				continue;
 			const float path = below / -travel.z;
 			const float3 entry = position - travel * path;
-			const uint mip = min(max(uint(ceil(log2(max(t * pixelAngle * texelsPerUnit, 1.0)))), ShaftMip), levels - 1);
-			const float pattern = GetShaftPattern(entry.xy + FrameBuffer::CameraPosAdjust.xy, size, mip, pan);
+			const float stepFootprint = drift * marchLength * 2.0 * u / float(steps);
+			const float pixelFootprint = t * pixelAngle;
+			const float footprint = sqrt(stepFootprint * stepFootprint + pixelFootprint * pixelFootprint);
+			const float pattern = GetShaftPattern(entry.xy + SharedData::waterEffectsSettings.EyePosition.xy, footprint, time);
 			sum += pattern * exp(-extinction * (path + t - segment.start)) * (2.0 * u);
 		}
 		const float scatter = dot(extinction, 1.0 / 3.0);
@@ -123,10 +133,10 @@ namespace Underwater
 		return min(sun / max(ambient, 1e-3), MaxSunRatio);
 	}
 
-	float3 GetWorld(float2 uv, float rawDepth)
+	float3 GetDirection(float2 uv)
 	{
-		const float4 world = mul(FrameBuffer::CameraViewProjInverse, float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), rawDepth, 1.0));
-		return world.xyz / world.w;
+		const float4 world = mul(SharedData::waterEffectsSettings.ViewProjInverse, float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.5, 1.0));
+		return normalize(world.xyz / world.w);
 	}
 
 	/**
@@ -135,12 +145,14 @@ namespace Underwater
 	 * underwater fog colour, and sun shafts traced back along the refracted sun direction to the
 	 * caustic pattern at the surface. Replaces the engine's linear underwater fog.
 	 */
-	float3 Apply(float3 color, float2 uv, float rawDepth, bool sky, float3 fogColor, float visibility)
+	float3 Apply(float3 color, float2 uv, float standardDepth, bool sky, float3 fogColor, float visibility)
 	{
-		const float3 world = GetWorld(uv, rawDepth);
-		const float3 direction = normalize(world);
-		const float pixelAngle = length(normalize(GetWorld(uv + float2(SharedData::BufferDim.z, 0.0), rawDepth)) - direction);
-		const float distance = sky ? MaxDistance : length(world);
+		const float3 direction = GetDirection(uv);
+		const float3 forward = GetDirection(0.5);
+		const float pixelAngle = length(GetDirection(uv + float2(SharedData::BufferDim.z, 0.0)) - direction);
+		const float4 camera = SharedData::CameraData;
+		const float viewDepth = camera.w / max(camera.x - standardDepth * camera.z, 1e-6);
+		const float distance = sky ? MaxDistance : min(viewDepth / max(dot(direction, forward), 1e-3), MaxDistance);
 		const float surface = GetSurface();
 		const Segment segment = GetSegment(direction, distance, surface);
 		const float span = segment.end - segment.start;

@@ -77,7 +77,7 @@ float3 SampleSSGIILSkin(uint2 pixCoord)
 		ssgiIl *= 1.0 + clamp(MasksTexture[dispatchID.xy].z, 0.0, 8.0);
 
 	float4 mainColor = MainRW[dispatchID.xy];
-	float3 linDiffuseColor = ColorManagement::SceneToLinear(mainColor.xyz);
+	float3 linDiffuseColor = ColorManagement::SceneToLinear(PreExposure::Decode(mainColor.xyz));
 	linDiffuseColor += ssgiIl * linAlbedo;
-	MainRW[dispatchID.xy] = float4(ColorManagement::LinearToScene(linDiffuseColor), mainColor.a);
+	MainRW[dispatchID.xy] = float4(PreExposure::Encode(ColorManagement::LinearToScene(linDiffuseColor)), mainColor.a);
 }

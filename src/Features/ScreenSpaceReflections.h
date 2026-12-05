@@ -40,6 +40,8 @@ struct ScreenSpaceReflections : Feature
 
 	virtual void RestoreDefaultSettings() override;
 	virtual void DrawSettings() override;
+	virtual bool HasDebugSection() const override { return true; }
+	virtual void DrawDebugSection() override;
 
 	virtual void LoadSettings(json& o_json) override;
 	virtual void SaveSettings(json& o_json) override;
@@ -140,7 +142,8 @@ struct ScreenSpaceReflections : Feature
 		float HitDistC;
 
 		float MaxTraceRoughness;
-		float pad0[3];
+		uint NoiseFrameIndex;
+		float pad0[2];
 	};
 	STATIC_ASSERT_ALIGNAS_16(SSRCB);
 	eastl::unique_ptr<ConstantBuffer> ssrCB;

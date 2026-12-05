@@ -161,6 +161,9 @@ public:
 		float DiffuseCubemapMult;
 		uint UseDynamicCubemap;
 		uint MultiBounceMode;
+
+		uint NoiseFrameIndex;
+		float pad0[3];
 	};
 	STATIC_ASSERT_ALIGNAS_16(SSGICB);
 	eastl::unique_ptr<ConstantBuffer> ssgiCB;

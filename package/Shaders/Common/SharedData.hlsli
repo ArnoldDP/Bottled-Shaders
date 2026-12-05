@@ -853,6 +853,8 @@ namespace SharedData
 		float ShaftLength;
 		uint ShaftSteps;
 		float SurfaceHeight;
+		float4 EyePosition;
+		row_major float4x4 ViewProjInverse;
 	};
 
 	cbuffer FeatureData : register(b6)

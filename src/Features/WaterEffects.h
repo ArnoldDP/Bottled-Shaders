@@ -46,10 +46,16 @@ public:
 		float ShaftLength = 0.0f;
 		uint32_t ShaftSteps = 0;
 		float SurfaceHeight = -FLT_MAX;
+		float4 EyePosition{};
+		float4x4 ViewProjInverse{};
 	};
-	static_assert(sizeof(PerFrame) == 32);
+	static_assert(sizeof(PerFrame) == 112);
 
 	Settings settings;
+
+	mutable float4 cameraEye{};
+	mutable float4x4 cameraViewProjInverse{};
+	mutable bool hasCamera = false;
 
 	/** @brief Packs the underwater settings for the shared feature constant buffer. */
 	PerFrame GetCommonBufferData() const;

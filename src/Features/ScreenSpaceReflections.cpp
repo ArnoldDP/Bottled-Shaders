@@ -1,5 +1,6 @@
 #include "ScreenSpaceReflections.h"
 
+#include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
 #include "Deferred.h"
 #include "DynamicCubemaps.h"
 #include "Effects11.h"
@@ -11,6 +12,7 @@
 #include "State.h"
 #include "Upscaling.h"
 #include "Util.h"
+#include "Utils/DebugSection.h"
 
 #define I18N_KEY_PREFIX "feature.screen_space_reflections."
 
@@ -178,26 +180,33 @@ void ScreenSpaceReflections::DrawSettings()
 			ImGui::Text("%s", T(TKEY("e11_amount_scale_tooltip"), "Specular Multiplier is the preset's [REFLECTION] Amount times this."));
 	}
 
-	ImGui::SeparatorText(T(TKEY("debug"), "Debug"));
+}
 
-	if (ImGui::TreeNode(T(TKEY("buffer_viewer"), "Buffer Viewer"))) {
-		static float debugRescale = .3f;
-		ImGui::SliderFloat(T(TKEY("view_resize"), "View Resize"), &debugRescale, 0.f, 1.f);
+void ScreenSpaceReflections::DrawDebugSection()
+{
+	if (SceneWidgetInterceptor::IsArmed())
+		return;
 
-		if (texHiZDepth)
-			BUFFER_VIEWER_NODE(texHiZDepth, debugRescale)
-		if (texNRDSpecInput)
-			BUFFER_VIEWER_NODE(texNRDSpecInput, debugRescale)
-		if (texNRDSpecOutput)
-			BUFFER_VIEWER_NODE(texNRDSpecOutput, debugRescale)
-		if (auto validation = settings.Reblur.EnableValidation ? nrdReblurSpecular.GetValidationSRV() : nullptr) {
-			if (ImGui::TreeNode(T(TKEY("nrd_validation"), "NRD Validation"))) {
-				ImGui::Image(validation, { nrdReblurSpecular.GetWidth() * debugRescale, nrdReblurSpecular.GetHeight() * debugRescale });
-				ImGui::TreePop();
-			}
+	Util::DebugSection section;
+	if (!section)
+		return;
+
+	static float debugRescale = .3f;
+	ImGui::SliderFloat(T(TKEY("view_resize"), "View Resize"), &debugRescale, 0.f, 1.f);
+
+	if (texHiZDepth)
+		BUFFER_VIEWER_NODE(texHiZDepth, debugRescale)
+	if (texColorPyramid)
+		BUFFER_VIEWER_NODE(texColorPyramid, debugRescale)
+	if (texNRDSpecInput)
+		BUFFER_VIEWER_NODE(texNRDSpecInput, debugRescale)
+	if (texNRDSpecOutput)
+		BUFFER_VIEWER_NODE(texNRDSpecOutput, debugRescale)
+	if (auto validation = settings.Reblur.EnableValidation ? nrdReblurSpecular.GetValidationSRV() : nullptr) {
+		if (ImGui::TreeNode(T(TKEY("nrd_validation"), "NRD Validation"))) {
+			ImGui::Image(validation, { nrdReblurSpecular.GetWidth() * debugRescale, nrdReblurSpecular.GetHeight() * debugRescale });
+			ImGui::TreePop();
 		}
-
-		ImGui::TreePop();
 	}
 }
 
@@ -534,6 +543,7 @@ void ScreenSpaceReflections::UpdateSB()
 	data.HitDistB = settings.HitDistB;
 	data.HitDistC = settings.HitDistC;
 	data.MaxTraceRoughness = settings.MaxTraceRoughness;
+	data.NoiseFrameIndex = (CanDenoise() || Util::GetTemporal()) ? globals::state->frameCount : 0u;
 
 	ssrCB->Update(data);
 }

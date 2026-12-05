@@ -132,7 +132,7 @@ static const float2 SSGI_BIT_SIN_COS[SSGI_MAX_RAY / 2] = {
 };
 
 // Engine-specific screen & temporal noise loader
-float2 SpatioTemporalNoise(uint2 pixCoord, uint temporalIndex)  // without TAA, temporalIndex is always 0
+float2 SpatioTemporalNoise(uint2 pixCoord, uint temporalIndex)
 {
 	// noise texture from https://github.com/electronicarts/fastnoise
 	// 128x128x64
@@ -272,7 +272,7 @@ void CalculateGI(
 	float2 normalizedScreenPos = uv;
 	const float rcpNumSteps = rcp((float)NumSteps);
 	uint2 noiseCoord = uint2(normalizedScreenPos * OUT_FRAME_DIM);
-	const float2 localNoise = SpatioTemporalNoise(noiseCoord, SharedData::FrameCount);
+	const float2 localNoise = SpatioTemporalNoise(noiseCoord, NoiseFrameIndex);
 	const float noiseStep = localNoise.y;
 	const float noiseDirection = localNoise.x;
 

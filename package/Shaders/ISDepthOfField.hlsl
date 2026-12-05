@@ -158,8 +158,7 @@ PS_OUTPUT main(PS_INPUT input)
 #		if defined(WATER_EFFECTS)
 	[branch] if (SharedData::waterEffectsSettings.Underwater)
 	{
-		const float sceneDepth = DepthTex.Sample(DepthSampler, adjustedTexCoord);
-		const float3 underwater = Underwater::Apply(finalColor, input.TexCoord, sceneDepth, depthCC > DepthOfField::SkyDepth, params4.xyz, params5.x);
+		const float3 underwater = Underwater::Apply(finalColor, input.TexCoord, depthCC, depthCC > DepthOfField::SkyDepth, params4.xyz, params5.x);
 		finalColor = lerp(finalColor, underwater, mask);
 	}
 	else
