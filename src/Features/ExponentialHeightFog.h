@@ -154,6 +154,8 @@ private:
 
 	/** @brief Shaders see height fog as disabled while the map is open with World Map fog off. */
 	bool IsSuppressed() const;
+	/** @brief Follow Vanilla Fog applies outdoors only; interiors always use the manual height fog. */
+	bool FollowsVanillaFog() const;
 	void EnsureVolumetricResources();
 	void ReleaseVolumetricResources();
 	void BindIntegratedLightScattering();

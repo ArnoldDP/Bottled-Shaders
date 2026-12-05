@@ -350,6 +350,7 @@ ExponentialHeightFog::Settings ExponentialHeightFog::GetCommonBufferData() const
 		ApplyMapFog(data, mapFog);
 		return data;
 	}
+	data.useVanillaFogSettings = FollowsVanillaFog();
 
 	const auto* sky = globals::game::sky;
 	const bool hasUnboundedFogRange = sky && (sky->fogNear == std::numeric_limits<float>::infinity() || sky->fogFar == std::numeric_limits<float>::infinity());
@@ -394,6 +395,11 @@ ExponentialHeightFog::Settings ExponentialHeightFog::GetCommonBufferData() const
 bool ExponentialHeightFog::IsSuppressed() const
 {
 	return globals::state->isMapMenuOpen && !mapFog.enabled;
+}
+
+bool ExponentialHeightFog::FollowsVanillaFog() const
+{
+	return settings.useVanillaFogSettings && !Util::IsInterior();
 }
 
 void ExponentialHeightFog::DrawSettings()
@@ -461,7 +467,7 @@ void ExponentialHeightFog::DrawHeightFogSettings()
 {
 	ImGui::Checkbox(T(TKEY("use_vanilla_fog_settings"), "Follow Vanilla Fog"), (bool*)&settings.useVanillaFogSettings);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
-		ImGui::Text("%s", T(TKEY("use_vanilla_fog_settings_tooltip"), "Derives fog density, start distance, and colors from the active weather while keeping exponential height falloff. Weather Fog Strength scales density. Replaces vanilla distance fog."));
+		ImGui::Text("%s", T(TKEY("use_vanilla_fog_settings_tooltip"), "Derives fog density, start distance, and colors from the active weather while keeping exponential height falloff. Weather Fog Strength scales density. Replaces vanilla distance fog. Exteriors only: interiors always use the manual height fog."));
 	}
 	ImGui::BeginDisabled(settings.useVanillaFogSettings == 0);
 	ImGui::SliderFloat(T(TKEY("vanilla_strength"), "Weather Fog Strength"), &settings.vanillaFogStrength, 0.0f, 4.0f, "%.2f");
@@ -1106,7 +1112,7 @@ void ExponentialHeightFog::UpdateFogIBLColor()
 
 void ExponentialHeightFog::Prepass()
 {
-	if (settings.enabled && !settings.useVanillaFogSettings && settings.originalFogColorAmount > 0.0f && globals::features::ibl.loaded && !globals::state->isMapMenuOpen)
+	if (settings.enabled && !FollowsVanillaFog() && settings.originalFogColorAmount > 0.0f && globals::features::ibl.loaded && !globals::state->isMapMenuOpen)
 		UpdateFogIBLColor();
 
 	const auto& quality = globals::features::viewAtmosphere.settings;
@@ -1124,7 +1130,7 @@ void ExponentialHeightFog::Prepass()
 		return;
 
 	const auto cameraData = Util::GetCameraData();
-	const float volumeStart = settings.useVanillaFogSettings ? 0.0f : std::max(settings.volumetricFogStartDistance, 0.0f);
+	const float volumeStart = FollowsVanillaFog() ? 0.0f : std::max(settings.volumetricFogStartDistance, 0.0f);
 	if (quality.localRange <= std::max(cameraData.y, volumeStart) + 10.0f) {
 		ReleaseVolumetricResources();
 		return;
@@ -1222,7 +1228,7 @@ void ExponentialHeightFog::Prepass()
 		};
 	};
 
-	const float nearFadeInDistanceInv = !settings.useVanillaFogSettings && settings.volumetricFogNearFadeInDistance > 0.0f ? 1.0f / settings.volumetricFogNearFadeInDistance : 100000000.0f;
+	const float nearFadeInDistanceInv = !FollowsVanillaFog() && settings.volumetricFogNearFadeInDistance > 0.0f ? 1.0f / settings.volumetricFogNearFadeInDistance : 100000000.0f;
 
 	VolumetricFogCB cb{};
 	cb.gridSizeAndFlags = {
