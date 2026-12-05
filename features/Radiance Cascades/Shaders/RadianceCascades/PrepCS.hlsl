@@ -1,0 +1,27 @@
+// Builds the half-resolution inputs: view depth + view normal, and lit radiance (mip 0).
+// Mips of the radiance are generated afterwards by the runtime.
+
+#include "Common/GBuffer.hlsli"
+#include "RadianceCascades/Common.hlsli"
+
+Texture2D<float> SrcDepth : register(t0);
+Texture2D<float4> SrcNormalRoughness : register(t1);
+Texture2D<float4> SrcRadiance : register(t2);
+
+RWTexture2D<float4> OutDepthNormal : register(u0);  // x: view z, yzw: view normal
+RWTexture2D<float4> OutRadiance : register(u1);
+
+[numthreads(8, 8, 1)] void main(uint3 dtid : SV_DispatchThreadID) {
+	if (any(dtid.xy >= WorkSize))
+		return;
+
+	float2 uv = (dtid.xy + 0.5) * RcpWorkSize;
+	float2 fullUV = uv * FullUVScale;
+
+	float depth = SrcDepth.SampleLevel(samplerPointClamp, fullUV, 0);
+	float viewZ = SharedData::GetScreenDepth(depth);
+	float3 normal = normalize(GBuffer::DecodeNormal(SrcNormalRoughness.SampleLevel(samplerPointClamp, fullUV, 0).xy));
+
+	OutDepthNormal[dtid.xy] = float4(viewZ, normal);
+	OutRadiance[dtid.xy] = float4(max(SrcRadiance.SampleLevel(samplerLinearClamp, fullUV, 0).rgb, 0), 1);
+}

@@ -5,7 +5,7 @@
 /// Experimental hybrid GI built on radiance cascades. A screen-space near layer handles
 /// contact light and AO; off-screen and distant light comes from a radiance cache on
 /// Skylighting's probe grid outdoors, or from sparse hashed probes indoors.
-/// Phase 1: the feature skeleton, its output target and its turn in the frame.
+/// Phase 2: the screen-space near layer.
 struct RadianceCascades : public Feature
 {
 	virtual inline std::string GetName() override { return "Radiance Cascades GI"; }
@@ -49,26 +49,60 @@ struct RadianceCascades : public Feature
 
 	struct Settings
 	{
-		bool Enabled = false;                  ///< Off by default while the feature is in alpha.
+		bool Enabled = false;                    ///< Off by default while the feature is in alpha.
 		int ExteriorResolution = kExteriorHalf;  ///< ExteriorResolution: half or quarter of Skylighting's grid per axis.
-		int CascadeCount = 4;                  ///< Screen-space cascades; each covers 4x the distance of the last.
+		int CascadeCount = 4;                    ///< Screen-space cascades; each reaches four times further than the last.
+		float BaseInterval = 4.0f;               ///< Ray length of cascade 0, in half-resolution pixels.
+		int StepCount = 6;                       ///< Depth samples per ray interval.
+		float Thickness = 30.0f;                 ///< Assumed depth of surfaces seen on screen, game units.
+		float Strength = 1.0f;                   ///< Multiplier on the gathered light.
+		int AOCascades = 2;                      ///< Cascades whose occlusion counts toward AO; more gives broader, darker AO.
 	} settings;
 
 private:
-	struct alignas(16) PerFrameCB
+	static constexpr uint kProbeSpacing0 = 2;  ///< Work pixels between cascade-0 probes.
+	static constexpr uint kTile0 = 2;          ///< Cascade 0 traces 2x2 = 4 directions per probe.
+	static constexpr int kMaxCascades = 6;
+
+	struct alignas(16) PassCB
 	{
-		uint OutputSize[2];
+		float NDCToViewMul[2];
+		float NDCToViewAdd[2];
+		uint WorkSize[2];
+		float RcpWorkSize[2];
+		float FullUVScale[2];
+		uint CascadeIndex;
 		uint CascadeCount;
+		uint ProbeSpacing;
+		uint TileSize;
+		float IntervalStart;
+		float IntervalLength;
+		uint StepCount;
+		float Thickness;
+		float Strength;
+		uint AOCascades;
+		uint ParentProbes[2];
+		uint FrameIndex;
 		uint _pad0;
 	};
-	static_assert(sizeof(PerFrameCB) % 16 == 0, "PerFrameCB must be 16-byte aligned");
+	static_assert(sizeof(PassCB) % 16 == 0, "PassCB must be 16-byte aligned");
 
 	void CompileShaders();
 	/// Clamps settings read from disk or the menu into their valid ranges.
 	void ValidateSettings();
+	bool ShadersReady() const { return prepCS && cascadeCS && resolveCS; }
 
-	eastl::unique_ptr<ConstantBuffer> perFrameCB = nullptr;
-	eastl::unique_ptr<Texture2D> texIrradianceAO = nullptr;  ///< Half resolution near-layer output.
-	winrt::com_ptr<ID3D11ComputeShader> nearCS = nullptr;
+	eastl::unique_ptr<ConstantBuffer> passCB = nullptr;
+	eastl::unique_ptr<Texture2D> texDepthNormal = nullptr;   ///< Half res: view z and view normal.
+	eastl::unique_ptr<Texture2D> texRadiance = nullptr;      ///< Half res lit radiance with a mip chain.
+	winrt::com_ptr<ID3D11UnorderedAccessView> uavRadianceMip0 = nullptr;
+	eastl::unique_ptr<Texture2D> texCascade[2] = { nullptr, nullptr };  ///< Ping-pong merged cascades.
+	eastl::unique_ptr<Texture2D> texIrradianceAO = nullptr;  ///< Half res near-layer output.
+	winrt::com_ptr<ID3D11SamplerState> pointSampler = nullptr;
+	winrt::com_ptr<ID3D11SamplerState> linearSampler = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> prepCS = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> cascadeCS = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> resolveCS = nullptr;
 	uint outputSize[2] = { 0, 0 };
+	uint cascadeTexSize[2] = { 0, 0 };
 };
