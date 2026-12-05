@@ -2126,7 +2126,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		endif  // SPARKLE
 #	endif      // defined (MODELSPACENORMALS) && !defined (SKINNED)
 
-#	if defined(EYE)
+#	if defined(EYE) && !defined(EYE_SHADING)
 	// A low-poly eye mesh and its normal map break up the highlight; the eye is a wet sphere.
 	worldNormal.xyz = normalize(lerp(worldNormal.xyz, eyeBallNormal, SharedData::skinData.eyeParams.y));
 #	endif

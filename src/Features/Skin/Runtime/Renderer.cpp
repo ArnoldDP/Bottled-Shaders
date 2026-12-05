@@ -564,7 +564,7 @@ void Skin::SetShaderResources(ID3D11DeviceContext* a_context)
 		a_context->PSSetShaderResources(slots[i], 1, &view);
 	}
 	a_context->PSSetShaderResources(99, 1, &pendingSubsurface);
-	a_context->PSSetShaderResources(75, 1, &pendingWrinkles);
+	a_context->PSSetShaderResources(100, 1, &pendingWrinkles);
 	if (pendingViews[2] && detailSampler) {
 		a_context->PSGetSamplers(15, 1, savedSampler.put());
 		auto* sampler = detailSampler.get();
