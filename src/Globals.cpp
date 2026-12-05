@@ -44,6 +44,7 @@
 #include "Features/RemoteControl.h"
 #include "Features/RenderDoc.h"
 #include "Features/ReverseZ.h"
+#include "Features/RadianceCascades.h"
 #include "Features/ScreenSpaceGI.h"
 #include "Features/ScreenSpaceReflections.h"
 #include "Features/ScreenSpaceShadows.h"
@@ -104,6 +105,7 @@ namespace globals
 		PhysicalSky physicalSky{};
 		RainRefraction rainRefraction{};
 		NRD nrd{};
+		RadianceCascades radianceCascades{};
 		ScreenSpaceGI screenSpaceGI{};
 		ScreenSpaceReflections screenSpaceReflections{};
 		ScreenSpaceShadows screenSpaceShadows{};

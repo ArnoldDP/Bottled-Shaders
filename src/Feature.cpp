@@ -42,6 +42,7 @@
 #include "Features/RainRefraction.h"
 #include "Features/Rainbows.h"
 #include "Features/ReverseZ.h"
+#include "Features/RadianceCascades.h"
 #include "Features/ScreenSpaceGI.h"
 #include "Features/ScreenSpaceReflections.h"
 #include "Features/ScreenSpaceShadows.h"
@@ -236,6 +237,7 @@ const std::vector<Feature*>& Feature::GetFeatureList()
 		&globals::features::subsurfaceScattering,
 		&globals::features::terrainShadows,
 		&globals::features::nrd,
+		&globals::features::radianceCascades,
 		&globals::features::screenSpaceGI,
 		&globals::features::screenSpaceReflections,
 		&globals::features::skylighting,

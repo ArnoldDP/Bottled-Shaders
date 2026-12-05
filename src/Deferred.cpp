@@ -11,6 +11,7 @@
 
 #include "Features/CSEditor.h"
 #include "Features/CapsuleShadows.h"
+#include "Features/RadianceCascades.h"
 #include "Features/DynamicCubemaps.h"
 #include "Features/Effects11.h"
 #include "Features/ExponentialHeightFog.h"
@@ -392,6 +393,10 @@ void Deferred::DeferredPasses()
 
 	if (ssr.loaded)
 		ssr.DrawSSR();
+
+	auto& radianceCascades = globals::features::radianceCascades;
+	if (radianceCascades.loaded)
+		radianceCascades.Draw();
 
 	auto ssgiOutput = ssgi.GetDiffuseOutputTexture();
 	auto ssrOutput = ssr.GetOutputTexture();
