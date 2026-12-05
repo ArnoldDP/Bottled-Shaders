@@ -305,6 +305,9 @@ void ScreenSpaceGI::DrawDebugSection()
 	BUFFER_VIEWER_NODE(texRadiance, debugRescale)
 	BUFFER_VIEWER_NODE(texNRDInput, debugRescale)
 	BUFFER_VIEWER_NODE(texNRDOutput, debugRescale)
+	BUFFER_VIEWER_NODE(texNRDInputVector, debugRescale)
+	BUFFER_VIEWER_NODE(texNRDOutputVector, debugRescale)
+	BUFFER_VIEWER_NODE(texSmoothNormal, debugRescale)
 	if (auto validation = settings.Reblur.EnableValidation ? nrdReblur.GetValidationSRV() : nullptr) {
 		if (ImGui::TreeNode(T(TKEY("nrd_validation"), "NRD Validation"))) {
 			ImGui::Image(validation, { nrdReblur.GetWidth() * debugRescale, nrdReblur.GetHeight() * debugRescale });
@@ -628,6 +631,7 @@ void ScreenSpaceGI::SetupNRDResources()
 	hasMultiBounceHistory = false;
 	hasFullResolutionMultiBounceHistory = false;
 	multiBounceHistoryUsesNRDOutput = false;
+	const bool useSH = settings.EnableGI;
 
 	uint32_t fullW = 0;
 	uint32_t fullH = 0;
@@ -664,9 +668,33 @@ void ScreenSpaceGI::SetupNRDResources()
 	texNRDOutput->CreateSRV(srvDesc);
 	texNRDOutput->CreateUAV(uavDesc);
 
+	if (useSH) {
+		texNRDInputVector = eastl::make_unique<Texture2D>(texDesc, "SSGI::NRDInputVector");
+		texNRDInputVector->CreateSRV(srvDesc);
+		texNRDInputVector->CreateUAV(uavDesc);
+
+		texNRDOutputVector = eastl::make_unique<Texture2D>(texDesc, "SSGI::NRDOutputVector");
+		texNRDOutputVector->CreateSRV(srvDesc);
+		texNRDOutputVector->CreateUAV(uavDesc);
+
+		srvDesc.Format = uavDesc.Format = texDesc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+		texSmoothNormal = eastl::make_unique<Texture2D>(texDesc, "SSGI::SmoothNormal");
+		texSmoothNormal->CreateSRV(srvDesc);
+		texSmoothNormal->CreateUAV(uavDesc);
+
+		const float clearColor[4] = {};
+		globals::d3d::context->ClearUnorderedAccessViewFloat(texNRDInputVector->uav.get(), clearColor);
+		globals::d3d::context->ClearUnorderedAccessViewFloat(texNRDOutputVector->uav.get(), clearColor);
+	} else {
+		texNRDInputVector.reset();
+		texNRDOutputVector.reset();
+		texSmoothNormal.reset();
+	}
+
 	reblurInitAttempted = settings.Enabled && settings.EnableREBLUR;
 	if (reblurInitAttempted)
-		nrdReblur.Init(fullW, fullH, nrd::Denoiser::REBLUR_DIFFUSE, 0);
+		nrdReblur.Init(fullW, fullH, useSH ? nrd::Denoiser::REBLUR_DIFFUSE_SH : nrd::Denoiser::REBLUR_DIFFUSE, 0);
+	nrdReblurUsesSH = useSH;
 }
 
 void ScreenSpaceGI::GetNRDResourceSize(uint32_t& a_width, uint32_t& a_height) const
@@ -692,7 +720,7 @@ void ScreenSpaceGI::ClearShaderCache()
 	queuedResetHistory = true;
 	outputReady = false;
 	static const std::vector<winrt::com_ptr<ID3D11ComputeShader>*> shaderPtrs = {
-		&prefilterDepthsCompute, &prefilterRadianceCompute, &prefilterNormalCompute, &giCompute, &compositeCompute
+		&prefilterDepthsCompute, &prefilterRadianceCompute, &prefilterNormalCompute, &smoothNormalCompute, &giCompute, &compositeCompute
 	};
 
 	for (auto shader : shaderPtrs)
@@ -717,8 +745,10 @@ void ScreenSpaceGI::CompileComputeShaders()
 			{ &prefilterNormalCompute, "prefilterNormal.cs.hlsl", {} },
 			{ &giCompute, "diffuseGI.cs.hlsl", {} },
 		};
-	if (settings.EnableGI)
+	if (settings.EnableGI) {
+		shaderInfos.push_back({ &smoothNormalCompute, "smoothNormal.cs.hlsl", {} });
 		shaderInfos.push_back({ &compositeCompute, "composite.cs.hlsl", {} });
+	}
 
 	const bool canDenoise = CanDenoise();
 	tracedHalfRes = settings.HalfRes && canDenoise;
@@ -766,7 +796,7 @@ bool ScreenSpaceGI::ShadersOK()
 {
 	return texNoise && texWorkingDepth && texRadiance && texNormal && texNRDInput &&
 	       prefilterDepthsCompute && prefilterRadianceCompute && prefilterNormalCompute && giCompute &&
-	       (!settings.EnableGI || compositeCompute);
+	       (!settings.EnableGI || (compositeCompute && smoothNormalCompute && texNRDInputVector && texSmoothNormal));
 }
 
 void ScreenSpaceGI::UpdateSB()
@@ -823,7 +853,7 @@ void ScreenSpaceGI::DrawSSGI()
 	uint32_t nrdWidth = 0;
 	uint32_t nrdHeight = 0;
 	GetNRDResourceSize(nrdWidth, nrdHeight);
-	if (!texNRDInput || texNRDInput->desc.Width != nrdWidth || texNRDInput->desc.Height != nrdHeight)
+	if (nrdReblurUsesSH != settings.EnableGI || !texNRDInput || texNRDInput->desc.Width != nrdWidth || texNRDInput->desc.Height != nrdHeight)
 		SetupNRDResources();
 
 	if (!settings.Enabled || !settings.EnableREBLUR) {
@@ -948,6 +978,22 @@ void ScreenSpaceGI::DrawSSGI()
 		globals::profiler->EndPass();
 	}
 
+	if (settings.EnableGI) {
+		TracyD3D11Zone(globals::state->tracyCtx, "SSGI - Smooth Normals");
+
+		resetViews();
+		srvs.at(0) = texNormal->srv.get();
+		srvs.at(1) = texWorkingDepth->srv.get();
+		uavs.at(0) = texSmoothNormal->uav.get();
+
+		context->CSSetShaderResources(0, 2, srvs.data());
+		context->CSSetUnorderedAccessViews(0, 1, uavs.data(), nullptr);
+		context->CSSetShader(smoothNormalCompute.get(), nullptr, 0);
+		globals::profiler->BeginPass("ScreenSpaceGI::SmoothNormals");
+		context->Dispatch((resolution[0] + 7u) >> 3, (resolution[1] + 7u) >> 3, 1);
+		globals::profiler->EndPass();
+	}
+
 	// Prefilter source radiance. Multi-bounce history is reprojected, converted
 	// from illumination to post-albedo outgoing radiance, and injected here once.
 	if (settings.EnableGI) {
@@ -989,23 +1035,30 @@ void ScreenSpaceGI::DrawSSGI()
 		srvs.at(1) = renderer->GetRuntimeData().renderTargets[MASKS].SRV;
 		srvs.at(2) = texRadiance->srv.get();
 		srvs.at(3) = texNoise->srv.get();
-		if (dynamicCubemaps.loaded) {
-			auto& reflections = renderer->GetRendererData().cubemapRenderTargets[RE::RENDER_TARGETS_CUBEMAP::kREFLECTIONS];
+		if (dynamicCubemaps.loaded)
 			srvs.at(4) = dynamicCubemaps.envTexture->srv.get();
-			srvs.at(5) = reflections.SRV;
-		}
 		if (dynamicCubemaps.loaded && skylighting.loaded && skylighting.texProbeArray)
 			srvs.at(6) = skylighting.texProbeArray->srv.get();
 		srvs.at(8) = texNormal->srv.get();
-		ID3D11ShaderResourceView* envIBLSrv = ibl.loaded && ibl.envIBLTexture ? ibl.envIBLTexture->srv.get() : nullptr;
+		if (settings.EnableGI)
+			srvs.at(9) = texSmoothNormal->srv.get();
+		const bool hasIBL = ibl.loaded && ibl.envIBLTexture && ibl.skyIBLTexture;
+		ID3D11ShaderResourceView* iblSrvs[2] = {
+			hasIBL ? ibl.envIBLTexture->srv.get() : nullptr,
+			hasIBL ? ibl.skyIBLTexture->srv.get() : nullptr
+		};
 
 		uavs.at(0) = texNRDInput->uav.get();
+		if (settings.EnableGI)
+			uavs.at(1) = texNRDInputVector->uav.get();
 
 		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
-		context->CSSetShaderResources(76, 1, &envIBLSrv);
+		context->CSSetShaderResources(76, 2, iblSrvs);
 		if (tracedQuarterRes) {
 			const float clearColor[4] = {};
 			context->ClearUnorderedAccessViewFloat(texNRDInput->uav.get(), clearColor);
+			if (settings.EnableGI)
+				context->ClearUnorderedAccessViewFloat(texNRDInputVector->uav.get(), clearColor);
 		}
 		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
 		context->CSSetShader(giCompute.get(), nullptr, 0);
@@ -1016,8 +1069,8 @@ void ScreenSpaceGI::DrawSSGI()
 		context->Dispatch((dispatchX + 7u) >> 3, (dispatchY + 7u) >> 3, 1);
 		globals::profiler->EndPass();
 
-		envIBLSrv = nullptr;
-		context->CSSetShaderResources(76, 1, &envIBLSrv);
+		ID3D11ShaderResourceView* nullIblSrvs[2] = {};
+		context->CSSetShaderResources(76, 2, nullIblSrvs);
 		resetViews();
 	}
 
@@ -1050,12 +1103,22 @@ void ScreenSpaceGI::DrawSSGI()
 
 		nrdReblur.SetNamedSRV(nrd::ResourceType::IN_MV, nrdSvc.GetMotionVectorSRV());
 		nrdReblur.SetNamedUAV(nrd::ResourceType::IN_MV, nrdSvc.GetMotionVectorUAV());
-		nrdReblur.SetNamedSRV(nrd::ResourceType::IN_NORMAL_ROUGHNESS, nrdSvc.GetNormalRoughnessSRV());
 		nrdReblur.SetNamedSRV(nrd::ResourceType::IN_VIEWZ, nrdSvc.GetViewZSRV());
 
-		nrdReblur.SetNamedSRV(nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST, texNRDInput->srv.get());
-		nrdReblur.SetNamedSRV(nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, texNRDOutput->srv.get());
-		nrdReblur.SetNamedUAV(nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, texNRDOutput->uav.get());
+		if (nrdReblurUsesSH) {
+			nrdReblur.SetNamedSRV(nrd::ResourceType::IN_NORMAL_ROUGHNESS, texSmoothNormal->srv.get());
+			nrdReblur.SetNamedSRV(nrd::ResourceType::IN_DIFF_SH0, texNRDInput->srv.get());
+			nrdReblur.SetNamedSRV(nrd::ResourceType::IN_DIFF_SH1, texNRDInputVector->srv.get());
+			nrdReblur.SetNamedSRV(nrd::ResourceType::OUT_DIFF_SH0, texNRDOutput->srv.get());
+			nrdReblur.SetNamedUAV(nrd::ResourceType::OUT_DIFF_SH0, texNRDOutput->uav.get());
+			nrdReblur.SetNamedSRV(nrd::ResourceType::OUT_DIFF_SH1, texNRDOutputVector->srv.get());
+			nrdReblur.SetNamedUAV(nrd::ResourceType::OUT_DIFF_SH1, texNRDOutputVector->uav.get());
+		} else {
+			nrdReblur.SetNamedSRV(nrd::ResourceType::IN_NORMAL_ROUGHNESS, nrdSvc.GetNormalRoughnessSRV());
+			nrdReblur.SetNamedSRV(nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST, texNRDInput->srv.get());
+			nrdReblur.SetNamedSRV(nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, texNRDOutput->srv.get());
+			nrdReblur.SetNamedUAV(nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, texNRDOutput->uav.get());
+		}
 
 		globals::profiler->BeginPass("ScreenSpaceGI::Reblur");
 		nrdReblur.Dispatch();
@@ -1102,13 +1165,14 @@ void ScreenSpaceGI::Composite()
 	auto& rts = renderer->GetRuntimeData().renderTargets;
 	auto& main = rts[globals::deferred->forwardRenderTargets[0]];
 
-	std::array<ID3D11ShaderResourceView*, 6> srvs = {
+	std::array<ID3D11ShaderResourceView*, 7> srvs = {
 		rts[ALBEDO].SRV,
 		rts[NORMALROUGHNESS].SRV,
 		Util::GetCurrentSceneDepthSRV(false),
 		GetDiffuseOutputTexture(),
-		nullptr,
-		rts[MASKS].SRV
+		GetDiffuseVectorTexture(),
+		rts[MASKS].SRV,
+		texSmoothNormal ? texSmoothNormal->srv.get() : nullptr
 	};
 
 	context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
@@ -1143,6 +1207,15 @@ ID3D11ShaderResourceView* ScreenSpaceGI::GetDiffuseOutputTexture()
 	else if (loaded && settings.Enabled)
 		return texNRDInput->srv.get();
 	return nullptr;
+}
+
+ID3D11ShaderResourceView* ScreenSpaceGI::GetDiffuseVectorTexture()
+{
+	if (!outputReady || !loaded || !settings.Enabled || !settings.EnableGI)
+		return nullptr;
+	if (settings.EnableREBLUR && nrdReblur.IsValid() && nrdReblurUsesSH && globals::features::nrd.loaded && globals::features::nrd.AreGuidesReady())
+		return texNRDOutputVector ? texNRDOutputVector->srv.get() : nullptr;
+	return texNRDInputVector ? texNRDInputVector->srv.get() : nullptr;
 }
 
 bool ScreenSpaceGI::UsesCubemapFallback() const

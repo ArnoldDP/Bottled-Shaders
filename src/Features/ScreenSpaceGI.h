@@ -202,8 +202,12 @@ public:
 	// REBLUR diffuse radiance in/out (RGBA16F, full-res)
 	eastl::unique_ptr<Texture2D> texNRDInput = nullptr;
 	eastl::unique_ptr<Texture2D> texNRDOutput = nullptr;
+	eastl::unique_ptr<Texture2D> texNRDInputVector = nullptr;
+	eastl::unique_ptr<Texture2D> texNRDOutputVector = nullptr;
+	eastl::unique_ptr<Texture2D> texSmoothNormal = nullptr;
 
 	ID3D11ShaderResourceView* GetDiffuseOutputTexture();
+	ID3D11ShaderResourceView* GetDiffuseVectorTexture();
 
 	winrt::com_ptr<ID3D11SamplerState> linearClampSampler = nullptr;
 	winrt::com_ptr<ID3D11SamplerState> pointClampSampler = nullptr;
@@ -211,12 +215,14 @@ public:
 	winrt::com_ptr<ID3D11ComputeShader> prefilterDepthsCompute = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> prefilterRadianceCompute = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> prefilterNormalCompute = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> smoothNormalCompute = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> giCompute = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> compositeCompute = nullptr;
 
 	NRDReblurIntegration nrdReblur;
 	nrd::ReblurSettings reblurSettings{};
 	bool resetReblurHistory = true;
+	bool nrdReblurUsesSH = false;
 	bool reblurInitAttempted = false;
 	// Prevent downstream passes from sampling stale GI when this frame could not
 	// produce a complete SSGI output (disabled feature, shader failure, etc.).
