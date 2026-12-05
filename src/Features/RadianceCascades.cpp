@@ -1,5 +1,6 @@
 #include "RadianceCascades.h"
 
+#include "Deferred.h"
 #include "Globals.h"
 #include "State.h"
 #include "Utils/DebugSection.h"
@@ -9,7 +10,12 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	RadianceCascades::Settings,
 	Enabled,
 	ExteriorResolution,
-	CascadeCount)
+	CascadeCount,
+	BaseInterval,
+	StepCount,
+	Thickness,
+	Strength,
+	AOCascades)
 
 #define I18N_KEY_PREFIX "feature.radiance_cascades."
 
@@ -32,7 +38,12 @@ void RadianceCascades::SaveSettings(json& o_json)
 void RadianceCascades::ValidateSettings()
 {
 	settings.ExteriorResolution = std::clamp(settings.ExteriorResolution, (int)kExteriorHalf, (int)kExteriorResolutionCount - 1);
-	settings.CascadeCount = std::clamp(settings.CascadeCount, 1, 6);
+	settings.CascadeCount = std::clamp(settings.CascadeCount, 1, kMaxCascades);
+	settings.BaseInterval = std::clamp(settings.BaseInterval, 1.0f, 32.0f);
+	settings.StepCount = std::clamp(settings.StepCount, 2, 32);
+	settings.Thickness = std::clamp(settings.Thickness, 1.0f, 500.0f);
+	settings.Strength = std::clamp(settings.Strength, 0.0f, 10.0f);
+	settings.AOCascades = std::clamp(settings.AOCascades, 1, kMaxCascades);
 }
 
 void RadianceCascades::DrawSettings()
@@ -42,9 +53,22 @@ void RadianceCascades::DrawSettings()
 		ImGui::Text("%s", T(TKEY("enabled_tooltip"), "Experimental. Runs alongside Screen Space GI for comparison and does not yet light the scene."));
 
 	ImGui::SeparatorText(T(TKEY("near_layer"), "Near Layer"));
-	ImGui::SliderInt(T(TKEY("cascade_count"), "Cascades"), &settings.CascadeCount, 1, 6);
+	ImGui::SliderInt(T(TKEY("cascade_count"), "Cascades"), &settings.CascadeCount, 1, kMaxCascades);
 	if (auto _tt = Util::HoverTooltipWrapper())
-		ImGui::Text("%s", T(TKEY("cascade_count_tooltip"), "Each cascade reaches four times further than the last. Four covers about four metres."));
+		ImGui::Text("%s", T(TKEY("cascade_count_tooltip"), "Each cascade reaches four times further than the last."));
+	ImGui::SliderFloat(T(TKEY("base_interval"), "First Ray Length"), &settings.BaseInterval, 1.0f, 32.0f, "%.1f px");
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("base_interval_tooltip"), "Ray length of the first cascade, in half-resolution pixels. Longer reaches further but blurs contact shadows."));
+	ImGui::SliderInt(T(TKEY("step_count"), "Steps"), &settings.StepCount, 2, 32);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("step_count_tooltip"), "Depth samples per ray. The main cost control."));
+	ImGui::SliderFloat(T(TKEY("thickness"), "Thickness"), &settings.Thickness, 1.0f, 500.0f, "%.0f");
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("thickness_tooltip"), "How deep surfaces on screen are assumed to be, in game units. Higher blocks more light behind thin objects."));
+	ImGui::SliderFloat(T(TKEY("strength"), "Strength"), &settings.Strength, 0.0f, 10.0f, "%.2f");
+	ImGui::SliderInt(T(TKEY("ao_cascades"), "AO Range"), &settings.AOCascades, 1, kMaxCascades);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("ao_cascades_tooltip"), "How many cascades darken the AO. Higher spreads it further from corners."));
 
 	ImGui::SeparatorText(T(TKEY("far_layer"), "Far Layer"));
 	ImGui::RadioButton(T(TKEY("exterior_half"), "Half Resolution"), &settings.ExteriorResolution, kExteriorHalf);
@@ -63,96 +87,250 @@ void RadianceCascades::DrawDebugSection()
 		return;
 
 	ImGui::Text(T(TKEY("output_size"), "Near output: %u x %u"), outputSize[0], outputSize[1]);
-	ImGui::Text("%s", nearCS ? T(TKEY("shader_ok"), "Near shader: compiled") : T(TKEY("shader_missing"), "Near shader: failed to compile"));
+	ImGui::Text(T(TKEY("cascade_size"), "Cascade texture: %u x %u"), cascadeTexSize[0], cascadeTexSize[1]);
+	ImGui::Text("%s", ShadersReady() ? T(TKEY("shader_ok"), "Shaders: compiled") : T(TKEY("shader_missing"), "Shaders: failed to compile"));
 
 	static float debugRescale = .3f;
 	ImGui::SliderFloat(T(TKEY("view_resize"), "View Resize"), &debugRescale, 0.f, 1.f);
 	BUFFER_VIEWER_NODE(texIrradianceAO, debugRescale)
+	BUFFER_VIEWER_NODE(texRadiance, debugRescale)
+	BUFFER_VIEWER_NODE(texCascade[0], debugRescale)
+	BUFFER_VIEWER_NODE(texCascade[1], debugRescale)
 }
 
 void RadianceCascades::SetupResources()
 {
-	perFrameCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<PerFrameCB>(), "RadianceCascades::PerFrame");
+	auto device = globals::d3d::device;
+	passCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<PassCB>(), "RadianceCascades::PassCB");
 
-	auto renderer = globals::game::renderer;
 	D3D11_TEXTURE2D_DESC mainDesc{};
-	renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN].texture->GetDesc(&mainDesc);
-
+	globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN].texture->GetDesc(&mainDesc);
 	outputSize[0] = std::max(1u, mainDesc.Width / 2);
 	outputSize[1] = std::max(1u, mainDesc.Height / 2);
 
-	D3D11_TEXTURE2D_DESC texDesc = {
-		.Width = outputSize[0],
-		.Height = outputSize[1],
-		.MipLevels = 1,
-		.ArraySize = 1,
-		.Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
-		.SampleDesc = { 1, 0 },
-		.Usage = D3D11_USAGE_DEFAULT,
-		.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+	auto makeTex = [&](uint w, uint h, DXGI_FORMAT fmt, uint mips, const char* name, bool rt = false) {
+		D3D11_TEXTURE2D_DESC desc = {
+			.Width = w,
+			.Height = h,
+			.MipLevels = mips,
+			.ArraySize = 1,
+			.Format = fmt,
+			.SampleDesc = { 1, 0 },
+			.Usage = D3D11_USAGE_DEFAULT,
+			.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS | (rt ? D3D11_BIND_RENDER_TARGET : 0u),
+			.MiscFlags = rt ? (UINT)D3D11_RESOURCE_MISC_GENERATE_MIPS : 0u,
+		};
+		auto tex = eastl::make_unique<Texture2D>(desc, name);
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
+			.Format = fmt,
+			.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+			.Texture2D = { .MostDetailedMip = 0, .MipLevels = mips }
+		};
+		tex->CreateSRV(srvDesc);
+		if (!rt) {
+			D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {
+				.Format = fmt,
+				.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D,
+				.Texture2D = { .MipSlice = 0 }
+			};
+			tex->CreateUAV(uavDesc);
+		}
+		return tex;
 	};
-	D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
-		.Format = texDesc.Format,
-		.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
-		.Texture2D = { .MostDetailedMip = 0, .MipLevels = 1 }
+
+	texDepthNormal = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R32G32B32A32_FLOAT, 1, "RadianceCascades::DepthNormal");
+	texIrradianceAO = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceCascades::IrradianceAO");
+
+	// Radiance needs a render-target binding for GenerateMips, so its mip-0 UAV is made by hand.
+	texRadiance = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 6, "RadianceCascades::Radiance", true);
+	{
+		D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {
+			.Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+			.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D,
+			.Texture2D = { .MipSlice = 0 }
+		};
+		DX::ThrowIfFailed(device->CreateUnorderedAccessView(texRadiance->resource.get(), &uavDesc, uavRadianceMip0.put()));
+		Util::SetResourceName(uavRadianceMip0.get(), "RadianceCascades::Radiance UAV mip0");
+	}
+
+	// Every cascade fills the same texel count: probes halve per axis as directions double per axis.
+	// Cascade 0's grid, plus one extra tile of the widest cascade for the rounding at the edges.
+	const uint tileMax = kTile0 << (kMaxCascades - 1);
+	cascadeTexSize[0] = ((outputSize[0] + kProbeSpacing0 - 1) / kProbeSpacing0) * kTile0 + tileMax;
+	cascadeTexSize[1] = ((outputSize[1] + kProbeSpacing0 - 1) / kProbeSpacing0) * kTile0 + tileMax;
+	texCascade[0] = makeTex(cascadeTexSize[0], cascadeTexSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceCascades::CascadeA");
+	texCascade[1] = makeTex(cascadeTexSize[0], cascadeTexSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceCascades::CascadeB");
+
+	D3D11_SAMPLER_DESC samplerDesc = {
+		.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT,
+		.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
+		.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP,
+		.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP,
+		.MaxAnisotropy = 1,
+		.MinLOD = 0,
+		.MaxLOD = D3D11_FLOAT32_MAX
 	};
-	D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {
-		.Format = texDesc.Format,
-		.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D,
-		.Texture2D = { .MipSlice = 0 }
-	};
-	texIrradianceAO = eastl::make_unique<Texture2D>(texDesc, "RadianceCascades::IrradianceAO");
-	texIrradianceAO->CreateSRV(srvDesc);
-	texIrradianceAO->CreateUAV(uavDesc);
+	DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, pointSampler.put()));
+	Util::SetResourceName(pointSampler.get(), "RadianceCascades::PointSampler");
+	samplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+	DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, linearSampler.put()));
+	Util::SetResourceName(linearSampler.get(), "RadianceCascades::LinearSampler");
 
 	CompileShaders();
 }
 
 void RadianceCascades::ClearShaderCache()
 {
-	nearCS = nullptr;
 	CompileShaders();
 }
 
 void RadianceCascades::CompileShaders()
 {
-	nearCS = nullptr;
-	if (auto raw = reinterpret_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\RadianceCascades\\NearCS.hlsl", {}, "cs_5_0")))
-		nearCS.attach(raw);
-	if (!nearCS)
-		logger::warn("[RadianceCascades] Near layer shader failed to compile; the feature stays inactive.");
+	auto compile = [](const wchar_t* path) {
+		winrt::com_ptr<ID3D11ComputeShader> cs;
+		if (auto raw = reinterpret_cast<ID3D11ComputeShader*>(Util::CompileShader(path, {}, "cs_5_0")))
+			cs.attach(raw);
+		return cs;
+	};
+	prepCS = compile(L"Data\\Shaders\\RadianceCascades\\PrepCS.hlsl");
+	cascadeCS = compile(L"Data\\Shaders\\RadianceCascades\\CascadeCS.hlsl");
+	resolveCS = compile(L"Data\\Shaders\\RadianceCascades\\ResolveCS.hlsl");
+	if (!ShadersReady())
+		logger::warn("[RadianceCascades] A near layer shader failed to compile; the feature stays inactive.");
 }
 
 ID3D11ShaderResourceView* RadianceCascades::GetOutputSRV() const
 {
-	return (loaded && settings.Enabled && nearCS && texIrradianceAO) ? texIrradianceAO->srv.get() : nullptr;
+	return (loaded && settings.Enabled && ShadersReady() && texIrradianceAO) ? texIrradianceAO->srv.get() : nullptr;
 }
 
 void RadianceCascades::Draw()
 {
-	if (!settings.Enabled || !nearCS || !texIrradianceAO)
+	if (!settings.Enabled || !ShadersReady() || !texIrradianceAO || globals::state->isMapMenuOpen)
 		return;
 
 	ZoneScoped;
 	TracyD3D11Zone(globals::state->tracyCtx, "RadianceCascades");
 
 	auto context = globals::d3d::context;
+	auto renderer = globals::game::renderer;
+	auto rts = renderer->GetRuntimeData().renderTargets;
 
-	PerFrameCB cb{ { outputSize[0], outputSize[1] }, (uint)settings.CascadeCount, 0 };
-	perFrameCB->Update(&cb, sizeof(cb));
+	// Dynamic resolution: the engine draws into the top-left of its targets.
+	const float2 fullSize{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight };
+	const float2 fullDyn = Util::ConvertToDynamic(fullSize);
+	const float2 halfDyn = Util::ConvertToDynamic(float2{ (float)outputSize[0], (float)outputSize[1] });
+	const uint workW = std::max(1u, (uint)halfDyn.x);
+	const uint workH = std::max(1u, (uint)halfDyn.y);
 
-	ID3D11Buffer* cbs[] = { perFrameCB->CB() };
-	ID3D11UnorderedAccessView* uavs[] = { texIrradianceAO->uav.get() };
+	const auto& projMat = globals::game::frameBufferCached.GetCameraProj();
 
-	context->CSSetConstantBuffers(0, 1, cbs);
-	context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-	context->CSSetShader(nearCS.get(), nullptr, 0);
-	context->Dispatch((outputSize[0] + 7) / 8, (outputSize[1] + 7) / 8, 1);
+	PassCB cb{};
+	cb.NDCToViewMul[0] = 2.0f / projMat(0, 0);
+	cb.NDCToViewMul[1] = -2.0f / projMat(1, 1);
+	cb.NDCToViewAdd[0] = -1.0f / projMat(0, 0);
+	cb.NDCToViewAdd[1] = 1.0f / projMat(1, 1);
+	cb.WorkSize[0] = workW;
+	cb.WorkSize[1] = workH;
+	cb.RcpWorkSize[0] = 1.0f / workW;
+	cb.RcpWorkSize[1] = 1.0f / workH;
+	cb.FullUVScale[0] = fullDyn.x / fullSize.x;
+	cb.FullUVScale[1] = fullDyn.y / fullSize.y;
+	cb.CascadeCount = (uint)settings.CascadeCount;
+	cb.StepCount = (uint)settings.StepCount;
+	cb.Thickness = settings.Thickness;
+	cb.Strength = settings.Strength;
+	cb.AOCascades = (uint)settings.AOCascades;
+	cb.FrameIndex = globals::state->frameCount;
+
+	ID3D11Buffer* cbs[] = { passCB->CB() };
+	ID3D11SamplerState* samplers[] = { pointSampler.get(), linearSampler.get() };
+	auto* sharedData = globals::state->sharedDataCB->CB();
+	context->CSSetConstantBuffers(1, 1, cbs);
+	context->CSSetConstantBuffers(5, 1, &sharedData);
+	context->CSSetSamplers(0, 2, samplers);
+
+	ID3D11ShaderResourceView* nullSRVs[3] = {};
+	ID3D11UnorderedAccessView* nullUAVs[2] = {};
+	auto unbind = [&]() {
+		context->CSSetShaderResources(0, 3, nullSRVs);
+		context->CSSetUnorderedAccessViews(0, 2, nullUAVs, nullptr);
+	};
+
+	// Prep: half-resolution depth, normal and radiance.
+	{
+		TracyD3D11Zone(globals::state->tracyCtx, "RadianceCascades - Prep");
+		passCB->Update(&cb, sizeof(cb));
+		ID3D11ShaderResourceView* srvs[] = {
+			Util::GetCurrentSceneDepthSRV(),
+			rts[NORMALROUGHNESS].SRV,
+			rts[globals::deferred->forwardRenderTargets[0]].SRV,
+		};
+		ID3D11UnorderedAccessView* uavs[] = { texDepthNormal->uav.get(), uavRadianceMip0.get() };
+		context->CSSetShaderResources(0, 3, srvs);
+		context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+		context->CSSetShader(prepCS.get(), nullptr, 0);
+		context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
+		unbind();
+		context->GenerateMips(texRadiance->srv.get());
+	}
+
+	// Cascades, top down. Each merges the one above it, ping-ponging between two textures.
+	int write = 0;
+	{
+		TracyD3D11Zone(globals::state->tracyCtx, "RadianceCascades - Cascades");
+		context->CSSetShader(cascadeCS.get(), nullptr, 0);
+		for (int c = settings.CascadeCount - 1; c >= 0; --c) {
+			const uint spacing = kProbeSpacing0 << c;
+			const uint tile = kTile0 << c;
+			const uint parentSpacing = spacing * 2;
+			const float pow4 = std::powf(4.0f, (float)c);
+
+			cb.CascadeIndex = (uint)c;
+			cb.ProbeSpacing = spacing;
+			cb.TileSize = tile;
+			cb.IntervalStart = c == 0 ? 0.0f : settings.BaseInterval * (pow4 - 1.0f) / 3.0f;
+			cb.IntervalLength = settings.BaseInterval * pow4;
+			cb.ParentProbes[0] = (workW + parentSpacing - 1) / parentSpacing;
+			cb.ParentProbes[1] = (workH + parentSpacing - 1) / parentSpacing;
+			passCB->Update(&cb, sizeof(cb));
+
+			const uint probesX = (workW + spacing - 1) / spacing;
+			const uint probesY = (workH + spacing - 1) / spacing;
+			const uint texW = std::min(probesX * tile, cascadeTexSize[0]);
+			const uint texH = std::min(probesY * tile, cascadeTexSize[1]);
+
+			ID3D11ShaderResourceView* srvs[] = { texDepthNormal->srv.get(), texRadiance->srv.get(), texCascade[write ^ 1]->srv.get() };
+			ID3D11UnorderedAccessView* uavs[] = { texCascade[write]->uav.get() };
+			context->CSSetShaderResources(0, 3, srvs);
+			context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+			context->Dispatch((texW + 7) / 8, (texH + 7) / 8, 1);
+			unbind();
+			write ^= 1;
+		}
+	}
+
+	// Resolve cascade 0 (the last one written) into per-pixel irradiance and AO.
+	{
+		TracyD3D11Zone(globals::state->tracyCtx, "RadianceCascades - Resolve");
+		cb.CascadeIndex = 0;
+		cb.ProbeSpacing = kProbeSpacing0;
+		cb.TileSize = kTile0;
+		passCB->Update(&cb, sizeof(cb));
+
+		ID3D11ShaderResourceView* srvs[] = { texDepthNormal->srv.get(), texCascade[write ^ 1]->srv.get() };
+		ID3D11UnorderedAccessView* uavs[] = { texIrradianceAO->uav.get() };
+		context->CSSetShaderResources(0, 2, srvs);
+		context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+		context->CSSetShader(resolveCS.get(), nullptr, 0);
+		context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
+		unbind();
+	}
 
 	ID3D11Buffer* nullCB[] = { nullptr };
-	ID3D11UnorderedAccessView* nullUAV[] = { nullptr };
-	context->CSSetConstantBuffers(0, 1, nullCB);
-	context->CSSetUnorderedAccessViews(0, 1, nullUAV, nullptr);
+	ID3D11SamplerState* nullSamplers[2] = {};
+	context->CSSetConstantBuffers(1, 1, nullCB);
+	context->CSSetSamplers(0, 2, nullSamplers);
 	context->CSSetShader(nullptr, nullptr, 0);
 }
 
