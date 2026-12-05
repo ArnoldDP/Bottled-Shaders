@@ -262,6 +262,17 @@ namespace Util
 	 */
 	void WorldToCell(const RE::NiPoint3& worldPos, int32_t& x, int32_t& y);
 
+	inline constexpr float ExteriorCellSize = 4096.0f;
+
+	struct ExteriorGrid
+	{
+		int32_t originX;
+		int32_t originY;
+		uint32_t width;
+	};
+
+	[[nodiscard]] std::optional<ExteriorGrid> GetExteriorGrid();
+
 	/**
 	 * @brief Derives inward-facing world-space frustum planes from a camera frustum and transform.
 	 * @param edgePadding World units the four side planes are pushed outward.

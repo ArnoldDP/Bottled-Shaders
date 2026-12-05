@@ -170,7 +170,7 @@ namespace SnowCover
 #	endif
 
 #	if !defined(BASIC_SNOW_COVER)
-	float ApplySnowBase(float3 worldNormal, inout float2 uv, out bool alt, out float2 uvDdx, out float2 uvDdy, float disp, float3 p, float skylight, float waterDist, float viewDist, float lift)
+	float ApplySnowBase(float3 worldNormal, inout float2 uv, out bool alt, out float2 uvDdx, out float2 uvDdy, float disp, float3 p, float skylight, float waterDist, float viewDist, float lift, float cover)
 	{
 		float2 snowUV = SharedData::snowCoverSettings.UVScale * (p.xy / 100 + worldNormal.xy * disp);
 		uvDdx = ddx(snowUV);
@@ -189,6 +189,7 @@ namespace SnowCover
 		float distMult = 1;
 #		endif
 		float mult = distMult * skylight * env_mult * smoothstep(SharedData::snowCoverSettings.minAngle, SharedData::snowCoverSettings.maxAngle, worldNormal.z);
+		mult = max(mult, cover);
 		[branch] if (mult > 0)
 			mult *= 1 - GetFireMelt(p);
 		if (mult <= 0) {
@@ -204,11 +205,11 @@ namespace SnowCover
 	}
 
 #		if defined(TRUE_PBR)
-	float ApplySnowPBR(inout MaterialProperties material, inout float3 worldNormal, out float mult, float disp, float3 p, float skylight, float waterDist, float viewDist, float2 uv, float lift = 0)
+	float ApplySnowPBR(inout MaterialProperties material, inout float3 worldNormal, out float mult, float disp, float3 p, float skylight, float waterDist, float viewDist, float2 uv, float lift = 0, float cover = 0)
 	{
 		bool alt;
 		float2 uvDdx, uvDdy;
-		mult = ApplySnowBase(worldNormal, uv, alt, uvDdx, uvDdy, disp, p, skylight, waterDist, viewDist, lift);
+		mult = ApplySnowBase(worldNormal, uv, alt, uvDdx, uvDdy, disp, p, skylight, waterDist, viewDist, lift, cover);
 		if (mult <= 0)
 			return mult;
 		float4 rmaos;
@@ -246,11 +247,11 @@ namespace SnowCover
 	}
 #		else
 
-	float ApplySnow(inout MaterialProperties material, inout float3 worldNormal, float disp, float3 p, float skylight, float waterDist, float viewDist, float2 uv, float lift = 0)
+	float ApplySnow(inout MaterialProperties material, inout float3 worldNormal, float disp, float3 p, float skylight, float waterDist, float viewDist, float2 uv, float lift = 0, float cover = 0)
 	{
 		bool alt;
 		float2 uvDdx, uvDdy;
-		float mult = ApplySnowBase(worldNormal, uv, alt, uvDdx, uvDdy, disp, p, skylight, waterDist, viewDist, lift);
+		float mult = ApplySnowBase(worldNormal, uv, alt, uvDdx, uvDdy, disp, p, skylight, waterDist, viewDist, lift, cover);
 		if (mult <= 0.0)
 			return 0;
 		float4 rmaos;

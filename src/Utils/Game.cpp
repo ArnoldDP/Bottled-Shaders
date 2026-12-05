@@ -498,6 +498,18 @@ namespace Util
 		WorldToCell(RE::NiPoint2(worldPos.x, worldPos.y), x, y);
 	}
 
+	std::optional<ExteriorGrid> GetExteriorGrid()
+	{
+		const auto* tes = globals::game::tes;
+		if (!tes || tes->interiorCell || !tes->GetRuntimeData2().worldSpace)
+			return std::nullopt;
+		const auto* cells = tes->gridCells;
+		if (!cells || !cells->length)
+			return std::nullopt;
+		const auto half = static_cast<int32_t>(cells->length / 2);
+		return ExteriorGrid{ tes->currentGridX - half, tes->currentGridY - half, cells->length };
+	}
+
 	void ComputeFrustumPlanes(RE::NiFrustumPlanes& out, const RE::NiFrustum& viewFrustum, const RE::NiTransform& transform, float edgePadding)
 	{
 		const __m128 forward = _mm_set_ps(0.0f, transform.rotate.entry[2][0], transform.rotate.entry[1][0], transform.rotate.entry[0][0]);

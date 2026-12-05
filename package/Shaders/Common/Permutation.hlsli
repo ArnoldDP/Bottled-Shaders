@@ -96,6 +96,7 @@ namespace Permutation
 		static const uint IsSecunda = (1 << 23);
 		static const uint IsStarField = (1 << 24);
 		static const uint IsGalaxyLayer = (1 << 25);
+		static const uint PlacedEffect = (1 << 26);
 	}
 
 	namespace ExtraFeatureFlags

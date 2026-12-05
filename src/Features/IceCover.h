@@ -1,0 +1,304 @@
+#pragma once
+
+#include "Buffer.h"
+#include "Feature.h"
+#include "Utils/Game.h"
+
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <shared_mutex>
+#include <thread>
+
+#pragma warning(push)
+#pragma warning(disable: 4324)
+
+struct IceCover
+{
+private:
+	static constexpr uint32_t MAX_LAKES = 16;
+	static constexpr uint32_t MAX_STAMPS = 32;
+	static constexpr uint32_t MAX_FIRES = 64;
+	static constexpr int32_t BREAK_MAP_SIZE = 512;
+	static constexpr float BREAK_TEXEL_SIZE = 16.0f;
+	static constexpr uint32_t BREAK_MAP_SLOT = 47;
+	static constexpr uint32_t DETAIL_SIZE = 1024;
+	static constexpr uint32_t DETAIL_SLOT = 48;
+	static constexpr uint32_t LAND_CELL_VERTICES = 32;
+	static constexpr uint32_t LAND_BLOCK_TEXELS = 128;
+	static constexpr uint32_t MAX_LAND_BLOCKS = 256;
+	static constexpr uint32_t MAX_FOOTINGS = 64;
+	static constexpr uint32_t MAX_PROBES = MAX_FOOTINGS;
+	static constexpr uint32_t PROBE_LATENCY = 3;
+
+public:
+	static constexpr uint32_t LAND_SLOT = 49;
+
+	struct Settings
+	{
+		bool Enabled = true;
+		bool Rivers = true;
+		float ShoreDepth = 128.0f;
+		float RefreezeHours = 6.0f;
+		float Opacity = 0.6f;
+	};
+
+	struct alignas(16) PerFrame
+	{
+		uint LakeCount = 0;
+		float Hours = 0.0f;
+		float RefreezeHours = 1.0f;
+		float Opacity = 0.0f;
+
+		int32_t Origin[2]{};
+		int32_t LandOrigin[2]{};
+
+		uint LandSize = 0;
+		uint FarIce = 0;
+		float SeaHeight = 0.0f;
+		float pad = 0.0f;
+
+		uint ValidBlocks[MAX_LAND_BLOCKS / 32]{};
+
+		float4 LakeBounds[MAX_LAKES]{};
+		float4 LakeHeights[MAX_LAKES / 4]{};
+		float4 LakeShelves[MAX_LAKES / 4]{};
+		float4 LakeLevels[MAX_LAKES / 4]{};
+	};
+	static_assert(sizeof(PerFrame) == 48 + MAX_LAND_BLOCKS / 8 + 16 * MAX_LAKES + 12 * MAX_LAKES);
+
+	struct alignas(16) BreakParams
+	{
+		int32_t Origin[2]{};
+		int32_t PreviousOrigin[2]{};
+
+		float Hours = 0.0f;
+		float RefreezeHours = 1.0f;
+		uint StampCount = 0;
+		uint Clear = 0;
+
+		float4 Stamps[MAX_STAMPS]{};
+	};
+	static_assert(sizeof(BreakParams) == 32 + 16 * MAX_STAMPS);
+
+	struct alignas(16) BakeParams
+	{
+		uint Step = 0;
+		uint pad[3]{};
+	};
+	static_assert(sizeof(BakeParams) == 16);
+
+	struct alignas(16) ProbeParams
+	{
+		uint PointCount = 0;
+		uint pad[3]{};
+
+		float4 Points[MAX_PROBES]{};
+	};
+	static_assert(sizeof(ProbeParams) == 16 + 16 * MAX_PROBES);
+
+	Settings settings;
+
+	PerFrame GetCommonBufferData();
+
+	void QueueFire(const RE::NiPoint3& a_position, const RE::NiPoint3& a_velocity, float a_radius);
+
+	ID3D11ShaderResourceView* GetLandView();
+
+	void SetupResources();
+	void Prepass();
+	void PostPostLoad();
+	void GameLoaded();
+	void ClearShaderCache();
+
+	void DrawSettings();
+	void LoadSettings(const json& a_json);
+	void SaveSettings(json& o_json);
+	void RestoreDefaultSettings();
+
+	std::atomic<bool> gathering{ false };
+	std::atomic<bool> landDirty{ true };
+
+private:
+	struct Hooks;
+
+	struct Lake
+	{
+		float4 bounds;
+		float height = 0.0f;
+		float distanceSq = 0.0f;
+		float shelf = -1.0f;
+		float level = 0.0f;
+		bool permanent = false;
+	};
+
+	struct WaterBox
+	{
+		float4 bounds;
+		float height = 0.0f;
+		float level = 0.0f;
+
+		bool operator==(const WaterBox&) const = default;
+	};
+
+	struct WaterMesh
+	{
+		RE::NiPointer<RE::BSTriShape> shape;
+		size_t firstBox = 0;
+		size_t boxCount = 0;
+	};
+
+	struct LandMesh
+	{
+		RE::NiPointer<RE::BSTriShape> shape;
+		float4 bounds;
+		std::shared_ptr<const std::vector<RE::NiPoint3>> triangles;
+		std::vector<WaterBox> boxes;
+	};
+
+	struct LandJob
+	{
+		int32_t cellX = 0;
+		int32_t cellY = 0;
+		uint32_t generation = 0;
+		std::vector<float> heights;
+		std::vector<std::shared_ptr<const std::vector<RE::NiPoint3>>> meshes;
+		std::vector<WaterBox> boxes;
+	};
+
+	struct LandBlock
+	{
+		int32_t cellX = 0;
+		int32_t cellY = 0;
+		uint32_t generation = 0;
+		std::vector<float4> texels;
+	};
+
+	struct Footing
+	{
+		RE::FormID actor = 0;
+		float x = 0.0f;
+		float y = 0.0f;
+		float height = 0.0f;
+		bool solid = false;
+		uint32_t time = 0;
+	};
+
+	struct Fire
+	{
+		RE::NiPoint3 position;
+		RE::NiPoint3 velocity;
+		float radius = 0.0f;
+	};
+
+	struct ProbeFrame
+	{
+		std::vector<Footing> footings;
+		bool pending = false;
+	};
+
+	struct Floor
+	{
+		RE::NiPointer<RE::bhkShape> shape;
+		RE::NiPointer<RE::bhkRigidBody> body;
+	};
+
+	void UpdateFrame();
+	void PruneCells(const RE::Calendar& a_calendar);
+	void GatherLakes(RE::TESWaterSystem& a_waterSystem, const RE::NiPoint3& a_eye, bool a_freeze);
+	void AddLake(const WaterBox& a_box, const RE::NiPoint3& a_eye, bool a_river);
+	bool IsOnIce(const Lake& a_lake, float a_x, float a_y, float a_shelfScale) const;
+	void UpdateLand();
+	void ResetLand(RE::TESWorldSpace* a_worldSpace);
+	void AssignSlots();
+	void UpdateLandMeshes();
+	void CheckLandCells();
+	uint32_t LandSlot(int32_t a_x, int32_t a_y) const;
+	void MarkCell(int32_t a_x, int32_t a_y);
+	void MarkCellsAround(int32_t a_x, int32_t a_y);
+	void MarkCellsUnder(const float4& a_bounds);
+	void QueueCells();
+	LandJob MakeLandJob(uint32_t a_x, uint32_t a_y) const;
+	static LandBlock BuildLandBlock(const LandJob& a_job);
+	bool HasLandJobs() const;
+	void RunLandWorker(std::stop_token a_stop);
+	void UploadLand();
+	void GatherActors(const RE::NiPoint3& a_eye);
+	void AddActor(RE::Actor* a_actor, const RE::NiPoint3& a_eye);
+	void DrainFires();
+	const Lake* FindLake(float a_x, float a_y, float a_z) const;
+	RE::NiPoint3 GetFireHit(const Fire& a_fire) const;
+	void AddFooting(const RE::Actor& a_actor, const Lake& a_lake, const RE::NiPoint3& a_position);
+	void AddStamp(float a_x, float a_y, float a_radius, float a_strength);
+	void Crack(const RE::NiPoint3& a_position);
+	void UpdateBreakMap();
+	void DispatchProbes();
+	void RunProbes(ID3D11ComputeShader* a_shader, ID3D11Buffer* a_staging);
+	void ReadProbes();
+	void ClearFootings();
+	void QueueFloors();
+	void UpdateFloors();
+	void RemoveFloor(RE::FormID a_actor);
+	void BindTextures();
+	bool LoadTextures();
+	bool Bake();
+	ID3D11ComputeShader* GetBreakCS();
+	ID3D11ComputeShader* GetProbeCS();
+
+	PerFrame perFrame{};
+	Util::FrameChecker frame;
+	float lastHour = -1.0f;
+	bool peakWinter = false;
+	bool clearBreakMap = true;
+	bool texturesLoaded = false;
+	bool texturesFailed = false;
+	bool baked = false;
+	bool bakeFailed = false;
+	RE::TESWorldSpace* lastWorldSpace = nullptr;
+	int32_t previousOrigin[2]{};
+	std::vector<Lake> lakes;
+	std::vector<float4> stamps;
+	std::unordered_map<uint64_t, float> brokenCells;
+	uint32_t cracksThisFrame = 0;
+	uint32_t lastLakeCrack = 0;
+	std::vector<Fire> fires;
+	std::mutex fireLock;
+	std::unique_ptr<Texture2D> breakMap;
+	std::unique_ptr<Texture2D> detailMap;
+	std::unique_ptr<Texture2D> landMap;
+	std::vector<WaterBox> waterBoxes;
+	std::vector<WaterMesh> waterMeshes;
+	std::vector<LandMesh> landMeshes;
+	Util::ExteriorGrid landGrid{};
+	RE::TESWorldSpace* landWorldSpace = nullptr;
+	uint32_t landGeneration = 0;
+	std::vector<std::array<int32_t, 2>> slotCells;
+	std::vector<const void*> landCells;
+	std::vector<uint8_t> dirtyCells;
+	std::vector<uint8_t> queuedCells;
+	bool cellsDirty = false;
+	std::mutex landLock;
+	std::condition_variable_any landWake;
+	std::deque<LandJob> landJobs;
+	std::vector<LandBlock> landBlocks;
+	std::atomic<bool> landReady{ false };
+	std::jthread landWorker;
+	std::unique_ptr<ConstantBuffer> breakParams;
+	winrt::com_ptr<ID3D11ComputeShader> breakCS;
+	std::array<RE::NiPointer<RE::NiSourceTexture>, 3> textures;
+	std::vector<Footing> footings;
+	std::vector<float4> probePoints;
+	std::unique_ptr<ConstantBuffer> probeParams;
+	std::unique_ptr<Buffer> probeBuffer;
+	std::array<winrt::com_ptr<ID3D11Buffer>, PROBE_LATENCY> probeStaging;
+	std::array<ProbeFrame, PROBE_LATENCY> probeFrames;
+	uint32_t probeWrite = 0;
+	winrt::com_ptr<ID3D11ComputeShader> probeCS;
+	std::unordered_map<RE::FormID, Footing> held;
+	std::shared_mutex heldLock;
+	std::unordered_map<RE::FormID, Floor> floors;
+	std::atomic<bool> floorQueued{ false };
+	std::atomic<bool> hasFloors{ false };
+};
+
+#pragma warning(pop)

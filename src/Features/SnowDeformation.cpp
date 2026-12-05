@@ -2010,11 +2010,13 @@ void SnowDeformation::UpdateLevel(uint32_t a_index, const RE::NiPoint3& a_positi
 		ID3D11SamplerState* samplers[2] = { linearSampler.get(), fieldSampler.get() };
 		ID3D11ShaderResourceView* snowMap = a_gateSnowCover ? globals::features::snowCover.views[6].get() : nullptr;
 		ID3D11ShaderResourceView* probes = a_skylightingReady ? skylighting.texProbeArray->srv.get() : nullptr;
+		ID3D11ShaderResourceView* landView = a_gateSnowCover ? globals::features::snowCover.ice.GetLandView() : nullptr;
 
 		globals::profiler->BeginPass(fine ? "SnowDeformation::Update" : "SnowDeformation::UpdateCoarse");
 		context->CSSetConstantBuffers(0, 1, constants);
 		context->CSSetConstantBuffers(5, 2, sharedBuffers);
 		context->CSSetSamplers(0, 2, samplers);
+		context->CSSetShaderResources(IceCover::LAND_SLOT, 1, &landView);
 
 		if (entryCount > 0) {
 			tileList->Update(entries.data(), sizeof(TileEntry) * entries.size());
@@ -2058,6 +2060,7 @@ void SnowDeformation::UpdateLevel(uint32_t a_index, const RE::NiPoint3& a_positi
 		ID3D11UnorderedAccessView* nullUAV = nullptr;
 		ID3D11Buffer* nullBuffer = nullptr;
 		context->CSSetShaderResources(0, 8, nullResources);
+		context->CSSetShaderResources(IceCover::LAND_SLOT, 1, nullResources);
 		context->CSSetUnorderedAccessViews(0, 1, &nullUAV, nullptr);
 		context->CSSetConstantBuffers(0, 1, &nullBuffer);
 		context->CSSetConstantBuffers(5, 2, liveBuffers);

@@ -817,6 +817,29 @@ namespace SharedData
 		float ScleraOcclusion;
 	};
 
+	struct IceCoverSettings
+	{
+		uint LakeCount;
+		float Hours;
+		float RefreezeHours;
+		float Opacity;
+
+		int2 Origin;
+		int2 LandOrigin;
+
+		uint LandSize;
+		uint FarIce;
+		float SeaHeight;
+		float pad;
+
+		uint4 ValidBlocks[2];
+
+		float4 LakeBounds[16];
+		float4 LakeHeights[4];
+		float4 LakeShelves[4];
+		float4 LakeLevels[4];
+	};
+
 	cbuffer FeatureData : register(b6)
 	{
 		GrassLightingSettings grassLightingSettings;
@@ -853,6 +876,7 @@ namespace SharedData
 		ViewAtmosphereSettings viewAtmosphereSettings;
 		WaterCustomizationSettings waterCustomizationSettings;
 		EyeShadingSettings eyeShadingSettings;
+		IceCoverSettings iceCoverSettings;
 	};
 
 	Texture2D<float4> DepthTexture : register(t17);

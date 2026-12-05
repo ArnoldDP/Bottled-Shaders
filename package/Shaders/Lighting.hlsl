@@ -387,6 +387,8 @@ static const bool PBRTextures = true;
 static const bool PBRTextures = false;
 #	endif
 
+static const float SnowBuryDepth = 2.0;
+
 SamplerState SampTerrainParallaxSampler : register(s1);
 
 #	if defined(LANDSCAPE)
@@ -1039,6 +1041,8 @@ bool UseSkylightingShadowVisibility()
 #	if defined(SNOW_COVER)
 #		undef SNOW
 #		include "SnowCover/SnowCover.hlsli"
+#		define ICE_COVER_LAND_ONLY
+#		include "IceCover/IceCover.hlsli"
 #	endif
 
 #	if defined(CS_HAIR_SHADING)
@@ -1310,6 +1314,10 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	float mipLevel = 0;
 #	endif  // LANDSCAPE
 	float sh0 = 0;
+	float snowBuried = 0.0;
+#	if defined(LANDSCAPE)
+	snowBuried = saturate((input.WorldPosition.w - 1.0) / SnowBuryDepth);
+#	endif
 
 #	if defined(EMAT)
 #		if defined(LANDSCAPE)
@@ -1523,6 +1531,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		ExtendedMaterials::InitializeTerrainMip(uv, terrainMipLevel, terrainMaxTexDim);
 		terrainShadowMipLevel = min(terrainMipLevel, ExtendedMaterials::TerrainParallaxShadowMaxMipLevel);
 
+		displacementParams[0].HeightScale *= 1.0 - snowBuried;
 		displacementParams[1] = displacementParams[0];
 		displacementParams[2] = displacementParams[0];
 		displacementParams[3] = displacementParams[0];
@@ -2754,10 +2763,11 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		if (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::SnowRooftop)
 			rooftopLift = SnowCover::GetRooftopLift(input.ModelPosition.z, snowSkyVisibility);
 #		endif
+		const float snowWaterHeight = max(waterHeight, IceCover::GetPlacedWater(input.WorldPosition.xy + FrameBuffer::CameraPosAdjust.xy, SampColorSampler) - FrameBuffer::CameraPosAdjust.z);
 #		if defined(TRUE_PBR)
-		snowFactor = SnowCover::ApplySnowPBR(material, snowNormal, snowFactor, disp, adjustedWorldPos, snowOcclusion, input.WorldPosition.z - waterHeight, length(viewPosition.xyz), uv - uvOriginal, rooftopLift);
+		snowFactor = SnowCover::ApplySnowPBR(material, snowNormal, snowFactor, disp, adjustedWorldPos, snowOcclusion, input.WorldPosition.z - snowWaterHeight, length(viewPosition.xyz), uv - uvOriginal, rooftopLift, snowBuried);
 #		else
-		snowFactor = SnowCover::ApplySnow(material, snowNormal, disp, adjustedWorldPos, snowOcclusion, input.WorldPosition.z - waterHeight, length(viewPosition.xyz), uv - uvOriginal, rooftopLift);
+		snowFactor = SnowCover::ApplySnow(material, snowNormal, disp, adjustedWorldPos, snowOcclusion, input.WorldPosition.z - snowWaterHeight, length(viewPosition.xyz), uv - uvOriginal, rooftopLift, snowBuried);
 #		endif
 		if (snowFactor > 0) {
 			// The sd gradient term only stays on terrain; on foliage/statics ddx_fine(snowFactor) is noise and sparkles.
@@ -2773,7 +2783,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #			else
 				float3 snowShadingNormal = normalize(mul(tbn, snowNormal));
 #			endif
-				worldNormal = normalize(lerp(worldNormal, snowShadingNormal, snowFactor * 0.75));
+				worldNormal = normalize(lerp(worldNormal, snowShadingNormal, snowFactor * lerp(0.75, 1.0, snowBuried)));
 			}
 #		endif
 		}
@@ -3555,7 +3565,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 	float3 reflectionDiffuseColor = diffuseColor + directionalAmbientColor;
 
-	float2 screenMotionVector = MotionBlur::GetSSMotionVector(input.WorldPosition, input.PreviousWorldPosition);
+	float2 screenMotionVector = MotionBlur::GetSSMotionVector(float4(input.WorldPosition.xyz, 1.0), input.PreviousWorldPosition);
 
 #	if defined(WETNESS_EFFECTS)
 #		if !(defined(FACEGEN) || defined(FACEGEN_RGB_TINT) || defined(EYE)) || defined(TREE_ANIM)

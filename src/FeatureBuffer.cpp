@@ -92,5 +92,6 @@ std::pair<unsigned char*, size_t> GetFeatureBufferData(bool a_inWorld)
 		globals::features::physicalSky.cbData,
 		globals::features::viewAtmosphere.settings,
 		globals::features::waterCustomization.GetCommonBufferData(),
-		globals::features::eyeShading.GetCommonBufferData());
+		globals::features::eyeShading.GetCommonBufferData(),
+		globals::features::snowCover.ice.GetCommonBufferData());
 }

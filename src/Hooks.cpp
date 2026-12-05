@@ -297,6 +297,12 @@ namespace EffectExtensions
 				globals::features::reverseZ.ClearSkyDepthBias();
 			ExternalEmittance::UpdatePermutation(pass);
 			globals::state->permutationData.EffectRadius = pass->geometry->worldBound.radius;
+			constexpr auto placedEffect = static_cast<uint32_t>(State::ExtraShaderDescriptors::PlacedEffect);
+			globals::state->permutationData.ExtraShaderDescriptor &= ~placedEffect;
+			const auto* reference = pass->geometry->GetUserData();
+			const auto* base = reference ? reference->GetBaseObject() : nullptr;
+			if (base && (base->Is(RE::FormType::MovableStatic) || base->Is(RE::FormType::Static)))
+				globals::state->permutationData.ExtraShaderDescriptor |= placedEffect;
 			if (globals::features::nightEye.loaded)
 				globals::features::nightEye.SetupGeometry(pass);
 		}
