@@ -41,7 +41,7 @@ public:
 	/** @brief User settings. All but Visibility are used only while Effects 11 is not active, mirroring the preset's [RAIN] Enable, MotionStretch, MotionTransparency, RefractionFactor and MotionBluriness. */
 	struct Settings
 	{
-		bool Enable = true;
+		bool Enable = false;
 		float MotionStretch = 2.0f;
 		float MotionTransparency = 0.91f;
 		bool ScreenRefraction = true;

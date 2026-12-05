@@ -43,6 +43,7 @@ public:
 	struct Settings
 	{
 		uint EnableCharacterLighting = true;
+		float CharacterLightingStrength = 1.0f;
 		uint CharacterLightingHumanoidOnly = true;
 		int SSMode = 0;
 		int ScatterMode = kPreAndPostScatter;

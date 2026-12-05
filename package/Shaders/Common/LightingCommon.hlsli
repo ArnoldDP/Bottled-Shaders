@@ -127,4 +127,21 @@ float ShininessToRoughness(float shininess)
 {
 	return pow(abs(2.0 / (shininess + 2.0)), 0.25);
 }
+
+float GetSpecularAAKernel(float3 normalDx, float3 normalDy)
+{
+	const float variance = 0.25 * (dot(normalDx, normalDx) + dot(normalDy, normalDy));
+	return min(2.0 * variance, 0.18);
+}
+
+float FilterSpecularRoughness(float roughness, float kernel)
+{
+	const float alpha = roughness * roughness;
+	return sqrt(sqrt(saturate(alpha * alpha + kernel)));
+}
+
+float FilterSpecularShininess(float shininess, float kernel)
+{
+	return shininess > 0.0 ? max(2.0 / (2.0 / (shininess + 2.0) + kernel) - 2.0, 0.0) : shininess;
+}
 #endif

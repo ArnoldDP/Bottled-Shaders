@@ -19,12 +19,14 @@
 #include "Features/DetailMaps.h"
 #include "Features/Effects11.h"
 #include "Features/ExponentialHeightFog.h"
+#include "Features/EyeShading.h"
 #include "Features/HDRDisplay.h"
 #include "Features/InteriorSun.h"
 #include "Features/LinearLighting.h"
 #include "Features/PerformanceOverlay.h"
 #include "Features/PostProcessing.h"
 #include "Features/PostProcessing/HistogramAutoExposure.h"
+#include "Features/ProceduralNightSky.h"
 #include "Features/RainRefraction.h"
 #include "Features/RemoteControl/NvPerf.h"
 #include "Features/ScreenSpaceShadows.h"
@@ -83,7 +85,8 @@ void State::BeginLightingVariants(RE::BSShader* a_shader, bool a_skipPixelShader
 	detailMaps.InvalidateBindings();
 	const auto liteDescriptor = SIE::ShaderCache::GetLiteLightingDescriptor(modifiedPixelDescriptor);
 	const bool detailEligible = detailMaps.IsEligible(modifiedPixelDescriptor);
-	if (!liteDescriptor && !detailEligible)
+	const bool eyeEligible = globals::features::eyeShading.IsEligible(modifiedPixelDescriptor);
+	if (!liteDescriptor && !detailEligible && !eyeEligible)
 		return;
 
 	lightingVariant.shader = a_shader;
@@ -91,6 +94,7 @@ void State::BeginLightingVariants(RE::BSShader* a_shader, bool a_skipPixelShader
 	lightingVariant.vanillaDescriptor = currentPixelDescriptor;
 	lightingVariant.liteDescriptor = liteDescriptor;
 	lightingVariant.detailEligible = detailEligible;
+	lightingVariant.eyeEligible = eyeEligible;
 }
 
 void State::UpdateLightingVariant(RE::BSRenderPass* a_pass)
@@ -111,7 +115,16 @@ void State::UpdateLightingVariant(RE::BSRenderPass* a_pass)
 		return;
 
 	ID3D11PixelShader* target = variant.full;
-	if (variant.detailEligible && globals::features::detailMaps.BindPass(a_pass)) {
+	if (variant.eyeEligible && EyeShading::IsEyePass(variant.descriptor)) {
+		if (!variant.eyeResolved) {
+			variant.eyeResolved = true;
+			auto* eye = shaderCache->GetPixelShader(*variant.shader, variant.descriptor | static_cast<uint>(SIE::ShaderCache::LightingShaderFlags::EyeShading));
+			variant.eye = eye ? reinterpret_cast<ID3D11PixelShader*>(eye->shader) : nullptr;
+		}
+		if (variant.eye)
+			target = variant.eye;
+	}
+	if (target == variant.full && variant.detailEligible && globals::features::detailMaps.BindPass(a_pass)) {
 		if (!variant.detailResolved) {
 			variant.detailResolved = true;
 			auto* detail = shaderCache->GetPixelShader(*variant.shader, variant.descriptor | static_cast<uint>(SIE::ShaderCache::LightingShaderFlags::DetailMaps));
@@ -142,11 +155,20 @@ void State::UpdateSkyShaderPermutation(RE::BSRenderPass* a_pass)
 	permutationData.ExtraShaderDescriptor &= ~static_cast<uint32_t>(State::ExtraShaderDescriptors::IsMoon);
 	permutationData.ExtraShaderDescriptor &= ~static_cast<uint32_t>(State::ExtraShaderDescriptors::IsSecunda);
 	permutationData.ExtraShaderDescriptor &= ~static_cast<uint32_t>(State::ExtraShaderDescriptors::NoSkyScattering);
+	permutationData.ExtraShaderDescriptor &= ~static_cast<uint32_t>(State::ExtraShaderDescriptors::IsStarField);
+	permutationData.ExtraShaderDescriptor &= ~static_cast<uint32_t>(State::ExtraShaderDescriptors::IsGalaxyLayer);
 
 	if (!a_pass || !a_pass->shaderProperty)
 		return;
 
 	auto* skyProperty = static_cast<const RE::BSSkyShaderProperty*>(a_pass->shaderProperty);
+	if (skyProperty->uiSkyObjectType == RE::BSSkyShaderProperty::SkyObject::SO_STARS && globals::features::proceduralNightSky.loaded) {
+		const auto layer = globals::features::proceduralNightSky.GetStarsLayer(a_pass->geometry);
+		if (layer == ProceduralNightSky::StarsLayer::StarField)
+			permutationData.ExtraShaderDescriptor |= static_cast<uint32_t>(State::ExtraShaderDescriptors::IsStarField);
+		else if (layer == ProceduralNightSky::StarsLayer::Galaxy)
+			permutationData.ExtraShaderDescriptor |= static_cast<uint32_t>(State::ExtraShaderDescriptors::IsGalaxyLayer);
+	}
 	if (skyProperty->uiSkyObjectType == RE::BSSkyShaderProperty::SkyObject::SO_CLOUDS) {
 		constexpr std::uint16_t noSkyScatteringCloudLayer = 28;
 		auto* sky = globals::game::sky;
@@ -386,10 +408,6 @@ void State::Reset()
 {
 	globals::profiler->EndFrame();
 
-	Feature::ForEachLoadedFeature("Reset", [](Feature* feature) { feature->Reset(); });
-	LODBlendRingFix::GetInstance().Update();
-	SunShadowMaskFix::Update();
-
 	// Cache menu open states once per frame to avoid repeated IsMenuOpen calls
 	// (each call constructs a BSFixedString, which is expensive at scale).
 	if (auto ui = globals::game::ui) {
@@ -406,6 +424,10 @@ void State::Reset()
 		isMapMenuOpen = false;
 		isStatsMenuOpen = false;
 	}
+
+	Feature::ForEachLoadedFeature("Reset", [](Feature* feature) { feature->Reset(); });
+	LODBlendRingFix::GetInstance().Update();
+	SunShadowMaskFix::Update();
 
 	lastModifiedPixelDescriptor = 0;
 	lastModifiedVertexDescriptor = 0;
@@ -558,6 +580,43 @@ namespace
 		}
 		return diff;
 	}
+
+	struct RenamedFeature
+	{
+		std::string_view oldName;
+		std::string_view newName;
+		std::string_view oldShortName;
+		std::string_view newShortName;
+	};
+
+	constexpr RenamedFeature kRenamedFeatures[] = {
+		{ "Footstep Particles", "Particle Simulation", "FootstepParticles", "ParticleSim" },
+	};
+
+	/** @brief Moves a renamed feature's saved settings and its Disable at Boot entry to the new names, keeping anything already saved under them. */
+	void MigrateRenamedFeatures(json& a_userSettings)
+	{
+		for (const auto& rename : kRenamedFeatures) {
+			const std::string oldName(rename.oldName);
+			const std::string newName(rename.newName);
+			if (const auto found = a_userSettings.find(oldName); found != a_userSettings.end()) {
+				if (!a_userSettings.contains(newName))
+					a_userSettings[newName] = *found;
+				a_userSettings.erase(oldName);
+				logger::info("Migrated settings of renamed feature '{}' to '{}'", oldName, newName);
+			}
+			const auto boot = a_userSettings.find("Disable at Boot");
+			if (boot == a_userSettings.end() || !boot->is_object())
+				continue;
+			const std::string oldShort(rename.oldShortName);
+			const std::string newShort(rename.newShortName);
+			if (const auto found = boot->find(oldShort); found != boot->end()) {
+				if (!boot->contains(newShort))
+					(*boot)[newShort] = *found;
+				boot->erase(oldShort);
+			}
+		}
+	}
 }
 
 void State::Load(bool a_allowReload)
@@ -597,6 +656,10 @@ void State::Load(bool a_allowReload)
 	} else {
 		logger::info("No usable user config at: {}", userConfigFilePath.string());
 	}
+	MigrateRenamedFeatures(userSettings);
+
+	// Before the layering below, so a newly applied default pack's Baseline and boot toggles take effect this launch.
+	const auto defaultPackBootToggles = UnifiedPresetCatalog::GetSingleton().ApplyDefaultPackIfNew();
 
 	// Step 3: Layer each feature's settings; the user's edits win over Baseline packs
 	BaselineManager::GetSingleton()->DiscoverFiles();
@@ -643,6 +706,8 @@ void State::Load(bool a_allowReload)
 		}
 
 		json& disabledFeaturesJson = settings["Disable at Boot"];
+		if (defaultPackBootToggles)
+			disabledFeaturesJson.update(*defaultPackBootToggles);
 		logger::info("Loading 'Disable at Boot' settings");
 
 		// Load runs again on config switches; stale entries would otherwise outlive the config that set them.
@@ -692,6 +757,9 @@ void State::Load(bool a_allowReload)
 
 		if (settings["Version"].is_string() && settings["Version"].get<std::string>() != Plugin::VERSION.string()) {
 			logger::info("Found older config for version {}; upgrading to {}", (std::string)settings["Version"], Plugin::VERSION.string());
+			Save();
+		} else if (defaultPackBootToggles) {
+			// Unsaved, the pack's boot toggles would fall back to the feature defaults next launch.
 			Save();
 		}
 
@@ -752,6 +820,7 @@ void State::SaveCoreToJson(json& settings)
 	general["Enable Async"] = shaderCache->IsAsync();
 	general["Show Background Compile Overlay"] = shaderCache->IsShowBackgroundOverlay();
 	general["Language"] = I18n::GetSingleton()->GetCurrentLocale();
+	general["Fire Color Preservation"] = fireColorPreservation;
 	PostProcessingMode::Save(general);
 
 	settings["General"] = general;
@@ -795,16 +864,21 @@ json State::CaptureCoreSettings()
 
 void State::MarkSettingsSaved()
 {
-	settingsChanged = false;
+	changedFeatures.clear();
 	coreSettingsChanged = false;
 	savedCore = CaptureCoreSettings();
 	globals::menu->ClearUnsavedChanges();
 }
 
+void State::MarkSettingsChanged(Feature* feature)
+{
+	changedFeatures.insert(feature->GetName());
+}
+
 void State::CheckFeatureSettingsChanged(Feature* feature)
 {
 	InvalidateEditsUnderBaselines(feature);
-	if (settingsChanged || !feature->loaded || !feature->UsesMainSettings())
+	if (!feature->loaded || !feature->UsesMainSettings())
 		return;
 	const auto name = feature->GetName();
 	const auto base = featureBases.find(name);
@@ -815,8 +889,10 @@ void State::CheckFeatureSettingsChanged(Feature* feature)
 	SceneSettingsManager::SceneLayerGuard sceneLayerGuard;
 	json current;
 	feature->SaveSettings(current);
-	if (!DiffFromBase(current, saved).empty())
-		settingsChanged = true;
+	if (DiffFromBase(current, saved).empty())
+		changedFeatures.erase(name);
+	else
+		changedFeatures.insert(name);
 }
 
 void State::CheckCoreSettingsChanged()
@@ -910,6 +986,10 @@ void State::LoadFromJson(nlohmann::json& settings)
 		PostProcessingMode::Load(general);
 
 		// Load i18n locale preference
+		if (general.contains("Fire Color Preservation") && general["Fire Color Preservation"].is_number()) {
+			const float value = general["Fire Color Preservation"].get<float>();
+			fireColorPreservation = std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.75f;
+		}
 		if (general.contains("Language") && general["Language"].is_string()) {
 			auto locale = general["Language"].get<std::string>();
 			auto* i18n = I18n::GetSingleton();
@@ -962,9 +1042,10 @@ void State::Save()
 
 	// Serialize fully before touching the file: a throwing feature must not truncate the config.
 	json settings;
+	std::unordered_map<std::string, json> savedEdits;
 	try {
 		SaveToJson(settings);
-		KeepOnlyUserEdits(settings);
+		savedEdits = KeepOnlyUserEdits(settings);
 		// The catalog writes its own section whenever it changes; this keeps it from being dropped here.
 		const auto& catalog = UnifiedPresetCatalog::GetSingleton();
 		settings[UnifiedPresetCatalog::kUserSettingsKey] = catalog.SerializeActiveState();
@@ -975,6 +1056,7 @@ void State::Save()
 
 	if (Util::FileHelpers::WriteJsonAtomically(configPath, settings, 1, "config")) {
 		logger::info("Saving settings to {}", configPath);
+		userFeatureEdits = std::move(savedEdits);
 		MarkSettingsSaved();
 		globals::features::upscaling.WriteGameIniSettings();
 	}
@@ -1011,8 +1093,9 @@ json State::DiffFromFeatureBase(const std::string& featureName, const json& curr
 	return DiffFromBase(current, base ? *base : empty);
 }
 
-void State::KeepOnlyUserEdits(json& settings)
+std::unordered_map<std::string, json> State::KeepOnlyUserEdits(json& settings) const
 {
+	auto edits = userFeatureEdits;
 	for (auto* feature : Feature::GetFeatureList()) {
 		if (!feature->UsesMainSettings())
 			continue;
@@ -1020,14 +1103,15 @@ void State::KeepOnlyUserEdits(json& settings)
 		// A feature that never loaded holds defaults, not the user's values, so its stored edits carry over.
 		if (feature->loaded) {
 			const auto current = settings.find(name);
-			userFeatureEdits[name] = current == settings.end() ? json::object() : DiffFromFeatureBase(name, *current);
+			edits[name] = current == settings.end() ? json::object() : DiffFromFeatureBase(name, *current);
 		}
-		const auto edits = userFeatureEdits.find(name);
-		if (edits == userFeatureEdits.end() || edits->second.empty())
+		const auto found = edits.find(name);
+		if (found == edits.end() || found->second.empty())
 			settings.erase(name);
 		else
-			settings[name] = edits->second;
+			settings[name] = found->second;
 	}
+	return edits;
 }
 
 void State::ReapplySettingsLayers()
@@ -1085,9 +1169,10 @@ void State::DropEditsUnder(Feature* feature, const json& packData)
 void State::ClearEditsUnderPack(const std::string& packId)
 {
 	SceneSettingsManager::SceneLayerGuard sceneLayerGuard;
-	for (auto* feature : FindEditsUnderPack(packId))
+	for (auto* feature : FindEditsUnderPack(packId)) {
 		DropEditsUnder(feature, GetPackFeatureData(packId, feature->GetShortName()));
-	MarkSettingsChanged();
+		CheckFeatureSettingsChanged(feature);
+	}
 	InvalidateEditsUnderBaselines();
 }
 
@@ -1175,27 +1260,25 @@ void State::ClearFeatureEditsUnderBaselines(Feature* feature)
 		SceneSettingsManager::SceneLayerGuard sceneLayerGuard;
 		DropEditsUnder(feature, GetPackFeatureData({}, feature->GetShortName()));
 	}
-	MarkSettingsChanged();
-	InvalidateEditsUnderBaselines(feature);
+	CheckFeatureSettingsChanged(feature);
 }
 
 void State::RestoreFeatureLayers(Feature* feature)
 {
-	MarkSettingsChanged();
-	InvalidateEditsUnderBaselines(feature);
 	SceneSettingsManager::SceneLayerGuard sceneLayerGuard;
 	// Defaults first, so settings a partial base leaves out still reset.
 	feature->RestoreDefaultSettings();
 	const auto base = featureBases.find(feature->GetName());
-	if (base == featureBases.end() || base->second.empty())
-		return;
-	json values = base->second;
-	try {
-		feature->LoadSettings(values);
-	} catch (const std::exception& e) {
-		logger::warn("Could not restore {} to its Baseline values, using defaults: {}", feature->GetName(), e.what());
-		feature->RestoreDefaultSettings();
+	if (base != featureBases.end() && !base->second.empty()) {
+		json values = base->second;
+		try {
+			feature->LoadSettings(values);
+		} catch (const std::exception& e) {
+			logger::warn("Could not restore {} to its Baseline values, using defaults: {}", feature->GetName(), e.what());
+			feature->RestoreDefaultSettings();
+		}
 	}
+	CheckFeatureSettingsChanged(feature);
 }
 
 void State::SetLogLevel(spdlog::level::level_enum a_level)
@@ -1412,11 +1495,11 @@ void State::ModifyShaderLookup(const RE::BSShader& a_shader, uint& a_vertexDescr
 									   (uint32_t)SIE::ShaderCache::LightingShaderFlags::BaseObjectIsSnow);
 
 				{
-					uint32_t technique = 0x3F & (a_pixelDescriptor >> 24);
-					if (technique != (uint32_t)SIE::ShaderCache::LightingShaderTechniques::LODLand &&
-						technique != (uint32_t)SIE::ShaderCache::LightingShaderTechniques::LODLandNoise &&
-						technique != (uint32_t)SIE::ShaderCache::LightingShaderTechniques::LODObjects &&
-						technique != (uint32_t)SIE::ShaderCache::LightingShaderTechniques::LODObjectHD)
+					const auto technique = SIE::ShaderCache::GetLightingTechnique(a_pixelDescriptor);
+					if (technique != SIE::ShaderCache::LightingShaderTechniques::LODLand &&
+						technique != SIE::ShaderCache::LightingShaderTechniques::LODLandNoise &&
+						technique != SIE::ShaderCache::LightingShaderTechniques::LODObjects &&
+						technique != SIE::ShaderCache::LightingShaderTechniques::LODObjectHD)
 						a_pixelDescriptor &= ~((uint32_t)SIE::ShaderCache::LightingShaderFlags::Specular |
 											   (uint32_t)SIE::ShaderCache::LightingShaderFlags::SoftLighting |
 											   (uint32_t)SIE::ShaderCache::LightingShaderFlags::RimLighting |
@@ -1425,10 +1508,10 @@ void State::ModifyShaderLookup(const RE::BSShader& a_shader, uint& a_vertexDescr
 					if (globals::features::snowCover.loaded &&
 						(a_pixelDescriptor & (uint32_t)SIE::ShaderCache::LightingShaderFlags::TruePbr) &&
 						!(a_pixelDescriptor & (uint32_t)SIE::ShaderCache::LightingShaderFlags::Skinned) &&
-						technique != (uint32_t)SIE::ShaderCache::LightingShaderTechniques::Facegen &&
-						technique != (uint32_t)SIE::ShaderCache::LightingShaderTechniques::FacegenRGBTint &&
-						technique != (uint32_t)SIE::ShaderCache::LightingShaderTechniques::Hair &&
-						technique != (uint32_t)SIE::ShaderCache::LightingShaderTechniques::Eye)
+						technique != SIE::ShaderCache::LightingShaderTechniques::Facegen &&
+						technique != SIE::ShaderCache::LightingShaderTechniques::FacegenRGBTint &&
+						technique != SIE::ShaderCache::LightingShaderTechniques::Hair &&
+						technique != SIE::ShaderCache::LightingShaderTechniques::Eye)
 						a_pixelDescriptor &= ~(uint32_t)SIE::ShaderCache::LightingShaderFlags::AnisoLighting;
 				}
 
@@ -1443,21 +1526,21 @@ void State::ModifyShaderLookup(const RE::BSShader& a_shader, uint& a_vertexDescr
 					a_pixelDescriptor |= (uint32_t)SIE::ShaderCache::LightingShaderFlags::Deferred;
 
 				{
-					uint32_t technique = 0x3F & (a_vertexDescriptor >> 24);
-					if (technique == (uint32_t)SIE::ShaderCache::LightingShaderTechniques::Glowmap ||
-						technique == (uint32_t)SIE::ShaderCache::LightingShaderTechniques::Parallax ||
-						technique == (uint32_t)SIE::ShaderCache::LightingShaderTechniques::Facegen ||
-						technique == (uint32_t)SIE::ShaderCache::LightingShaderTechniques::FacegenRGBTint ||
-						technique == (uint32_t)SIE::ShaderCache::LightingShaderTechniques::LODObjects ||
-						technique == (uint32_t)SIE::ShaderCache::LightingShaderTechniques::LODObjectHD ||
-						technique == (uint32_t)SIE::ShaderCache::LightingShaderTechniques::MultiIndexSparkle ||
-						technique == (uint32_t)SIE::ShaderCache::LightingShaderTechniques::Hair)
+					const auto technique = SIE::ShaderCache::GetLightingTechnique(a_vertexDescriptor);
+					if (technique == SIE::ShaderCache::LightingShaderTechniques::Glowmap ||
+						technique == SIE::ShaderCache::LightingShaderTechniques::Parallax ||
+						technique == SIE::ShaderCache::LightingShaderTechniques::Facegen ||
+						technique == SIE::ShaderCache::LightingShaderTechniques::FacegenRGBTint ||
+						technique == SIE::ShaderCache::LightingShaderTechniques::LODObjects ||
+						technique == SIE::ShaderCache::LightingShaderTechniques::LODObjectHD ||
+						technique == SIE::ShaderCache::LightingShaderTechniques::MultiIndexSparkle ||
+						technique == SIE::ShaderCache::LightingShaderTechniques::Hair)
 						a_vertexDescriptor &= ~(0x3F << 24);
 				}
 
 				{
-					uint32_t technique = 0x3F & (a_pixelDescriptor >> 24);
-					if (technique == (uint32_t)SIE::ShaderCache::LightingShaderTechniques::Glowmap)
+					const auto technique = SIE::ShaderCache::GetLightingTechnique(a_pixelDescriptor);
+					if (technique == SIE::ShaderCache::LightingShaderTechniques::Glowmap)
 						a_pixelDescriptor &= ~(0x3F << 24);
 				}
 			}

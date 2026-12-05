@@ -9,15 +9,5 @@ cbuffer AutoExposureCB : register(b1)
 	float PurkinjeStrength;
 	float ExposureTarget;
 
-	float BrightSceneKneeLogLum;
-	float BrightSceneCompression;
-
-	float2 GBufferScale;
-	float BrightSurfaceCompensation;
-	float SkyMeteringWeight;
-
-	float AdaptationStrength;
-	float BaselineLerp;
-	float BrightSurfaceReference;
-	float AutoExposurePadding;
+	float2 pad;
 };

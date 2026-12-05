@@ -30,7 +30,7 @@ cbuffer HiZParams : register(b0)
 	float4 overlaySettings;
 	float4 overlayColorToggles;
 	float3 CameraWorldPos;
-	float MotionMargin;
+	float Pad0;
 	float2 BufferDim;
 	float2 GuardBand;
 };
@@ -234,7 +234,6 @@ uint ResolveResult(TestEntry entry, out float2 uvMin, out float2 uvMax, out floa
 	float radius = entry.Bounds.w;
 	if (radius <= 0.0)
 		return RESULT_INVALID;
-	radius += MotionMargin;
 
 	float3 centerVS = mul(FrameBuffer::CameraView, float4(entry.Bounds.xyz - CameraWorldPos, 1)).xyz;
 	distance = length(centerVS);

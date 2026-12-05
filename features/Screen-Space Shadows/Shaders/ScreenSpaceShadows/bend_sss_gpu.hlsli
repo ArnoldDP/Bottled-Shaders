@@ -142,7 +142,7 @@ void WriteScreenSpaceShadow(struct DispatchParameters inParameters, int3 inGroup
 
 // Gets the start pixel coordinates for the pixels in the wavefront
 // Also returns the delta to get to the next pixel after WAVE_COUNT pixels along the ray
-static void ComputeWavefrontExtents(DispatchParameters inParameters, int3 inGroupID, uint inGroupThreadID, out half2 outDeltaXY, out half2 outPixelXY, out half outPixelDistance, out bool outMajorAxisX)
+static void ComputeWavefrontExtents(DispatchParameters inParameters, int3 inGroupID, uint inGroupThreadID, out half2 outDeltaXY, out half2 outPixelXY, out half outPixelDistance, out bool outMajorAxisX, out int2 outOwnedTexel, out bool outOwnsTexel)
 {
 	int2 xy = inGroupID.yz * WAVE_SIZE + inParameters.WaveOffset.xy;
 
@@ -187,10 +187,45 @@ static void ComputeWavefrontExtents(DispatchParameters inParameters, int3 inGrou
 	half2 pixel_xy = lerp(start_xy, end_xy, thread_step / (half)WAVE_SIZE);
 	half pixel_distance = major_axis_start - thread_step + ma_light_frac;
 
+	// Each texel's nearest ray owns it; overlapping group writes are unordered
+	int ray_minor = x_axis_major ? xy.y : xy.x;
+	int ray_major = x_axis_major ? xy.x : xy.y;
+	int row = ray_major - sign(ray_major) * (int)thread_step;
+	half minor_light_frac = x_axis_major ? light_xy_fraction.y : light_xy_fraction.x;
+	half convergence = thread_step / pixel_distance;
+	int nearest = ray_minor + (int)floor((minor_light_frac - ray_minor) * thread_step / (major_axis_start + ma_light_frac) + 0.5);
+
+	outOwnedTexel = 0;
+	outOwnsTexel = false;
+	[unroll] for (int candidate = -1; candidate <= 1; candidate++)
+	{
+		int minor = nearest + candidate;
+		int owner = minor + (int)floor((minor - minor_light_frac) * convergence + 0.5);
+		// The diagonal ray ends its edge, so it also owns texels up to the diagonal
+		if (abs(xy.x) == abs(xy.y))
+			owner = ray_minor > 0 ? min(owner, ray_minor) : max(owner, ray_minor);
+		// Texels past the diagonal belong to the other axis, as in x_axis_major
+		int2 offset = x_axis_major ? int2(row, minor) : int2(minor, row);
+		if (owner == ray_minor && (abs(offset.x) > abs(offset.y)) == x_axis_major) {
+			outOwnedTexel = (int2)floor(inParameters.LightCoordinate.xy) + offset;
+			outOwnsTexel = true;
+		}
+	}
+
 	outPixelXY = pixel_xy;
 	outPixelDistance = pixel_distance;
 	outDeltaXY = xy_delta;
 	outMajorAxisX = x_axis_major;
+}
+
+// Reads past the DRS render area are off-screen, like reads past the texture
+static half SampleDepth(DispatchParameters inParameters, half2 inTexelXY)
+{
+#if USE_HALF_PIXEL_OFFSET
+	inTexelXY += 0.5;
+#endif
+	half2 coord = inTexelXY * inParameters.InvDepthTextureSize * inParameters.DynamicRes;
+	return all(coord < inParameters.DynamicRes) ? inParameters.DepthTexture.SampleLevel(inParameters.PointBorderSampler, coord, 0) : inParameters.FarDepthValue;
 }
 
 // Number of bilinear sample reads performed per-thread
@@ -210,27 +245,27 @@ void WriteScreenSpaceShadow(DispatchParameters inParameters, int3 inGroupID, int
 	half2 pixel_xy;
 	half pixel_distance;
 	bool x_axis_major;  // major axis is x axis? abs(xy_delta.x) > abs(xy_delta.y).
+	int2 owned_texel;
+	bool owns_texel;
 
-	ComputeWavefrontExtents(inParameters, (int3)inGroupID, inGroupThreadID.x, xy_delta, pixel_xy, pixel_distance, x_axis_major);
+	ComputeWavefrontExtents(inParameters, (int3)inGroupID, inGroupThreadID.x, xy_delta, pixel_xy, pixel_distance, x_axis_major, owned_texel, owns_texel);
 
 	// Read in the depth values
-	half sampling_depth[READ_COUNT];
 	half shadowing_depth[READ_COUNT];
-	half depth_thickness_scale[READ_COUNT];
 	half sample_distance[READ_COUNT];
+	bool thin_occluder[READ_COUNT];
 
 	const half direction = -inParameters.LightCoordinate.w;
 	const half z_sign = inParameters.NearDepthValue > inParameters.FarDepthValue ? -1 : +1;
+	const half thin_radius = max(2.0, round(1.0 / (360.0 * inParameters.InvDepthTextureSize.y)));
+	static const half kThinOccluderThreshold = 0.25h;
+	static const half kThinOccluderFade = 0.75h;
 
 	int i;
 	bool is_edge = false;
 	bool skip_pixel = false;
 
-#if defined(RIGHT)
-	pixel_xy.x += 1.0 / inParameters.InvDepthTextureSize.x;
-#endif
-
-	half2 write_xy = floor(pixel_xy);
+	static const half kDepthThicknessFloor = 1e-4h;  // Prevents division by zero in depth_scale when depth is at the far clip plane
 
 	[unroll] for (i = 0; i < READ_COUNT; i++)
 	{
@@ -246,37 +281,33 @@ void WriteScreenSpaceShadow(DispatchParameters inParameters, int3 inGroupID, int
 		half2 depths;
 		half bilinear = frac(minor_axis) - 0.5;
 
-#if USE_HALF_PIXEL_OFFSET
-		read_xy += 0.5;
-#endif
-
 		half bias = bilinear > 0 ? 1 : -1;
 		half2 offset_xy = half2(x_axis_major ? 0 : bias, x_axis_major ? bias : 0);
 
 		// HLSL enforces that a pixel offset is a compile-time constant, which isn't strictly required (and can sometimes be a bit faster)
 		// So this fallback will use a manual uv offset instead
 		// Apply DynamicRes after offset_xy addition so the bilinear neighbour samples exactly 1 texel away.
-		half2 coord = read_xy * inParameters.InvDepthTextureSize * inParameters.DynamicRes;
-		half2 coord_with_offset = (read_xy + offset_xy) * inParameters.InvDepthTextureSize * inParameters.DynamicRes;
-
-		// Under dynamic resolution the render area is the texture's top-left, and the border sampler
-		// only covers reads past the texture: reads past the render area are off-screen too.
-		depths.x = all(coord < inParameters.DynamicRes) ? inParameters.DepthTexture.SampleLevel(inParameters.PointBorderSampler, coord, 0) : inParameters.FarDepthValue;
-		depths.y = all(coord_with_offset < inParameters.DynamicRes) ? inParameters.DepthTexture.SampleLevel(inParameters.PointBorderSampler, coord_with_offset, 0) : inParameters.FarDepthValue;
+		depths.x = SampleDepth(inParameters, read_xy);
+		depths.y = SampleDepth(inParameters, read_xy + offset_xy);
 
 		// Depth thresholds (bilinear/shadow thickness) are based on a fractional ratio of the difference between sampled depth and the far clip depth
-		static const half kDepthThicknessFloor = 1e-4h;  // Prevents division by zero in depth_scale when depth is at the far clip plane
-		depth_thickness_scale[i] = max(abs(inParameters.FarDepthValue - depths.x), kDepthThicknessFloor);
+		half depth_thickness_scale = max(abs(inParameters.FarDepthValue - depths.x), kDepthThicknessFloor);
+
+		half4 thin_depths;
+		[unroll] for (int n = 0; n < 4; n++)
+		{
+			half2 thin_offset = half2(n < 2 ? thin_radius : 0, n < 2 ? 0 : thin_radius) * ((n & 1) ? -1 : 1);
+			thin_depths[n] = SampleDepth(inParameters, read_xy + thin_offset);
+		}
+		half4 thin_delta = (depths.x - thin_depths) * -z_sign;
+		thin_occluder[i] = max(min(thin_delta.x, thin_delta.y), min(thin_delta.z, thin_delta.w)) > depth_thickness_scale * inParameters.BilinearThreshold * kThinOccluderThreshold;
 
 		// If depth variance is more than a specific threshold, then just use point filtering
-		bool use_point_filter = abs(depths.x - depths.y) > depth_thickness_scale[i] * inParameters.BilinearThreshold;
+		bool use_point_filter = abs(depths.x - depths.y) > depth_thickness_scale * inParameters.BilinearThreshold;
 
 		// Store for debug output when inParameters.DebugOutputEdgeMask is true
 		if (i == 0)
 			is_edge = use_point_filter;
-
-		// The pixel starts sampling at this depth
-		sampling_depth[i] = depths.x;
 
 		half edge_depth = inParameters.IgnoreEdgePixels ? edge_skip : depths.x;
 		// Any sample in this wavefront is possibly interpolated towards the bilinear sample
@@ -307,16 +338,23 @@ void WriteScreenSpaceShadow(DispatchParameters inParameters, int3 inGroupID, int
 
 		// Store the depth values in groupshared
 		int idx = (i * WAVE_SIZE) + inGroupThreadID.x;
-		DepthData[idx] = stored_depth;
+		DepthData[idx] = asfloat((asuint((float)stored_depth) & ~1u) | (thin_occluder[i] ? 1u : 0u));
 	}
 
 	// Sync wavefronts now groupshared DepthData is written
 	GroupMemoryBarrierWithGroupSync();
 
-	half start_depth = sampling_depth[0];
+	// Duplicate rays own no texel; the owner shades its texel from that texel's depth
+	if (!owns_texel)
+		return;
+
+	half start_depth = SampleDepth(inParameters, owned_texel);
 
 	if (start_depth == 0.0 || start_depth == 1.0)
 		return;
+
+	half depth_thickness_scale = max(abs(inParameters.FarDepthValue - start_depth), kDepthThicknessFloor);
+	half receiver_depth = start_depth;
 
 	// lerp away from far depth by a tiny fraction?
 	if (inParameters.UsePrecisionOffset)
@@ -335,9 +373,9 @@ void WriteScreenSpaceShadow(DispatchParameters inParameters, int3 inGroupID, int
 	// All values in the LDS sample list are scaled by 1.0 / sample_distance, such that all light directions become parallel.
 	// The multiply by sample_distance[0] here is to compensate for the projection divide in the data.
 	// The 1.0 / inParameters.SurfaceThickness is to adjust user selected thickness. So a 0.5% thickness will scale depth values from [0,1] to [0,200]. The shadow window is always 1 wide.
-	// 1.0 / depth_thickness_scale[0] is because SurfaceThickness is percentage of remaining depth between the sample and the far clip - not a percentage of the full depth range.
+	// 1.0 / depth_thickness_scale is because SurfaceThickness is percentage of remaining depth between the sample and the far clip - not a percentage of the full depth range.
 	// The min() function is to make sure the window is a minimum width when very close to the light. The +direction term will bias the result so the pixel at the very center of the light is either fully lit or shadowed
-	half depth_scale = min(sample_distance[0] + direction, 1.0 / inParameters.SurfaceThickness) * sample_distance[0] / depth_thickness_scale[0];
+	half depth_scale = min(sample_distance[0] + direction, 1.0 / inParameters.SurfaceThickness) * sample_distance[0] / depth_thickness_scale;
 
 	// The regular offset moves the receiver toward the light-facing side of its
 	// depth window. Reversing it gives back-facing/transmissive receivers a ray
@@ -351,17 +389,18 @@ void WriteScreenSpaceShadow(DispatchParameters inParameters, int3 inGroupID, int
 	float ray_pixels = 1e10;
 	if (inParameters.MaxRayLength > 0) {
 #ifdef REVERSE_Z
-		float view_z = inParameters.CameraData.w / (inParameters.CameraData.y + sampling_depth[0] * inParameters.CameraData.z);
+		float view_z = inParameters.CameraData.w / (inParameters.CameraData.y + receiver_depth * inParameters.CameraData.z);
 #else
-		float view_z = inParameters.CameraData.w / (inParameters.CameraData.x - sampling_depth[0] * inParameters.CameraData.z);
+		float view_z = inParameters.CameraData.w / (inParameters.CameraData.x - receiver_depth * inParameters.CameraData.z);
 #endif
-		float2 ray_ndc = float2(1, -1) * ((write_xy + 0.5) * inParameters.InvDepthTextureSize * 2 - 1);
+		float2 ray_ndc = float2(1, -1) * (((float2)owned_texel + 0.5) * inParameters.InvDepthTextureSize * 2 - 1);
 		float3 ray_end = float3(ray_ndc * view_z + inParameters.MaxRayLength * inParameters.LightProjection.xy, view_z + inParameters.MaxRayLength * inParameters.LightProjection.w);
 		if (ray_end.z > 0) {
 			float2 ray_delta = (ray_end.xy / ray_end.z - ray_ndc) * 0.5 / inParameters.InvDepthTextureSize;
 			ray_pixels = max(abs(ray_delta.x), abs(ray_delta.y));
 		}
 	}
+	ray_pixels = min(ray_pixels, float(SAMPLE_COUNT));
 	float fade_start = ray_pixels * 0.75;
 	float fade_rcp = 1.0 / max(ray_pixels * 0.25, 1e-3);
 
@@ -377,8 +416,9 @@ void WriteScreenSpaceShadow(DispatchParameters inParameters, int3 inGroupID, int
 	{
 		[unroll] for (int j = 0; j < 4; j++)
 		{
-			half shadow_depth = DepthData[sample_index + i + j] * depth_scale;
-			half ray_fade = saturate((float(i + j + 1) - fade_start) * fade_rcp);
+			float sample_depth = DepthData[sample_index + i + j];
+			half shadow_depth = sample_depth * depth_scale;
+			half ray_fade = saturate((float(i + j + 1) - fade_start) * fade_rcp) + float(asuint(sample_depth) & 1u) * kThinOccluderFade;
 			half front_depth_delta = abs(front_start_depth - shadow_depth) + ray_fade;
 			half back_depth_delta = abs(back_start_depth - shadow_depth) + ray_fade;
 
@@ -403,5 +443,5 @@ void WriteScreenSpaceShadow(DispatchParameters inParameters, int3 inGroupID, int
 
 	// Asking the GPU to write scattered two-channel pixels isn't great,
 	// But thankfully the latency is hidden by all the work we're doing...
-	inParameters.OutputTexture[(int2)write_xy] = result;
+	inParameters.OutputTexture[owned_texel] = result;
 }

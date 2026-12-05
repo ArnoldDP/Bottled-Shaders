@@ -98,6 +98,7 @@ public:
 		bool EnableSH = true;
 		// performance/quality
 		uint NumSteps = 8u;
+		uint SliceCount = 1u;
 		bool HalfRes = true;
 		bool QuarterRes = false;
 		// visual

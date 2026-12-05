@@ -55,7 +55,7 @@ PS_OUTPUT main(PS_INPUT input)
 		if (FrameBuffer::IsReverseProjection())
 			sceneDepth = 1.0 - sceneDepth;
 #	endif
-		visibleSamples += sceneDepth >= light.z;
+		visibleSamples += FrameBuffer::IsOutsideFrame(sampleUV) || sceneDepth >= light.z;
 	}
 	psout.Visibility = FlareOcclusion::GetVisibility(visibleSamples);
 	return psout;

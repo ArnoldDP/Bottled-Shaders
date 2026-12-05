@@ -6,9 +6,12 @@
 #include "Utils/FileSystem.h"
 #include <DDSTextureLoader.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string.h>
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
@@ -25,6 +28,129 @@ void copyString(const std::string& input, char* dst, size_t dst_size)
 {
 	strncpy(dst, input.c_str(), dst_size - 1);
 	dst[dst_size - 1] = '\0';
+}
+
+namespace
+{
+	struct ExternalSnowCover
+	{
+		bool active = false;
+		float2 mapScale;
+		float2 mapOffset;
+		float mapZscale = 0.0f;
+		float heightOffset = 0.0f;
+		float seasonalAltitude = 0.0f;
+		float blendSmoothness = 1.0f;
+		float weather = 0.0f;
+		float minAngle = 0.0f;
+		float maxAngle = 1.0f;
+		std::shared_ptr<const SnowCover::SnowMapLevel> map;
+	};
+
+	std::mutex externalLock;
+	std::shared_ptr<const ExternalSnowCover> externalSnapshot;
+	std::shared_ptr<const SnowCover::SnowMapLevel> externalMap;
+	std::array<uint64_t, 9> externalKey{};
+	uint32_t externalRevision = 1;
+
+	void PublishExternalSnowCover(bool a_loaded, const SnowCover::PerFrame& a_frame)
+	{
+		auto snapshot = std::make_shared<ExternalSnowCover>();
+		const auto& world = a_frame.wsettings;
+		snapshot->active = a_loaded && world.EnableSnowCover != 0;
+		snapshot->mapScale = world.mapScale;
+		snapshot->mapOffset = world.mapOffset;
+		snapshot->mapZscale = world.mapZscale;
+		snapshot->heightOffset = a_frame.settings.SnowHeightOffset;
+		snapshot->seasonalAltitude = a_frame.SeasonalAltitude;
+		snapshot->blendSmoothness = world.BlendSmoothness;
+		const float timeSnowing = a_frame.TimeSnowing;
+		snapshot->weather = timeSnowing * timeSnowing * timeSnowing * std::max(500.0f, a_frame.SnowingDensity) / 500.0f;
+		snapshot->minAngle = world.MinAngle;
+		snapshot->maxAngle = world.MaxAngle;
+		snapshot->map = externalMap;
+
+		const auto quantize = [](float a_value, float a_step) { return static_cast<uint64_t>(std::llround(a_value / a_step)); };
+		const std::array<uint64_t, 9> key = {
+			snapshot->active ? 1u : 0u,
+			reinterpret_cast<std::uintptr_t>(snapshot->map.get()),
+			quantize(std::clamp(snapshot->weather, -1.0f, 1.0f), 1.0f / 16.0f),
+			quantize(snapshot->seasonalAltitude, 64.0f),
+			quantize(snapshot->heightOffset, 16.0f),
+			quantize(snapshot->mapZscale, 1.0f),
+			quantize(snapshot->blendSmoothness, 1.0f),
+			quantize(snapshot->minAngle, 0.01f),
+			quantize(snapshot->maxAngle, 0.01f)
+		};
+
+		std::scoped_lock lock(externalLock);
+		if (key != externalKey) {
+			externalKey = key;
+			if (++externalRevision == 0)
+				externalRevision = 1;
+		}
+		externalSnapshot = std::move(snapshot);
+	}
+
+	float SampleExternalSnowCover(const ExternalSnowCover& a_snapshot, float a_x, float a_y, float a_landZ, float a_normalZ, float a_waterZ)
+	{
+		float map = 0.5f;
+		if (const auto* level = a_snapshot.map.get(); level && level->width > 0 && level->height > 0) {
+			const float u = std::clamp(a_x * a_snapshot.mapScale.x + a_snapshot.mapOffset.x, 0.0f, 1.0f) * static_cast<float>(level->width) - 0.5f;
+			const float v = std::clamp(a_y * a_snapshot.mapScale.y + a_snapshot.mapOffset.y, 0.0f, 1.0f) * static_cast<float>(level->height) - 0.5f;
+			const float u0f = std::floor(u);
+			const float v0f = std::floor(v);
+			const float fx = u - u0f;
+			const float fy = v - v0f;
+			const auto clampIndex = [](float a_value, uint32_t a_size) {
+				return static_cast<size_t>(std::clamp(static_cast<int64_t>(a_value), int64_t{ 0 }, static_cast<int64_t>(a_size) - 1));
+			};
+			const size_t x0 = clampIndex(u0f, level->width);
+			const size_t x1 = clampIndex(u0f + 1.0f, level->width);
+			const size_t y0 = clampIndex(v0f, level->height);
+			const size_t y1 = clampIndex(v0f + 1.0f, level->height);
+			const auto texel = [level](size_t a_tx, size_t a_ty) {
+				return static_cast<float>(level->texels[a_ty * level->width + a_tx]) / 255.0f;
+			};
+			const float top = std::lerp(texel(x0, y0), texel(x1, y0), fx);
+			const float bottom = std::lerp(texel(x0, y1), texel(x1, y1), fx);
+			map = std::lerp(top, bottom, fy);
+		}
+
+		const float environment = (a_landZ - a_snapshot.heightOffset + (map - 0.5f) * a_snapshot.mapZscale + a_snapshot.seasonalAltitude) / std::max(a_snapshot.blendSmoothness, 1.0f);
+		const float weather = std::clamp(a_snapshot.weather * std::max(a_snapshot.minAngle, a_normalZ), -1.0f, 1.0f);
+		const float slope = std::clamp((a_normalZ - a_snapshot.minAngle) / std::max(a_snapshot.maxAngle - a_snapshot.minAngle, 1e-4f), 0.0f, 1.0f);
+		const float water = std::clamp((a_waterZ - a_landZ + 64.0f) / 72.0f, 0.0f, 1.0f);
+		const float waterFade = water * water * (3.0f - 2.0f * water);
+		return std::max(std::clamp(std::max(environment, weather), 0.0f, 1.0f) - waterFade, 0.0f) * slope * slope * (3.0f - 2.0f * slope);
+	}
+}
+
+extern "C" __declspec(dllexport) uint32_t BottledShaders_SnowCoverAPIVersion()
+{
+	return 1;
+}
+
+extern "C" __declspec(dllexport) uint32_t BottledShaders_GetSnowCoverRevision()
+{
+	std::scoped_lock lock(externalLock);
+	return externalSnapshot && externalSnapshot->active ? externalRevision : 0;
+}
+
+extern "C" __declspec(dllexport) bool BottledShaders_GetSnowCover(float a_x, float a_y, float a_landZ, float a_normalZ, float a_waterZ, float* a_amount)
+{
+	if (!a_amount)
+		return false;
+	*a_amount = 0.0f;
+	std::shared_ptr<const ExternalSnowCover> snapshot;
+	{
+		std::scoped_lock lock(externalLock);
+		snapshot = externalSnapshot;
+	}
+	if (!snapshot || !snapshot->active)
+		return false;
+	*a_amount = SampleExternalSnowCover(*snapshot, a_x, a_y, a_landZ, a_normalZ, a_waterZ);
+	return true;
 }
 
 static bool IsObjectLODTree(const char* a_name, const RE::BSShaderProperty* a_property)
@@ -103,6 +229,8 @@ void SnowCover::DrawSettings()
 			ImGui::Text("How much snow is removed at the fire. 1 = bare ground.");
 		}
 		ImGui::Text("Tracked fires: %u", static_cast<uint32_t>(trackedFires.size()));
+		ImGui::SeparatorText(T("feature.snow_cover.fire_list", "Fire List"));
+		DrawFireModels();
 	}
 	ImGui::Checkbox("Survival Mode Cold", &survivalEnabled);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
@@ -112,6 +240,8 @@ void SnowCover::DrawSettings()
 	}
 	if (survivalEnabled)
 		ImGui::Text("Snow at player: %.2f (%s)", survivalSnowAmount, survivalGlobal ? (survivalSnowy ? "freezing" : "clear") : "Survival Mode not found");
+	ImGui::SeparatorText(T("feature.ice_cover.section", "Ice"));
+	ice.DrawSettings();
 	ImGui::Separator();
 	ImGui::Text("Each config applies to one worldspace or interior cell.");
 	ImGui::Text("Saved config will be applied when you enter the worldspace.");
@@ -379,11 +509,14 @@ SnowCover::PerFrame SnowCover::GetCommonBufferData()
 		UpdateSurvival();
 	}
 
+	PublishExternalSnowCover(loaded, perFrame);
 	return perFrame;
 }
 
 void SnowCover::SetupResources()
 {
+	ice.SetupResources();
+	LoadFireModels();
 	Reload();
 }
 
@@ -430,6 +563,7 @@ void SnowCover::ResetWorldConfig()
 	snowMapCpu.Release();
 	snowMapCpuPath.clear();
 	snowMapMax.clear();
+	externalMap.reset();
 }
 
 void SnowCover::UpdateMapTransform()
@@ -690,6 +824,7 @@ void SnowCover::Prepass()
 			srvs[i] = views[i].get();
 		globals::d3d::context->PSSetShaderResources(FIRST_SRV_SLOT, (uint)views.size(), srvs);
 	}
+	ice.Prepass();
 }
 
 void SnowCover::LoadSettings(json& o_json)
@@ -706,6 +841,7 @@ void SnowCover::LoadSettings(json& o_json)
 	fireMeltSettings.RadiusScale = std::clamp(o_json.value("FireMeltRadiusScale", defaults.RadiusScale), 1.0f, 16.0f);
 	fireMeltSettings.Strength = std::clamp(o_json.value("FireMeltStrength", defaults.Strength), 0.0f, 1.0f);
 	survivalEnabled = o_json.value("SurvivalEnabled", true);
+	ice.LoadSettings(o_json.value("Ice", json::object()));
 }
 
 void SnowCover::SaveSettings(json& o_json)
@@ -715,6 +851,7 @@ void SnowCover::SaveSettings(json& o_json)
 	o_json["FireMeltRadiusScale"] = fireMeltSettings.RadiusScale;
 	o_json["FireMeltStrength"] = fireMeltSettings.Strength;
 	o_json["SurvivalEnabled"] = survivalEnabled;
+	ice.SaveSettings(o_json["Ice"]);
 }
 
 void SnowCover::RestoreDefaultSettings()
@@ -722,6 +859,7 @@ void SnowCover::RestoreDefaultSettings()
 	settings = {};
 	fireMeltSettings = {};
 	survivalEnabled = true;
+	ice.RestoreDefaultSettings();
 }
 
 bool SnowCover::IsWorldFireSource(RE::TESBoundObject* a_base)
@@ -795,21 +933,7 @@ bool SnowCover::ScanFireSources()
 	if (!tes || !player)
 		return false;
 
-	auto merge = [](const RE::NiBound& a_lhs, const RE::NiBound& a_rhs) {
-		const RE::NiPoint3 delta = a_rhs.center - a_lhs.center;
-		const float distance = delta.Length();
-		if (distance + a_rhs.radius <= a_lhs.radius)
-			return a_lhs;
-		if (distance + a_lhs.radius <= a_rhs.radius)
-			return a_rhs;
-		RE::NiBound combined;
-		combined.radius = 0.5f * (distance + a_lhs.radius + a_rhs.radius);
-		combined.center = a_lhs.center + delta * ((combined.radius - a_lhs.radius) / distance);
-		return combined;
-	};
-
 	const auto eye = player->GetPosition();
-	uint32_t classified = 0;
 	fireClusters.clear();
 
 	tes->ForEachReferenceInRange(player, FIRE_MELT_MAX_DISTANCE, [&](RE::TESObjectREFR* a_ref) {
@@ -818,40 +942,35 @@ bool SnowCover::ScanFireSources()
 		auto* base = a_ref->GetBaseObject();
 		if (!IsWorldFireSource(base))
 			return RE::BSContainer::ForEachResult::kContinue;
-		const auto cached = fireBaseCache.find(base->GetFormID());
-		const bool known = cached != fireBaseCache.end();
-		if ((known && !cached->second) || (!known && classified >= MAX_FIRE_BASE_CLASSIFICATIONS_PER_SCAN))
+		auto cached = fireBaseCache.find(base->GetFormID());
+		if (cached == fireBaseCache.end()) {
+			const float* radius = nullptr;
+			const auto* model = base->As<RE::TESModel>();
+			if (model && model->GetModel() && *model->GetModel()) {
+				const auto found = fireModels.find(GetFireModelKey(model->GetModel()));
+				if (found != fireModels.end())
+					radius = &found->second;
+			}
+			cached = fireBaseCache.emplace(base->GetFormID(), radius).first;
+		}
+		if (!cached->second)
 			return RE::BSContainer::ForEachResult::kContinue;
 		auto* root = a_ref->Get3D();
 		if (!root)
 			return RE::BSContainer::ForEachResult::kContinue;
 
-		bool hasFire = false;
-		fireSamples.clear();
-		CollectFireGeometry(root, false, hasFire, fireSamples);
-		if (!known) {
-			fireBaseCache.emplace(base->GetFormID(), hasFire);
-			++classified;
-		}
-
-		const auto refPosition = a_ref->GetPosition();
-		const size_t first = fireClusters.size();
-		for (const auto& sample : fireSamples) {
-			if (sample.center.GetSquaredDistance(refPosition) > FIRE_MELT_MAX_REF_OFFSET * FIRE_MELT_MAX_REF_OFFSET)
-				continue;
-			auto cluster = std::find_if(fireClusters.begin() + first, fireClusters.end(), [&](const FireCluster& a_cluster) {
-				return a_cluster.bound.center.GetSquaredDistance(sample.center) <= FIRE_MELT_CLUSTER_DISTANCE * FIRE_MELT_CLUSTER_DISTANCE;
-			});
-			if (cluster != fireClusters.end())
-				cluster->bound = merge(cluster->bound, sample);
-			else
-				fireClusters.push_back({ a_ref->GetFormID(), static_cast<uint32_t>(fireClusters.size() - first), sample, 0.0f });
-		}
+		const auto& bounds = base->boundData;
+		const RE::NiPoint3 localCenter{
+			(bounds.boundMin.x + bounds.boundMax.x) * 0.5f,
+			(bounds.boundMin.y + bounds.boundMax.y) * 0.5f,
+			(bounds.boundMin.z + bounds.boundMax.z) * 0.5f
+		};
+		const auto& world = root->world;
+		const auto center = world * localCenter;
+		fireClusters.push_back({ a_ref->GetFormID(), 0, RE::NiBound{ center, *cached->second * world.scale }, eye.GetSquaredDistance(center) });
 		return RE::BSContainer::ForEachResult::kContinue;
 	});
 
-	for (auto& cluster : fireClusters)
-		cluster.distanceSq = eye.GetSquaredDistance(cluster.bound.center);
 	const size_t keep = std::min<size_t>(fireClusters.size(), MAX_TRACKED_FIRES);
 	std::partial_sort(fireClusters.begin(), fireClusters.begin() + keep, fireClusters.end(), [](const FireCluster& a, const FireCluster& b) { return a.distanceSq < b.distanceSq; });
 
@@ -859,19 +978,144 @@ bool SnowCover::ScanFireSources()
 		const auto& cluster = fireClusters[i];
 		const float radius = std::clamp(cluster.bound.radius, FIRE_MELT_MIN_RADIUS, FIRE_MELT_MAX_RADIUS);
 		auto fire = std::find_if(trackedFires.begin(), trackedFires.end(), [&](const TrackedFire& a_fire) {
-			return a_fire.refID == cluster.refID && a_fire.cluster == cluster.cluster;
+			return a_fire.refID == cluster.refID;
 		});
 		if (fire == trackedFires.end()) {
-			trackedFires.push_back({ cluster.refID, cluster.cluster, cluster.bound.center, radius, cluster.bound.center, radius, fireMeltSnap ? 1.0f : 0.0f, 0, 1 });
+			trackedFires.push_back({ cluster.refID, 0, cluster.bound.center, radius, cluster.bound.center, radius, fireMeltSnap ? 1.0f : 0.0f, 0, 1 });
 			continue;
 		}
-		fire->samples = std::min(fire->samples + 1, FIRE_MELT_FOOTPRINT_SAMPLES);
-		const float sampleBlend = 1.0f / static_cast<float>(fire->samples);
-		fire->sampleCenter += (cluster.bound.center - fire->sampleCenter) * sampleBlend;
-		fire->sampleRadius += (radius - fire->sampleRadius) * sampleBlend;
+		fire->sampleCenter = cluster.bound.center;
+		fire->sampleRadius = radius;
 		fire->missedScans = 0;
 	}
-	return classified < MAX_FIRE_BASE_CLASSIFICATIONS_PER_SCAN;
+	return true;
+}
+
+std::string SnowCover::GetFireModelKey(std::string_view a_model)
+{
+	auto key = Util::ToLower(std::string(a_model));
+	std::ranges::replace(key, '/', '\\');
+	constexpr std::string_view prefix = "meshes\\";
+	if (key.starts_with(prefix))
+		key.erase(0, prefix.size());
+	return key;
+}
+
+void SnowCover::LoadFireModels()
+{
+	fireModels.clear();
+	userFireModels.clear();
+	fireBaseCache.clear();
+	const auto folder = Util::PathHelpers::GetShadersPath() / "SnowCover" / "Fires";
+	std::vector<std::filesystem::path> files;
+	std::error_code ec;
+	for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
+		if (entry.is_regular_file(ec) && Util::IEquals(entry.path().extension().string(), ".json") && entry.path().filename() != FIRE_USER_FILE)
+			files.push_back(entry.path());
+	}
+	std::ranges::sort(files);
+	files.push_back(folder / FIRE_USER_FILE);
+	for (const auto& file : files) {
+		std::string error;
+		const auto document = Util::FileHelpers::ReadJsonFile<json>(file, "Snow Cover fires", 0, &error);
+		if (!document) {
+			if (!error.empty())
+				logger::warn("[Snow Cover] Skipping {}: {}", file.generic_string(), error);
+			continue;
+		}
+		if (!document->is_array()) {
+			logger::warn("[Snow Cover] Skipping {}: root is not an array", file.generic_string());
+			continue;
+		}
+		const bool user = file.filename() == FIRE_USER_FILE;
+		for (const auto& item : *document) {
+			if (!item.is_object() || !item.contains("model") || !item["model"].is_string() || !item.contains("radius") || !item["radius"].is_number()) {
+				logger::warn("[Snow Cover] Skipping a malformed fire entry in {}", file.generic_string());
+				continue;
+			}
+			const auto key = GetFireModelKey(item["model"].get<std::string>());
+			const float radius = item["radius"].get<float>();
+			if (key.empty() || !std::isfinite(radius)) {
+				logger::warn("[Snow Cover] Skipping a malformed fire entry in {}", file.generic_string());
+				continue;
+			}
+			fireModels[key] = std::clamp(radius, FIRE_MELT_MIN_RADIUS, FIRE_MELT_MAX_RADIUS);
+			if (user)
+				userFireModels.insert(key);
+		}
+	}
+	logger::info("[Snow Cover] Loaded {} fire models", fireModels.size());
+}
+
+void SnowCover::SaveUserFire(const std::string& a_model, std::optional<float> a_radius)
+{
+	const auto path = Util::PathHelpers::GetShadersPath() / "SnowCover" / "Fires" / FIRE_USER_FILE;
+	const std::string failed = T("feature.snow_cover.fire_save_failed", "Could not update the user fire list. See the log for details.");
+	std::string error;
+	auto document = Util::FileHelpers::ReadJsonFile<json>(path, "Snow Cover fires", 0, &error);
+	if (!error.empty() || (document && !document->is_array())) {
+		fireListStatus = failed;
+		logger::error("[Snow Cover] Not writing {}: the existing file could not be read", path.generic_string());
+		return;
+	}
+	json entries = json::array();
+	if (document) {
+		for (auto& item : *document) {
+			const bool same = item.is_object() && item.contains("model") && item["model"].is_string() && GetFireModelKey(item["model"].get<std::string>()) == a_model;
+			if (!same)
+				entries.push_back(std::move(item));
+		}
+	}
+	if (a_radius)
+		entries.push_back({ { "model", a_model }, { "radius", *a_radius } });
+	try {
+		std::filesystem::create_directories(path.parent_path());
+		if (!Util::FileHelpers::WriteJsonAtomically(path, entries, 4, "Snow Cover fires")) {
+			fireListStatus = failed;
+			logger::error("[Snow Cover] Failed to write {}", path.generic_string());
+			return;
+		}
+	} catch (const std::exception& e) {
+		fireListStatus = failed;
+		logger::error("[Snow Cover] Error saving {}: {}", path.generic_string(), e.what());
+		return;
+	}
+	fireListStatus.clear();
+	LoadFireModels();
+	trackedFires.clear();
+	fireMeltSnap = true;
+}
+
+void SnowCover::DrawFireModels()
+{
+	if (!fireListStatus.empty())
+		ImGui::TextWrapped("%s", fireListStatus.c_str());
+	const auto selected = RE::Console::GetSelectedRef();
+	auto* base = selected ? selected->GetBaseObject() : nullptr;
+	const auto* model = base ? base->As<RE::TESModel>() : nullptr;
+	if (!model || !model->GetModel() || !*model->GetModel()) {
+		ImGui::TextDisabled("%s", T("feature.snow_cover.fire_select", "Click a fire in the console to add it to the fire list."));
+		return;
+	}
+	const auto key = GetFireModelKey(model->GetModel());
+	ImGui::TextUnformatted(key.c_str());
+	const auto found = fireModels.find(key);
+	if (found == fireModels.end()) {
+		if (Util::Button(T("feature.snow_cover.fire_add", "Add to Fire List"))) {
+			const auto& bounds = base->boundData;
+			const float width = static_cast<float>(std::max(bounds.boundMax.x - bounds.boundMin.x, bounds.boundMax.y - bounds.boundMin.y));
+			SaveUserFire(key, std::clamp(width * 0.5f, FIRE_MELT_MIN_RADIUS, FIRE_MELT_MAX_RADIUS));
+		}
+		return;
+	}
+	ImGui::SliderFloat(T("feature.snow_cover.fire_size", "Fire Size"), &found->second, FIRE_MELT_MIN_RADIUS, FIRE_MELT_MAX_RADIUS, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+	if (ImGui::IsItemDeactivatedAfterEdit())
+		SaveUserFire(key, found->second);
+	if (userFireModels.contains(key)) {
+		ImGui::SameLine();
+		if (Util::Button(T("feature.snow_cover.fire_remove", "Remove")))
+			SaveUserFire(key, std::nullopt);
+	}
 }
 
 void SnowCover::UpdateFireMelt()
@@ -947,6 +1191,7 @@ void SnowCover::Hooks::BSLightingShader_SetupGeometry::thunk(RE::BSShader* This,
 void SnowCover::BuildSnowMapMax()
 {
 	snowMapMax.clear();
+	externalMap.reset();
 	const auto* image = snowMapCpu.GetImage(0, 0, 0);
 	if (!image || image->format != DXGI_FORMAT_R8_UNORM || image->width == 0 || image->height == 0)
 		return;
@@ -957,6 +1202,7 @@ void SnowCover::BuildSnowMapMax()
 	base.texels.resize(static_cast<size_t>(base.width) * base.height);
 	for (uint32_t y = 0; y < base.height; ++y)
 		std::memcpy(base.texels.data() + static_cast<size_t>(y) * base.width, image->pixels + y * image->rowPitch, base.width);
+	externalMap = std::make_shared<const SnowMapLevel>(base);
 	snowMapMax.push_back(std::move(base));
 
 	while (snowMapMax.back().width > 1 || snowMapMax.back().height > 1) {
@@ -1165,6 +1411,8 @@ bool SnowCover::IsHarvestableFlora(RE::TESObjectREFR* a_ref)
 
 void SnowCover::DataLoaded()
 {
+	if (auto* events = RE::ScriptEventSourceHolder::GetSingleton())
+		events->AddEventSink<RE::TESCellFullyLoadedEvent>(this);
 	auto* dataHandler = RE::TESDataHandler::GetSingleton();
 	auto* spell = dataHandler ? dataHandler->LookupForm<RE::SpellItem>(0x87F, "ccqdrsse001-survivalmode.esl") : nullptr;
 	if (!spell || spell->effects.size() < 3) {
@@ -1194,6 +1442,11 @@ void SnowCover::DataLoaded()
 
 float SnowCover::GetEnvironmentSnowAmount(const RE::NiPoint3& a_position)
 {
+	return GetEnvironmentSnowAmount(a_position, perFrame.SeasonalAltitude);
+}
+
+float SnowCover::GetEnvironmentSnowAmount(const RE::NiPoint3& a_position, float a_altitude)
+{
 	if (!snowMapCpuPath.empty())
 		LoadSnowMapCpu();
 	float map = 0.5f;
@@ -1203,7 +1456,33 @@ float SnowCover::GetEnvironmentSnowAmount(const RE::NiPoint3& a_position)
 		const auto y = static_cast<size_t>(std::clamp(uv.y, 0.0f, 1.0f) * (image->height - 1) + 0.5f);
 		map = image->pixels[y * image->rowPitch + x] / 255.0f;
 	}
-	return (a_position.z - settings.SnowHeightOffset + (map - 0.5f) * wsettings.mapZscale + perFrame.SeasonalAltitude) / std::max(wsettings.BlendSmoothness, 1.0f);
+	return (a_position.z - settings.SnowHeightOffset + (map - 0.5f) * wsettings.mapZscale + a_altitude) / std::max(wsettings.BlendSmoothness, 1.0f);
+}
+
+std::optional<float> SnowCover::SeasonalSnowAt(const RE::NiPoint3& a_position)
+{
+	if (!loaded || !wsettings.EnableSnowCover)
+		return std::nullopt;
+	return std::clamp(GetEnvironmentSnowAmount(a_position, perFrame.SeasonalAltitude), 0.0f, 1.0f);
+}
+
+std::optional<float> SnowCover::SummerSnowAt(const RE::NiPoint3& a_position)
+{
+	if (!loaded || !wsettings.EnableSnowCover)
+		return std::nullopt;
+	return std::clamp(GetEnvironmentSnowAmount(a_position, -SummerHeightOffset), 0.0f, 1.0f);
+}
+
+bool SnowCover::IsPeakWinter() const
+{
+	const auto month = static_cast<uint>(perFrame.Month) % 12u;
+	return month == MaxWinterMonth % 12u || month == (MaxWinterMonth + 11u) % 12u;
+}
+
+RE::BSEventNotifyControl SnowCover::ProcessEvent(const RE::TESCellFullyLoadedEvent*, RE::BSTEventSource<RE::TESCellFullyLoadedEvent>*)
+{
+	ice.landDirty.store(true, std::memory_order_relaxed);
+	return RE::BSEventNotifyControl::kContinue;
 }
 
 void SnowCover::UpdateSurvival()

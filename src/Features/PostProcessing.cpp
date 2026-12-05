@@ -3,7 +3,6 @@
 #include "CSEditor/EditorWindow.h"
 #include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
 #include "Features/CSEditor.h"
-#include "Features/Effects11.h"
 #include "IconsTabler.h"
 #include "Menu/Icons/helpers/IconFonts.h"
 #include "imgui_stdlib.h"
@@ -49,11 +48,6 @@ namespace
 		return ImGui::IsAnyItemActive() ||
 		       std::ranges::any_of(kPointerButtons, [](auto button) { return ImGui::IsMouseClicked(button) || ImGui::IsMouseReleased(button); }) ||
 		       std::ranges::any_of(kActivateKeys, [](auto key) { return ImGui::IsKeyPressed(key); });
-	}
-
-	bool IsFlatWorldMapGated()
-	{
-		return globals::state->IsFlatWorldMapOpen() && !globals::features::linearLighting.IsLinearLightingActive();
 	}
 
 	bool skipVanillaDoF = false;
@@ -355,23 +349,6 @@ void PostProcessing::LoadSettings(json& o_json)
 		ProcessSettings(o_json);
 }
 
-void PostProcessing::MigrateLegacySettings(json& o_json)
-{
-	if (!o_json.is_object())
-		return;
-	o_json.erase("ppsettings");
-	for (auto& feat : pipeline) {
-		if (!feat)
-			continue;
-		const auto featIt = o_json.find(feat->GetType());
-		if (featIt == o_json.end() || !featIt->is_object())
-			continue;
-		const auto settingsIt = featIt->find("settings");
-		if (settingsIt != featIt->end() && settingsIt->is_object())
-			feat->MigrateLegacySettings(*settingsIt);
-	}
-}
-
 void PostProcessing::ProcessSettings(json& o_json)
 {
 	// Scene blends reload every frame, so no info-level log and no per-load SetupResources:
@@ -379,32 +356,17 @@ void PostProcessing::ProcessSettings(json& o_json)
 	logger::debug("Loading post processing settings...");
 
 	for (auto& feat : pipeline) {
-		if (!feat)
-			continue;
-		const auto featIt = o_json.find(feat->GetType());
-		if (featIt != o_json.end()) {
-			try {
-				const auto& featJson = *featIt;
-				if (!feat->IsAutoEnabled())
-					feat->enabled = featJson.value("enabled", true);
-				json featSettings = featJson.value("settings", json::object());
-				feat->MigrateLegacySettings(featSettings);
-				feat->LoadSettings(featSettings);
-			} catch (const json::exception& e) {
-				logger::warn("Failed to load Post Processing settings for {}: {}", feat->GetType(), e.what());
-				feat->RestoreDefaultSettings();
-			}
+		if (feat && o_json.contains(feat->GetType())) {
+			if (!feat->IsAutoEnabled())
+				feat->enabled = o_json.value(feat->GetType(), json::object()).value("enabled", true);
+			json featSettings = o_json.value(feat->GetType(), json::object()).value("settings", json::object());
+			feat->LoadSettings(featSettings);
 		}
 	}
 
 	if (o_json.contains("cinematic_camera")) {
-		try {
-			json camJson = o_json["cinematic_camera"];
-			cinematicCamera.LoadSettings(camJson);
-		} catch (const json::exception& e) {
-			logger::warn("Failed to load Post Processing cinematic camera settings: {}", e.what());
-			cinematicCamera.RestoreDefaultSettings();
-		}
+		json camJson = o_json["cinematic_camera"];
+		cinematicCamera.LoadSettings(camJson);
 	} else {
 		cinematicCamera.RestoreDefaultSettings();
 	}
@@ -457,7 +419,6 @@ void PostProcessing::ApplyContextualDefaults(json& a_defaults) const
 
 void PostProcessing::BuildPipeline()
 {
-	pipeline[static_cast<size_t>(FeaturePipelineIndex::Fire)] = std::make_shared<FireEffects>();
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::LocalExposure)] = std::make_shared<LocalExposure>();
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::AutoExposure)] = std::make_shared<HistogramAutoExposure>();
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::ColorGrading)] = std::make_shared<ColorGrading>();
@@ -485,7 +446,7 @@ void PostProcessing::BuildPipeline()
 void PostProcessing::ApplyDefaultEnabledStates()
 {
 	using enum FeaturePipelineIndex;
-	constexpr std::array kOffByDefault = { Fire, ArnoldDoF, LUT, MotionBlur, PhysicalGlare, PhysicalLens, Camera, Border };
+	constexpr std::array kOffByDefault = { ArnoldDoF, LUT, MotionBlur, PhysicalGlare, PhysicalLens, Camera, Border };
 	for (size_t index = 0; index < pipeline.size(); ++index) {
 		if (auto& pipe = pipeline[index]; pipe && !pipe->IsAutoEnabled())
 			pipe->enabled = std::ranges::find(kOffByDefault, static_cast<FeaturePipelineIndex>(index)) == kOffByDefault.end();
@@ -526,7 +487,7 @@ void PostProcessing::SetupResources()
 	renderTargets[RE::RENDER_TARGETS::kMAIN].texture->GetDesc(&mainColorDesc);
 	renderTargets[RE::RENDER_TARGETS::kMAIN_COPY].texture->GetDesc(&sceneColorDesc);
 
-	copyCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<CopyCB>(), "PostProcessing::CopyConstants");
+	copyCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<CopyCB>());
 
 	if (auto rawPtr = reinterpret_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\PostProcessing\\fullscreen.hlsli", {}, "vs_5_0", "FullscreenTriangleVS")))
 		fullscreenVS.attach(rawPtr);
@@ -750,7 +711,7 @@ void PostProcessing::DrawBeforeUpscaling()
 	auto renderer = globals::game::renderer;
 	auto state = globals::state;
 
-	bool inMainLoadingMenu = state->IsMainOrLoadingMenuOpen() || IsFlatWorldMapGated();
+	bool inMainLoadingMenu = state->IsMainOrLoadingMenuOpen();
 	auto gameTexMain = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
 	PostProcessFeature::TextureInfo lastTexColor = { gameTexMain.texture, gameTexMain.SRV };
 	bool processing = false;
@@ -793,9 +754,7 @@ std::optional<RE::RENDER_TARGET> PostProcessing::PreProcess(RE::RENDER_TARGET a_
 		return std::nullopt;
 	auto& ll = globals::features::linearLighting;
 	const bool linear = ll.IsLinearLightingActive();
-	if (bypass && (!linear || globals::features::effects11.IsActive()))
-		return std::nullopt;
-	if (!linear && globals::state->GetTonemapOwner() != State::TonemapOwner::kPostProcessing)
+	if (bypass && !linear)
 		return std::nullopt;
 
 	auto renderer = globals::game::renderer;
@@ -808,7 +767,7 @@ std::optional<RE::RENDER_TARGET> PostProcessing::PreProcess(RE::RENDER_TARGET a_
 	globals::d3d::context->OMSetRenderTargets(0, nullptr, nullptr);
 	globals::game::stateUpdateFlags->set(RE::BSGraphics::ShaderFlags::DIRTY_RENDERTARGET);
 
-	bool inMainLoadingMenu = globals::state->IsMainOrLoadingMenuOpen() || IsFlatWorldMapGated();
+	bool inMainLoadingMenu = globals::state->IsMainOrLoadingMenuOpen();
 
 	auto& gameTexMainRT = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
 	auto& gameTexMainCopyRT = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN_COPY];
@@ -931,34 +890,14 @@ std::optional<RE::RENDER_TARGET> PostProcessing::PreProcess(RE::RENDER_TARGET a_
 
 bool PostProcessing::WantsTonemapOwnership() const
 {
-	if (!bypass && globals::features::linearLighting.IsLinearLightingActive())
+	if (globals::features::linearLighting.IsLinearLightingActive())
 		return !globals::state->IsMainOrLoadingMenuOpen();
-	if (bypass || globals::state->IsMainLoadingOrFlatMapOpen())
-		return false;
-	const auto* colorGrading = static_cast<const ColorGrading*>(pipeline[static_cast<size_t>(FeaturePipelineIndex::ColorGrading)].get());
-	return colorGrading && colorGrading->IsReadyToTonemap();
+	return !bypass;
 }
 
 bool PostProcessing::IsPipelineRunning() const
 {
 	return !bypass && globals::state->GetTonemapOwner() == State::TonemapOwner::kPostProcessing;
-}
-
-PostProcessing::SharedData PostProcessing::GetCommonBufferData() const
-{
-	SharedData data{ .FireIntensity = 1.0f, .FireCurve = 1.0f, .LightSpriteIntensity = 1.0f, .LightSpriteCurve = 1.0f };
-	if (!loaded || !IsPipelineRunning())
-		return data;
-	const auto* fire = static_cast<const FireEffects*>(pipeline[static_cast<size_t>(FeaturePipelineIndex::Fire)].get());
-	if (!fire || !fire->IsActive())
-		return data;
-	data.EnableFire = 1u;
-	data.FireIntensity = fire->settings.FireIntensity;
-	data.FireCurve = fire->settings.FireCurve;
-	data.LightSpriteIntensity = fire->settings.LightSpriteIntensity;
-	data.LightSpriteCurve = fire->settings.LightSpriteCurve;
-	data.FireColorPreservation = fire->settings.FireColorPreservation;
-	return data;
 }
 
 bool PostProcessing::WantsAutoHDR() const
@@ -973,7 +912,7 @@ bool PostProcessing::WantsAutoHDR() const
 void PostProcessing::UpdateVanillaEffects(bool active)
 {
 	const bool runnable = active && loaded && !bypass && globals::shaderCache->IsEnabled();
-	const bool inMainLoadingMenu = globals::state->IsMainOrLoadingMenuOpen() || IsFlatWorldMapGated();
+	const bool inMainLoadingMenu = globals::state->IsMainOrLoadingMenuOpen();
 	const bool linear = globals::features::linearLighting.IsLinearLightingActive();
 	const auto replaces = [&](FeaturePipelineIndex idx) {
 		const auto& feature = pipeline[static_cast<size_t>(idx)];
@@ -981,7 +920,7 @@ void PostProcessing::UpdateVanillaEffects(bool active)
 		       (!inMainLoadingMenu || (!linear && !feature->DisableInMainLoadingMenu()));
 	};
 
-	skipVanillaDoF = replaces(FeaturePipelineIndex::DoF) && !ImageSpaceModifiers::WantsDepthOfField();
+	skipVanillaDoF = replaces(FeaturePipelineIndex::DoF);
 	skipVanillaBloom = globals::state->enablePShaders && globals::state->ShaderEnabled(RE::BSShader::Type::ImageSpace) &&
 	                   (replaces(FeaturePipelineIndex::PhysicalGlare) || replaces(FeaturePipelineIndex::CODBloom));
 	if (skipVanillaBloom) {
@@ -1019,8 +958,6 @@ void PostProcessing::Prepass()
 
 	if (auto* lut = GetPipelineFeature<::LUT>(FeaturePipelineIndex::LUT))
 		lut->UpdateTexture();
-	if (auto* grading = GetPipelineFeature<ColorGrading>(FeaturePipelineIndex::ColorGrading))
-		grading->ServicePendingRecompile();
 	ReleaseIdleColorTargets();
 
 	{
@@ -1034,16 +971,13 @@ void PostProcessing::Prepass()
 
 	// Update gameISData
 	const auto ImageSpace = RE::ImageSpaceManager::GetSingleton();
-	if (!ImageSpace)
-		return;
 	const auto& iSRuntimeData = ImageSpace->GetRuntimeData();
 	imageSpaceManager->gameISData = iSRuntimeData.data;
 	if (const auto& overrideBaseData = iSRuntimeData.overrideBaseData) {
 		imageSpaceManager->gameISData.baseData = *overrideBaseData;
-	} else if (const auto& currentBaseData = iSRuntimeData.currentBaseData) {
-		imageSpaceManager->gameISData.baseData = *currentBaseData;
+	} else {
+		imageSpaceManager->gameISData.baseData = *iSRuntimeData.currentBaseData;
 	}
-	ImageSpaceModifiers::Snapshot(imageSpaceManager->modifiers);
 }
 
 void PostProcessing::PostPostLoad()
@@ -1052,5 +986,4 @@ void PostProcessing::PostPostLoad()
 	stl::write_vfunc<0x6, VanillaDoF_IsActive>(RE::VTABLE_ImageSpaceEffectDepthOfField[0]);
 	stl::write_vfunc<0x1, VanillaBlur_Render>(RE::VTABLE_ImageSpaceEffectBlur[0]);
 	stl::write_vfunc<0x2, BSImagespaceShaderRefraction_SetupTechnique>(RE::VTABLE_BSImagespaceShaderRefraction[0]);
-	ImageSpaceModifiers::Install();
 }

@@ -89,7 +89,7 @@ struct Skin : Feature
 
 	struct Settings
 	{
-		bool EnableSkin = true;
+		bool EnableSkin = false;
 		SkinMaterials::Parameters DefaultProfile;
 		std::string DetailTexture = "Data/Shaders/Skin/skin_detail_n.dds";
 		float ExtraSkinWetness = 0.0f;
@@ -178,6 +178,7 @@ private:
 		std::string target;  ///< `SkinCharacters::Target::key` of the owner; empty when it has none.
 		std::string diffuseKey;
 		std::string normalKey;
+		std::string specularKey;
 		std::string activeKey;
 		SkinMaterials::Material effective;
 		std::array<std::shared_ptr<TextureEntry>, SkinMaterials::TextureCount> textures;
@@ -273,6 +274,8 @@ private:
 	winrt::com_ptr<ID3D11SamplerState> savedSampler;
 	bool samplerBound = false;
 	eastl::unique_ptr<ConstantBuffer> PerGeometryCB;
+	PerGeometryData uploadedPerGeometryData{};
+	bool perGeometryUploaded = false;
 	Editor editor;
 	uint64_t revision = 1;
 	uint64_t characterRevision = 0;

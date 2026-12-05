@@ -150,7 +150,7 @@ float inverseEotfSt2084(float v, float exponentScaleFactor = 1.0f)
 	float physical = frameBufferValueToPhysicalValue(v);
 	float y = physical / pqC;
 
-	float ym = pow(max(y, 0.0f), m1);
+	float ym = pow(y, m1);
 	return exp2(m2 * (log2(c1 + c2 * ym) - log2(1.0f + c3 * ym)));
 }
 

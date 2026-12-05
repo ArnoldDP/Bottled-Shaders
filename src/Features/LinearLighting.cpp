@@ -59,6 +59,9 @@ void LinearLighting::DrawSettings()
 			Util::AddTooltip(T(TKEY("water_gamma_enb_tooltip"), "Still applied under ENB.\nENB darkens surface albedo but not water colours, so without this water reads too bright, most visibly in interiors.\nLower the value to brighten water, raise it to darken."));
 		}
 	}
+	ImGui::SliderFloat(T(TKEY("fire_color_preservation"), "Fire Color Preservation"), &globals::state->fireColorPreservation, 0.0f, 1.0f, "%.2f");
+	Util::AddTooltip(T(TKEY("fire_color_preservation_tooltip"), "Keeps the hue and saturation a flame's texture shows in vanilla, where bright flames turn orange and yellow, at the same brightness. 0 lets bright fire drift toward a pale red.\nWorks in every mode and is not changed by presets."));
+
 	const bool overridden = mode == Mode::Vanilla || (effects11Mode && !settings.useWithEffects11);
 	const Util::LockedSection modeLock(overridden, effects11Mode ?
 													   T(TKEY("overridden_by_effects11"), "Effects 11 overrides Linear Lighting.") :
@@ -563,9 +566,10 @@ namespace
 		static void thunk(ID3D11DeviceContext* context, ID3D11Resource* buffer, UINT subresource, const RE::BSWaterShaderMaterial* material)
 		{
 			auto& ll = globals::features::linearLighting;
-			if (material && ll.IsLinearLightingActive()) {
+			const bool interior = Util::IsInterior();
+			if (material && (interior || ll.IsLinearLightingActive())) {
 				static REL::Relocation<const RE::NiColor*> waterLighting{ REL::RelocationID(527901, 414848) };
-				const auto lighting = ll.SRGBToWorking(*waterLighting);
+				const auto lighting = interior ? RE::NiColor{ 1.0f, 1.0f, 1.0f } : ll.SRGBToWorking(*waterLighting);
 				const auto& deep = material->deepWaterColor;
 				const auto& reflection = material->reflectionColor;
 				WriteRGB(Group::PerMaterial, 1, ll.SRGBToWorking(material->shallowWaterColor) * lighting);

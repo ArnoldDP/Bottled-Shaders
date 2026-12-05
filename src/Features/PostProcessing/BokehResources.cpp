@@ -46,9 +46,7 @@ void BokehResources::Setup()
 			.MinLOD = 0,
 			.MaxLOD = D3D11_FLOAT32_MAX
 		};
-		bokehSampler = nullptr;
 		DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, bokehSampler.put()));
-		Util::SetResourceName(bokehSampler.get(), "BokehResources::Sampler");
 	}
 }
 
@@ -82,7 +80,7 @@ bool BokehResources::LoadTextureFromFile(const std::filesystem::path& path, int 
 		return false;
 	}
 
-	texBokehShapes[index] = eastl::make_unique<Texture2D>(reinterpret_cast<ID3D11Texture2D*>(pRsrc), "BokehResources::BokehShape");
+	texBokehShapes[index] = eastl::make_unique<Texture2D>(reinterpret_cast<ID3D11Texture2D*>(pRsrc));
 
 	D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
 		.Format = texBokehShapes[index]->desc.Format,
@@ -204,7 +202,9 @@ bool BokehResources::BuildShapeSamples(const DirectX::ScratchImage& image, int i
 	}
 
 	auto bufferName = std::format("BokehResources::ShapeSamples{}", index);
-	shapeSampleBuffers[index] = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<decltype(samples)>(false), bufferName.c_str());
+	shapeSampleBuffers[index] = eastl::make_unique<StructuredBuffer>(
+		StructuredBufferDesc<ShapeSample>((uint64_t)GATHER_SAMPLE_COUNT, false, true), GATHER_SAMPLE_COUNT, bufferName.c_str());
+	shapeSampleBuffers[index]->CreateSRV();
 	shapeSampleBuffers[index]->Update(samples.data(), sizeof(samples));
 	const float apertureArea = 4.0f * coverageSum / float(source->width * source->height);
 	shapeSampleRadiusScales[index] = std::clamp(
@@ -253,11 +253,11 @@ ID3D11ShaderResourceView* BokehResources::GetShapeSRV(int shapeIndex) const
 	return texBokehShapes[shapeIndex]->srv.get();
 }
 
-ID3D11Buffer* BokehResources::GetShapeSampleCB(int shapeIndex) const
+ID3D11ShaderResourceView* BokehResources::GetShapeSampleSRV(int shapeIndex) const
 {
 	if (shapeIndex < 0 || shapeIndex >= MAX_SHAPES || !shapeSampleBuffers[shapeIndex])
 		return nullptr;
-	return shapeSampleBuffers[shapeIndex]->CB();
+	return shapeSampleBuffers[shapeIndex]->SRV();
 }
 
 float BokehResources::GetShapeSampleRadiusScale(int shapeIndex) const

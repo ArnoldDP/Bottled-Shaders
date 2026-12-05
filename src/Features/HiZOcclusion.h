@@ -8,6 +8,11 @@
 
 #include <RE/N/NiSmartPointer.h>
 
+#include "Buffer.h"
+#include "Features/HiZOcclusion/SunCascades.h"
+
+#include <shared_mutex>
+
 // Operational states for HiZ occlusion system
 enum class HiZStatus : uint8_t
 {
@@ -63,8 +68,7 @@ struct HiZOcclusion : OverlayFeature
 				T("feature.hiz_occlusion.key_feature_2", "Reduces CPU overhead by culling invisible objects before draw calls"),
 				T("feature.hiz_occlusion.key_feature_3", "Conservative depth testing with configurable bias for robustness"),
 				T("feature.hiz_occlusion.key_feature_4", "Debug visualization tools for occlusion bounds and culling statistics"),
-				T("feature.hiz_occlusion.key_feature_5", "Triple-buffered async readback for optimal CPU-GPU synchronization"),
-				T("feature.hiz_occlusion.key_feature_6", "Uses the full float depth precision of Reverse Z for distant occluders") }
+				T("feature.hiz_occlusion.key_feature_5", "Triple-buffered async readback for optimal CPU-GPU synchronization") }
 		};
 	}
 
@@ -88,6 +92,8 @@ struct HiZOcclusion : OverlayFeature
 
 	virtual void RestoreDefaultSettings() override;
 	virtual void DrawSettings() override;
+	virtual bool HasDebugSection() const override { return true; }
+	virtual void DrawDebugSection() override;
 	virtual void LoadSettings(json& o_json) override;
 	virtual void SaveSettings(json& o_json) override;
 	virtual void ClearShaderCache() override;
@@ -117,40 +123,34 @@ struct HiZOcclusion : OverlayFeature
 
 	struct Settings
 	{
-		// Debug viewer settings
-		bool enableHiZViewer = false;  // show Hi-Z mip viewer window
-		uint32_t hizViewerMip = 0;     // selected mip level to view
-		float hizViewerScale = 1.0f;   // scale factor for display size
-		bool debugMode = false;        // enable debug mode for Hi-Z testing
+		bool enableHiZCulling = true;
+		bool sunShadowCulling = false;  // shadow mask and sun cascade passes
+		bool staggeredSunShadows = true;
+		bool lampShadowReuse = false;
 
-		// Hi-Z culling settings
-		bool enableHiZCulling = true;     // enable Hi-Z occlusion culling
-		float conservativeBias = 0.025f;  // relative view-depth tolerance for conservative testing (0.01 = 1%)
-		bool showCullingStats = false;    // show Hi-Z culling statistics in UI
-
-		// Bounds overlay viewer (draw tested bounds and closest point)
-		bool enableBoundsViewer = false;  // enable per-object bounds debug overlay
-		uint32_t boundsMaxObjects = 256;  // maximum objects to draw outlines for (subsampled)
-
-		// Individual toggles for each early-out reason color
+		// debug section, not saved
+		bool enableHiZViewer = false;
+		uint32_t hizViewerMip = 0;
+		float hizViewerScale = 1.0f;
+		bool debugMode = false;
+		bool enableBoundsViewer = false;
+		uint32_t boundsMaxObjects = 256;
 		bool showVisTestPassed = true;
 		bool showVisInsideBounds = true;
 		bool showVisInvalidRadius = true;
 		bool showCulledFrustum = true;
 		bool showCulledNoEarlyOut = true;
-
-		// Per-result-type culling toggles (disable to diagnose false positives)
-		bool cullNoEarlyOut = true;  // cull depth-test-failed objects (red)
-
-		uint32_t consecutiveOccludedThreshold = 1;  // 1-100, cull after N consecutive occluded tests
-		float shadowSweepDistance = 2048.0f;
-		float guardAngle = 10.0f;
-		float motionMarginFrames = 10.0f;
-
-		std::array<bool, 30> cullRenderMode = { true };  // Whether each culling type should be allowed
+		bool cullNoEarlyOut = true;
+		bool recheck = true;
 	};
 
 	Settings settings;
+
+	static constexpr float kConservativeBias = 0.025f;  // fraction of the occluder's view depth
+	static constexpr float kShadowSweepDistance = 2048.0f;
+	static constexpr float kGuardAngle = 10.0f;
+
+	bool CullsRenderMode(uint32_t renderMode) const;
 
 	// Hi-Z pyramid resources
 	ID3D11Texture2D* hiZTexture = nullptr;                  // R32_FLOAT, full mip chain
@@ -165,6 +165,7 @@ struct HiZOcclusion : OverlayFeature
 	ID3D11ComputeShader* hiZDownsampleCS = nullptr;  // mip n -> mip n+1 (farthest-depth reduction)
 	ID3D11ComputeShader* hiZTestCS = nullptr;        // GPU-based occlusion testing (production, no debug overlay)
 	ID3D11ComputeShader* hiZTestCSDebug = nullptr;   // GPU-based occlusion testing (with debug overlay)
+	ID3D11ComputeShader* hiZTileDepthCS = nullptr;
 
 	// GPU culling resources
 	ID3D11Buffer* geometryBoundsBuffer = nullptr;  // Input: geometry bounding spheres
@@ -239,6 +240,9 @@ struct HiZOcclusion : OverlayFeature
 	// Check if a given geometry was determined to be occluded
 	bool IsGeometryOccluded(RE::BSGeometry* geometry) const;
 	bool IsShadowCasterOccluded(RE::BSGeometry* geometry) const;
+	bool IsStillHidden(RE::BSGeometry* geometry, uint8_t pass);
+	bool RecheckHidden(RE::BSGeometry* geometry, uint8_t pass);
+	static void MarkShadowReceiver(const RE::BSGraphics::BSShaderAccumulator* accum, RE::BSGeometry* geometry);
 
 	bool IsPlayerAttachedGeometry(RE::BSGeometry* geometry, RE::TESObjectREFR* refr) const;
 
@@ -284,6 +288,11 @@ struct HiZOcclusion : OverlayFeature
 
 		// Early culling at scene traversal (prevents all downstream CPU work)
 		std::atomic<uint32_t> earlyCulledCount = 0;  // geometry culled at AppendVirtual before batching
+		std::atomic<uint32_t> recheckRevived = 0;
+		std::atomic<uint32_t> recheckNoCoverage = 0;
+		std::atomic<uint32_t> recheckViewChanged = 0;
+		std::atomic<uint32_t> recheckUntested = 0;
+		std::atomic<uint32_t> recheckMoved = 0;
 
 		// Async readback tracking
 		uint32_t lastResultFrame = 0;  // frame when results were last updated
@@ -316,6 +325,11 @@ struct HiZOcclusion : OverlayFeature
 			culledNoEarlyOut = 0;
 
 			earlyCulledCount.store(0, std::memory_order_relaxed);
+			recheckRevived.store(0, std::memory_order_relaxed);
+			recheckNoCoverage.store(0, std::memory_order_relaxed);
+			recheckViewChanged.store(0, std::memory_order_relaxed);
+			recheckUntested.store(0, std::memory_order_relaxed);
+			recheckMoved.store(0, std::memory_order_relaxed);
 
 			resourceSetupDurationMS = 0.0f;
 			recreateDurationMS = 0.0f;
@@ -351,12 +365,19 @@ struct HiZOcclusion : OverlayFeature
 	{
 		RE::NiPointer<RE::BSGeometry> geometry;
 		PassKind pass;
+		DirectX::XMFLOAT4 bounds;
+	};
+
+	struct OccludedEntry
+	{
+		RE::NiPointer<RE::BSGeometry> geometry;
+		DirectX::XMFLOAT4 bounds;  // as tested
+		bool fresh;                // culled by the applied test, not carried over
 	};
 
 	struct OcclusionTracker
 	{
-		ankerl::unordered_dense::map<RE::BSGeometry*, RE::NiPointer<RE::BSGeometry>> occluded;
-		ankerl::unordered_dense::map<RE::BSGeometry*, uint32_t> counts;
+		ankerl::unordered_dense::map<RE::BSGeometry*, OccludedEntry> occluded;
 	};
 
 	struct AsyncReadbackState
@@ -373,8 +394,16 @@ struct HiZOcclusion : OverlayFeature
 		uint32_t readIndex = 0;                                      // Next buffer to try reading from
 		uint32_t numPendingReads = 0;                                // Track how many buffers have pending reads
 		DirectX::XMFLOAT3 cameraForward[BUFFER_COUNT] = {};
+		RE::NiTransform cameraWorld[BUFFER_COUNT] = {};
+		bool hasCameraWorld[BUFFER_COUNT] = {};
 	};
 	AsyncReadbackState readbackState;
+
+	// camera placement of the applied results, the projection changes within a frame
+	RE::NiTransform appliedCameraWorld = {};
+	bool appliedCameraWorldValid = false;
+	std::atomic<uint32_t> testedViewFrame{ UINT32_MAX };
+	std::atomic<bool> testedView{ false };
 
 	// Thread-local vector to hold geometry collected by the current worker thread
 	inline static thread_local std::vector<PendingRecord> localPendingGeometry;
@@ -399,7 +428,6 @@ struct HiZOcclusion : OverlayFeature
 	DirectX::XMFLOAT3 appliedShadowForward = { 0.0f, 1.0f, 0.0f };
 	bool hasCameraHistory = false;
 	float frameRotation = 0.0f;
-	float motionMargin = 0.0f;
 
 	// Occlusion flag bit - uses unused bit 30 in NiAVObject::flags for O(1) lookup
 	// This avoids hash set lookups in hot paths (early culling hooks)
@@ -421,6 +449,78 @@ struct HiZOcclusion : OverlayFeature
 	void ExecuteVisibilityTests();
 	void ConsolidatePendingGeometry();
 
+	// cpu recheck
+	struct ViewBasis
+	{
+		float worldToCam[4][4]{};
+		float unproject[3][3]{};  // inverse of rows 0, 1, 3
+		float depthSign = 1.0f;
+		RE::NiPoint3 eye;
+		RE::NiPoint3 forward;
+		RE::NiPoint3 up;
+		RE::NiPoint3 right;
+		float guardScaleX = 0.0f;
+		float guardScaleY = 0.0f;
+		float nearPlane = 0.0f;
+		float farPlane = 0.0f;
+		bool valid = false;
+	};
+
+	struct TileSlot
+	{
+		winrt::com_ptr<ID3D11Texture2D> staging;
+		winrt::com_ptr<ID3D11Query> done;
+		ViewBasis basis;
+		uint32_t countX = 0;
+		uint32_t countY = 0;
+		uint32_t renderW = 0;
+		uint32_t renderH = 0;
+		uint32_t tileSize = 0;
+		bool pending = false;
+	};
+
+	static constexpr uint32_t kLargeRenderWidth = 2560;  // wider renders use 32 px tiles
+	static constexpr uint32_t kCoverageSamples = 2;      // lattice points per cell side
+	static constexpr uint32_t kTileSlots = 3;
+	static constexpr float kTileSky = 1e29f;
+
+	winrt::com_ptr<ID3D11Texture2D> tileDepthTexture;
+	winrt::com_ptr<ID3D11UnorderedAccessView> tileDepthUAV;
+	std::unique_ptr<ConstantBuffer> tileParamsCB;
+	std::array<TileSlot, kTileSlots> tileSlots;
+	uint32_t tileWriteIndex = 0;
+	uint32_t tileCountX = 0;
+	uint32_t tileCountY = 0;
+	uint32_t tileRenderW = 0;
+	uint32_t tileRenderH = 0;
+	uint32_t tileSize = 16;
+
+	std::mutex tileLock;
+	std::vector<DirectX::XMFLOAT4> latestTiles;  // near, far, corner, (count + 1) squared
+	ViewBasis latestBasis;
+	uint32_t latestTileCountX = 0;
+	uint32_t latestTileCountY = 0;
+	uint32_t latestRenderW = 0;
+	uint32_t latestRenderH = 0;
+	uint32_t latestTileSize = 16;
+
+	std::shared_mutex coverageLock;
+	std::atomic<uint32_t> coverageFrame{ UINT32_MAX };
+	std::vector<std::vector<float>> coverageMips;
+	std::vector<std::pair<uint32_t, uint32_t>> coverageMipSizes;
+	ViewBasis coverageBasis;
+
+	static ViewBasis CaptureBasis(const RE::NiCamera* camera);
+	bool EnsureTileResources();
+	void ReleaseTileResources();
+	void DispatchTileDepth();
+	void ReadTileDepth();
+	void BuildCoverage();
+	float SampleCoverage(float uMin, float vMin, float uMax, float vMax) const;
+	uint32_t RecheckSegment(const RE::NiPoint3& a, const RE::NiPoint3& b, float radius, bool swept) const;
+	bool IsTestedView();
+	bool HasExactResult(RE::BSGeometry* geometry, uint8_t pass);
+
 	struct HiZSettings
 	{
 		DirectX::XMFLOAT4 hiZParams;            // 16 (mipCount, conservativeBias, geometryCount, debugMode)
@@ -428,7 +528,7 @@ struct HiZOcclusion : OverlayFeature
 		DirectX::XMFLOAT4 overlayColorToggles;  // 16 (8 bits per toggle: behind|invalid|centerOff|camInside|invalidDepth|nearestOff|visible|occluded)
 
 		DirectX::XMFLOAT3 cameraWorldPos;  // 12
-		float motionMargin = 0.0f;         //  4 -> 16
+		float pad0 = 0.0f;                 //  4 -> 16
 
 		DirectX::XMFLOAT2 bufferDim;  //  8
 		DirectX::XMFLOAT2 guardBand;  //  8 -> 16

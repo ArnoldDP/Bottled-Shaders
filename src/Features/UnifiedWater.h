@@ -55,6 +55,13 @@ struct UnifiedWater : OverlayFeature
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 
+	/** @brief Hook that repairs shared reflection and normals materials left dangling by water removal before the engine reuses them. */
+	struct TESWaterSystem_AddWater
+	{
+		static void thunk(RE::TESWaterSystem* waterSystem, RE::NiAVObject* water, RE::TESWaterForm* waterType, float waterHeight, const RE::BSTArray<RE::NiPointer<RE::BSMultiBoundAABB>>* multiBounds, bool noDisplacement, bool isProcedural);
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
 	/** @brief Hook that controls water mesh sub-visibility for terrain LOD nodes. */
 	struct BGSTerrainNode_UpdateWaterMeshSubVisibility
 	{
@@ -119,6 +126,26 @@ struct UnifiedWater : OverlayFeature
 
 	/** @brief Installs engine hooks for water mesh replacement and worldspace handling. */
 	virtual void PostPostLoad() override;
+
+	/** @brief The generated flow map texture, or null when none is loaded. */
+	ID3D11ShaderResourceView* GetFlowmapSRV() const
+	{
+		RE::NiPointer<RE::NiSourceTexture> texture;
+		return flowmap && flowmap->TryGetFlowmap(texture) && texture && texture->rendererTexture ? texture->rendererTexture->resourceView : nullptr;
+	}
+
+	/** @brief How world cells map onto the flow map: a world position in cells plus the offset, divided by the size, is a flow map coordinate (the vertical one is flipped).
+	 *  @return False when no flow map is loaded. */
+	bool GetFlowmapMapping(float& a_offsetX, float& a_offsetY, float& a_width, float& a_height) const
+	{
+		if (!flowmap || flowmap->GetWidth() <= 0 || flowmap->GetHeight() <= 0)
+			return false;
+		a_offsetX = static_cast<float>(flowmap->GetOffsetX());
+		a_offsetY = static_cast<float>(flowmap->GetOffsetY());
+		a_width = static_cast<float>(flowmap->GetWidth());
+		a_height = static_cast<float>(flowmap->GetHeight());
+		return true;
+	}
 
 private:
 	RE::NiPointer<RE::BSTriShape> waterMesh;

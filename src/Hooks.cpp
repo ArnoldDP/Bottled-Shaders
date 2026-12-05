@@ -19,6 +19,8 @@
 
 #include "CSEditor/SceneManager/WeatherTransition.h"
 #include "Features/Effects11.h"
+#include "Features/ExponentialHeightFog.h"
+#include "Features/GrassLighting.h"
 #include "Features/GrassOptimizations.h"
 #include "Features/HDRDisplay.h"
 #include "Features/HiZOcclusion.h"
@@ -295,6 +297,12 @@ namespace EffectExtensions
 				globals::features::reverseZ.ClearSkyDepthBias();
 			ExternalEmittance::UpdatePermutation(pass);
 			globals::state->permutationData.EffectRadius = pass->geometry->worldBound.radius;
+			constexpr auto placedEffect = static_cast<uint32_t>(State::ExtraShaderDescriptors::PlacedEffect);
+			globals::state->permutationData.ExtraShaderDescriptor &= ~placedEffect;
+			const auto* reference = pass->geometry->GetUserData();
+			const auto* base = reference ? reference->GetBaseObject() : nullptr;
+			if (base && (base->Is(RE::FormType::MovableStatic) || base->Is(RE::FormType::Static)))
+				globals::state->permutationData.ExtraShaderDescriptor |= placedEffect;
 			if (globals::features::nightEye.loaded)
 				globals::features::nightEye.SetupGeometry(pass);
 		}
@@ -356,9 +364,8 @@ namespace GrassExtensions
 			state->SetGrassFlags(shaderProperty && shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kEffectLighting),
 				shaderProperty && shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kMenuScreen));
 
-			// Grass meshes are rooted at the model origin, so the model bound's center sits about halfway up the mesh.
 			const auto& bound = pass->geometry->GetModelData().modelBound;
-			state->permutationData.GrassCanopyHeight = bound.center.z > 1.0f ? 2.0f * bound.center.z : std::max(bound.center.z + bound.radius, 1.0f);
+			state->permutationData.GrassCanopyHeight = GrassLighting::GetCanopyHeight(bound.center.z, bound.radius);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -481,16 +488,15 @@ namespace PostProcessingExtensions
 			const auto input = static_cast<RE::RENDER_TARGET>(a3);
 			const auto output = static_cast<RE::RENDER_TARGET>(a4);
 
-			auto& nightEye = globals::features::nightEye;
 			const bool renderToUI = state->permutationData.RenderToUI;
 
 			// Effects11 replaces the pass outright; when it does, the vanilla call is skipped
 			// and HandlePostProcessing fixes up the render-target state the pass would have set.
-			if (state->HandlePostProcessing(input, output)) {
-				if (!renderToUI)
-					nightEye.RenderPostProcess(output);
+			// Night Eye grades later, before the interface (NightEye::DrawBeforeInterface).
+			if (!renderToUI)
+				globals::features::exponentialHeightFog.GradeMapWeather(input);
+			if (state->HandlePostProcessing(input, output))
 				return;
-			}
 
 			auto& postProcessing = globals::features::postProcessing;
 			const bool previousFallback = state->IsPostProcessingFallback();
@@ -502,8 +508,6 @@ namespace PostProcessingExtensions
 			func(a1, a2, source, a4, a5);
 			if (renderToUI)
 				state->SetPostProcessingFallback(previousFallback);
-			else
-				nightEye.RenderPostProcess(output);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -866,13 +870,14 @@ namespace Hooks
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 
-	// Disable scene TAA for the duration of the menu interface render, then restore it.
+	// The loading model uses the engine's jitter and temporal resolve before the menu text is drawn.
 	struct MenuManagerDrawInterfaceStart
 	{
 		static void thunk(int64_t a1)
 		{
 			const bool temporal = Util::GetTemporal();
-			Util::SetTemporal(false);
+			globals::state->UpdateSharedData(false, false);
+			Util::SetTemporal(temporal && globals::state->isLoadingMenuOpen);
 			func(a1);
 			Util::SetTemporal(temporal);
 		}
@@ -1115,12 +1120,19 @@ namespace Hooks
 	{
 		static uint64_t thunk(RE::BSGraphics::BSShaderAccumulator* accum, RE::NiAVObject* object, uint64_t flags)
 		{
+			const auto result = Register(accum, object, flags);
+			SunCascades::Record(object);
+			return result;
+		}
+
+		static uint64_t Register(RE::BSGraphics::BSShaderAccumulator* accum, RE::NiAVObject* object, uint64_t flags)
+		{
 			auto& hiz = globals::features::hiZOcclusion;
 			if (hiz.loaded && hiz.settings.enableHiZCulling) {
 				const uint32_t renderMode = accum->GetRuntimeData().renderMode;
 				const uint8_t pass = renderMode < 30 ? HiZOcclusion::GetPassKind(renderMode) : 0;
 				const bool collectStats = hiz.IsCollectingStats();
-				if (!collectStats && (pass == 0 || !hiz.settings.cullRenderMode[renderMode])) {
+				if (!collectStats && (pass == 0 || !hiz.CullsRenderMode(renderMode))) {
 					return func(accum, object, flags);
 				}
 
@@ -1145,7 +1157,7 @@ namespace Hooks
 				if (collectStats)
 					hiz.stats.renderModeCalls[renderMode].fetch_add(1, std::memory_order_relaxed);
 
-				const bool allowCulling = pass != 0 && hiz.settings.cullRenderMode[renderMode] &&
+				const bool allowCulling = pass != 0 && hiz.CullsRenderMode(renderMode) &&
 				                          (pass != HiZOcclusion::kCameraPass || HiZOcclusion::IsMainViewRegistration(renderMode, accum)) &&
 				                          !globals::features::skylighting.inOcclusion &&
 				                          !(globals::state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)) &&
@@ -1166,9 +1178,12 @@ namespace Hooks
 					if (pass == HiZOcclusion::kSunShadowPass)
 						hiz.CaptureSunShadowDirection(accum->camera);
 
-					if (pass == HiZOcclusion::kCameraPass ? hiz.IsGeometryOccluded(geo) : hiz.IsShadowCasterOccluded(geo)) {
+					if ((pass == HiZOcclusion::kCameraPass ? hiz.IsGeometryOccluded(geo) : hiz.IsShadowCasterOccluded(geo)) && hiz.IsStillHidden(geo, pass)) {
 						if (collectStats)
 							hiz.stats.earlyCulledCount.fetch_add(1, std::memory_order_relaxed);
+						if (pass == HiZOcclusion::kSunShadowPass) {
+							HiZOcclusion::MarkShadowReceiver(accum, geo);
+						}
 						return 0;
 					}
 				}
@@ -1216,6 +1231,7 @@ namespace Hooks
 				auto state = globals::state;
 				auto shaderCache = globals::shaderCache;
 				auto& vl = globals::features::volumetricLighting;
+				bool isVLGenerate = false;
 
 				if (shaderCache->IsEnabled() && state->ShaderEnabled(RE::BSShader::Type::ImageSpace)) {
 					RE::BSImagespaceShader* isShader = CurrentlyDispatchedShader;
@@ -1225,6 +1241,8 @@ namespace Hooks
 							techniqueId = 0;
 							if (CurrentlyDispatchedComputeShader->name == "ISVolumetricLightingGenerateCS"sv) {
 								isShader = vl.GetOrCreateGenerateCS(CurrentlyDispatchedComputeShader);
+								isVLGenerate = true;
+								vl.SetGenerateResources(true);
 							} else if (CurrentlyDispatchedComputeShader->name == "ISVolumetricLightingRaymarchCS"sv) {
 								isShader = vl.GetOrCreateRaymarchCS(CurrentlyDispatchedComputeShader);
 							}
@@ -1247,6 +1265,8 @@ namespace Hooks
 					}
 				}
 				func(renderer, shader, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+				if (isVLGenerate)
+					vl.SetGenerateResources(false);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
@@ -1425,6 +1445,7 @@ namespace Hooks
 			} else {
 				logger::warn("HiZ Occlusion: unexpected code at BSAccumProcess::RegisterObject call site, early culling disabled");
 			}
+			SunCascades::Install(globals::features::hiZOcclusion.cullingHookInstalled);
 		} else {
 			logger::info("HiZ Occlusion: culling is not supported on Skyrim VR, skipping it");
 		}

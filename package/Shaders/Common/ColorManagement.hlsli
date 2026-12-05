@@ -121,7 +121,7 @@ namespace Color
 #	endif
 	}
 
-	/** @brief Scales additive effects: fire gets a curve and intensity, light sprites get their intensity, anything else is left alone. */
+	/** @brief Scales additive effects: under Effects11 fire gets a curve and intensity; light sprites get their intensity; under Linear Lighting fire is curved earlier in Effect.hlsl, before its color preservation. */
 	float3 AdditiveEffect(float3 color, bool isFire, bool isLightSprite)
 	{
 #	if defined(EFFECTS11)
@@ -132,8 +132,6 @@ namespace Color
 		const float lightSpriteCurve = SharedData::enbSettings.LightSpriteCurve;
 		const float lightSpriteIntensity = SharedData::enbSettings.LightSpriteIntensity;
 #	elif defined(ENABLE_LL)
-		const float fireCurve = SharedData::linearLightingSettings.fireEffectCurve;
-		const float fireIntensity = SharedData::linearLightingSettings.fireEffectMult;
 		const float lightSpriteIntensity = SharedData::linearLightingSettings.lightSpriteEffectMult;
 #	endif
 #	if defined(EFFECTS11)
@@ -142,9 +140,7 @@ namespace Color
 		else if (isLightSprite)
 			color = pow(abs(color), lightSpriteCurve) * lightSpriteIntensity;
 #	elif defined(ENABLE_LL)
-		if (isFire)
-			color = pow(abs(color), fireCurve) * fireIntensity;
-		else if (isLightSprite)
+		if (!isFire && isLightSprite)
 			color *= lightSpriteIntensity;
 #	endif
 		return color;

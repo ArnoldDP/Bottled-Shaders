@@ -664,6 +664,12 @@ public:
 		CopyRejection rejection = CopyRejection::None;
 		bool compatible = false;
 		bool conflicts = false;
+		/// A source tombstone: lands as one, suppressing the destination's mod value.
+		bool deleted = false;
+		/// A disabled source entry: only offered over an enabled destination entry, which it disables.
+		bool paused = false;
+		/// The source leaves this destination user entry's address unset, so an overwrite removes it.
+		bool removes = false;
 	};
 
 	/// Aggregate result of one transactional copy.
@@ -1028,7 +1034,7 @@ private:
 	static const LocationSceneConfig kEmptyLocationConfig;
 	json unresolvedLocationUserSettings = json::object();
 	bool locationDataLoaded = false;
-	bool gameDataReady = false;
+	std::atomic<bool> gameDataReady = false;
 
 	using SettingAddress = SettingIdentity;
 	/** @brief One value pushed into a feature through its catalog-backed settings document. */
@@ -1278,8 +1284,8 @@ private:
 	/** @brief Records the entry's transition duration, or the global one, for its address. */
 	void RecordLocationTransitionDuration(const SettingEntry& entry, const SettingAddress& address,
 		std::map<SettingAddress, float>& transitionDurations) const;
-	/** @brief Writes one source's resolvable entries over resolved; a tombstone erases its address, so the
-	 *  layers beneath show through. */
+	/** @brief Writes one source's resolvable entries over resolved, clamped to their control's range; a
+	 *  tombstone only withholds the same set's mod value, so the layers beneath show through. */
 	void OverlayEntries(ResolvedSettingMap& resolved, const std::vector<SettingEntry>& sourceEntries,
 		SceneType type, EntrySource source,
 		std::map<SettingAddress, float>* transitionDurations = nullptr) const;

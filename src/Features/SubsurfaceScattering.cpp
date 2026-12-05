@@ -14,6 +14,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SubsurfaceScattering::DiffusionP
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	SubsurfaceScattering::Settings,
 	EnableCharacterLighting,
+	CharacterLightingStrength,
 	CharacterLightingHumanoidOnly,
 	SSMode,
 	ScatterMode,
@@ -39,6 +40,10 @@ void SubsurfaceScattering::DrawSettings()
 		ImGui::Text("%s", T(TKEY("enable_character_lighting_tooltip"), "Vanilla feature."));
 	}
 	if (settings.EnableCharacterLighting) {
+		ImGui::SliderFloat(T(TKEY("character_lighting_strength"), "Strength"), &settings.CharacterLightingStrength, 0.0f, 3.0f, "%.2f");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("character_lighting_strength_tooltip"), "How much extra ambient light characters get on surfaces facing the camera and the ground."));
+		}
 		ImGui::Checkbox(T(TKEY("character_lighting_humanoid_only"), "Humanoid Races Only"), (bool*)&settings.CharacterLightingHumanoidOnly);
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("character_lighting_humanoid_only_tooltip"), "Applies character lighting only to human, elf and beast races. Creatures such as Falmer and draugr stop glowing."));
@@ -567,6 +572,8 @@ void SubsurfaceScattering::Reset()
 	auto shaderManager = globals::game::smState;
 	auto shaderCache = globals::shaderCache;
 	shaderManager->characterLightEnabled = shaderCache->IsEnabled() ? settings.EnableCharacterLighting : true;
+	if (shaderCache->IsEnabled())
+		shaderManager->characterLightParams[2] = settings.CharacterLightingStrength;
 
 	if (updateKernels) {
 		updateKernels = false;
@@ -598,6 +605,7 @@ void SubsurfaceScattering::LoadSettings(json& o_json)
 	settings.BurleyTemporalSamples = std::clamp(settings.BurleyTemporalSamples, 1u, 32u);
 	settings.BurleyMaxHistory = std::clamp(settings.BurleyMaxHistory, 2u, 64u);
 	const Settings defaults{};
+	settings.CharacterLightingStrength = Util::ClampFinite(settings.CharacterLightingStrength, defaults.CharacterLightingStrength, 0.0f, 3.0f);
 	settings.MeanFreePathBase.w = Util::ClampFinite(settings.MeanFreePathBase.w, defaults.MeanFreePathBase.w, 0.01f, 10.0f);
 	settings.MeanFreePathHuman.w = Util::ClampFinite(settings.MeanFreePathHuman.w, defaults.MeanFreePathHuman.w, 0.01f, 10.0f);
 	settings.MeanFreePathFoliage.w = Util::ClampFinite(settings.MeanFreePathFoliage.w, defaults.MeanFreePathFoliage.w, 0.01f, 10.0f);

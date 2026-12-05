@@ -17,6 +17,7 @@
 
 #include "Features/DetailMaps.h"
 #include "Features/DynamicCubemaps.h"
+#include "Features/EyeShading.h"
 #include "Features/LandscapeSeams.h"
 #include "Features/LightLimitFix.h"
 #include "Features/RenderDoc.h"
@@ -127,8 +128,8 @@ namespace SIE
 	};
 
 	// Capacity of the preprocessor-define arrays handed to the per-type GetXShaderDefines writers, none of which
-	// bounds-check. A Lighting permutation with every feature loaded already uses about 50 entries, so 64 left
-	// room for only a handful of user "Shader Defines" before the writers ran off the end of the stack array.
+	// bounds-check. A Lighting permutation with many features loaded fills a large share of the array, and user
+	// "Shader Defines" are written in front of it, so the capacity leaves headroom past both.
 	constexpr size_t kMaxShaderDefines = 128;
 	// User defines sit in front of the generated ones; cap them so the generated set always fits behind.
 	constexpr size_t kMaxUserShaderDefines = 32;
@@ -185,11 +186,6 @@ namespace SIE
 			return nullptr;
 		}
 
-		uint32_t GetTechnique(uint32_t descriptor)
-		{
-			return 0x3F & (descriptor >> 24);
-		}
-
 		static void GetLightingShaderDefines(uint32_t descriptor, std::span<D3D_SHADER_MACRO> defines)
 		{
 			static REL::Relocation<void(uint32_t, D3D_SHADER_MACRO*)> VanillaGetLightingShaderDefines(RELOCATION_ID(101631, 108698));
@@ -207,7 +203,9 @@ namespace SIE
 				}
 			}
 			if ((descriptor & static_cast<uint32_t>(ShaderCache::LightingShaderFlags::LandscapeSeams)) != 0) {
-				defines[lastIndex++] = { "LANDSCAPE_SEAMS", nullptr };
+				const auto technique = ShaderCache::GetLightingTechnique(descriptor);
+				const bool eye = technique == ShaderCache::LightingShaderTechniques::Envmap || technique == ShaderCache::LightingShaderTechniques::Eye;
+				defines[lastIndex++] = { eye ? "EYE_SHADING" : "LANDSCAPE_SEAMS", nullptr };
 			}
 			if ((descriptor & static_cast<uint32_t>(ShaderCache::LightingShaderFlags::Reflections)) != 0) {
 				defines[lastIndex++] = { "CUBEMAP_REFLECTIONS", nullptr };
@@ -2930,6 +2928,13 @@ namespace SIE
 		if ((descriptor & derived) != 0)
 			return;
 
+		const auto technique = static_cast<Techniques>(0x3F & (descriptor >> 24));
+		constexpr uint32_t seams = static_cast<uint32_t>(Flags::LandscapeSeams);
+		if ((descriptor & seams) != 0 && (technique == Techniques::Envmap || technique == Techniques::Eye))
+			return;
+
+		if (globals::features::eyeShading.ShouldPrecompile(descriptor))
+			std::ignore = GetPixelShader(shader, descriptor | static_cast<uint32_t>(Flags::EyeShading), true);
 		if (const auto lite = GetLiteLightingDescriptor(descriptor))
 			std::ignore = GetPixelShader(shader, lite, true);
 		if (globals::features::detailMaps.ShouldPrecompile(descriptor))
@@ -2937,8 +2942,6 @@ namespace SIE
 		if (IsReflectionsCandidate(descriptor))
 			std::ignore = GetPixelShader(shader, descriptor | static_cast<uint32_t>(Flags::Reflections), true);
 
-		constexpr uint32_t seams = static_cast<uint32_t>(Flags::LandscapeSeams);
-		const auto technique = static_cast<Techniques>(0x3F & (descriptor >> 24));
 		if ((descriptor & seams) == 0 && (descriptor & static_cast<uint32_t>(Flags::Deferred)) != 0 && globals::features::landscapeSeams.IsRenderable() &&
 			(technique == Techniques::MTLand || technique == Techniques::MTLandLODBlend))
 			std::ignore = GetPixelShader(shader, descriptor | seams, true);
@@ -3464,7 +3467,7 @@ namespace SIE
 		managementThread = GetCurrentThread();
 		SetThreadPriority(managementThread, THREAD_PRIORITY_BELOW_NORMAL);
 		while (!stoken.stop_requested()) {
-			auto next = compilationSet.TryTakeNext(stoken);
+			auto next = compilationSet.TryTakeNext(*this, stoken);
 			if (!next.has_value()) {
 				if (stoken.stop_requested())
 					break;  // exit because thread told to end
@@ -3693,24 +3696,23 @@ namespace SIE
 		return priority;
 	}
 
-	std::optional<std::variant<ShaderCompilationTask, std::function<void()>>> CompilationSet::TryTakeNext(std::stop_token stoken)
+	std::optional<std::variant<ShaderCompilationTask, std::function<void()>>> CompilationSet::TryTakeNext(ShaderCache& shaderCache, std::stop_token stoken)
 	{
 		std::unique_lock lock(compilationMutex);
-		auto shaderCache = globals::shaderCache;
 		if (!conditionVariable.wait(
 				lock, stoken,
 				[this, &shaderCache]() { return (!availableTasks.empty() || !demandedTasks.empty() || !pendingAuxTasks.empty()) &&
 			                                    // Count matrix and auxiliary tasks; ReleaseDispatchSlot()
 			                                    // decrements under this mutex before notifying the waiter.
 			                                    static_cast<int32_t>(dispatchedTasksInFlight.load(std::memory_order_relaxed)) <
-			                                        (!shaderCache->backgroundCompilation ? shaderCache->compilationThreadCount : shaderCache->backgroundCompilationThreadCount); })) {
+			                                        (!shaderCache.backgroundCompilation ? shaderCache.compilationThreadCount : shaderCache.backgroundCompilationThreadCount); })) {
 			/*Woke up because of a stop request. */
 			return std::nullopt;
 		}
 		// Session clock is now managed by CompilationSet::Add(); this branch is kept
 		// as a safety net but will not trigger because totalTasks is incremented
 		// before the conditionVariable notification.
-		if (!shaderCache->IsCompiling()) {
+		if (!shaderCache.IsCompiling()) {
 			QueryPerformanceCounter(&lastReset);
 			lastCalculation = lastReset;
 		}

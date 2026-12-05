@@ -94,11 +94,14 @@ float3 ClampDenoiserRadiance(float3 radiance)
 
 static const float SSGI_NORMAL_BIAS = 0.01;
 static const uint SSGI_MAX_RAY = 32;
-static const uint SSGI_ROTATION_COUNT = 1;
-static const uint SSGI_FALLBACK_SAMPLE_COUNT = 4;
+#ifndef SSGI_SLICES
+#	define SSGI_SLICES 1
+#endif
+static const uint SSGI_ROTATION_COUNT = SSGI_SLICES;
 static const float SSGI_EXP_FACTOR = 2.0;
 static const float SSGI_FALLBACK_POWER = 1.0;
-static const float SSGI_FALLBACK_MIP = 3.0;
+static const float SSGI_FALLBACK_MIP = 5.0;
+static const float SSGI_MAX_RADIANCE_MIP = 4.0;
 static const float SSGI_SKIN_FALLBACK_AO_SCALE = 0.5;
 
 bool IsSkinPixel(uint2 pxCoord)
@@ -204,18 +207,19 @@ void IntegrateBitfield(
 #if defined(DYNAMIC_CUBEMAPS)
 float3 SampleDiffuseFallbackCubemap(float3 worldPos, float3 worldNormal, float3 worldDir, float3 iblRatio)
 {
+	[branch] if (SharedData::InInterior)
+		return ColorManagement::SceneToLinear(Color::Ambient(max(0, SharedData::GetAmbient(worldDir))));
+
 	float3 envSampleRaw = EnvTexture.SampleLevel(samplerLinearClamp, worldDir, SSGI_FALLBACK_MIP);
+
 	float3 envColor = envSampleRaw;
 
 #	if defined(SKYLIGHTING)
-	float skylightingDiffuse = 1.0;
-	if (!SharedData::InInterior) {
-		float fadeOutFactor = Skylighting::GetFadeOutFactor(worldPos);
-		float3 skylightingNormal = normalize(float3(worldNormal.xy, max(0, worldNormal.z)));
-		float skylightingBoost = 1.0 + saturate(worldNormal.z) * (1.0 - SharedData::skylightingSettings.MinDiffuseVisibility);
-		sh2 skylightingSH = Skylighting::Sample(worldPos, worldDir);
-		skylightingDiffuse = Skylighting::EvaluateDiffuse(skylightingSH, skylightingNormal, fadeOutFactor) * skylightingBoost;
-	}
+	float fadeOutFactor = Skylighting::GetFadeOutFactor(worldPos);
+	float3 skylightingNormal = normalize(float3(worldNormal.xy, max(0, worldNormal.z)));
+	float skylightingBoost = 1.0 + saturate(worldNormal.z) * (1.0 - SharedData::skylightingSettings.MinDiffuseVisibility);
+	sh2 skylightingSH = Skylighting::Sample(worldPos, worldDir);
+	float skylightingDiffuse = Skylighting::EvaluateDiffuse(skylightingSH, skylightingNormal, fadeOutFactor) * skylightingBoost;
 #	endif
 
 #	if defined(IBL)
@@ -223,29 +227,22 @@ float3 SampleDiffuseFallbackCubemap(float3 worldPos, float3 worldNormal, float3 
 		uint dalcMode = SharedData::iblSettings.DALCMode;
 
 		if (dalcMode >= 2) {
-			// Mode 2: DALC-normalized env scaled by DALCAmount
 			float envLum = Color::RGBToLuminance(EnvTexture.SampleLevel(samplerLinearClamp, worldDir, 15));
 			float3 dalc = Color::Ambient(max(0, SharedData::GetAmbient(worldDir)));
 			envColor = (Color::RGBToLuminance(envSampleRaw) / max(envLum, 0.001)) * dalc * SharedData::iblSettings.DALCAmount;
 		} else {
-			// Mode 0/1: ratio-based
 			float3 saturatedEnv = Color::Saturation(envSampleRaw, SharedData::iblSettings.EnvIBLSaturation);
 			envColor = saturatedEnv * iblRatio * SharedData::iblSettings.EnvIBLScale;
 		}
 
-		float3 reflectionColor = 0;
-		if (!SharedData::InInterior) {
-			float3 skySample = ReflectionCubemap.SampleLevel(samplerLinearClamp, worldDir, SSGI_FALLBACK_MIP);
-			float3 skyColor = Color::Saturation(skySample, SharedData::iblSettings.SkyIBLSaturation) * SharedData::iblSettings.SkyIBLScale;
+		float3 skySample = ReflectionCubemap.SampleLevel(samplerLinearClamp, worldDir, SSGI_FALLBACK_MIP);
+		float3 reflectionColor = Color::Saturation(skySample, SharedData::iblSettings.SkyIBLSaturation) * SharedData::iblSettings.SkyIBLScale;
 #		if defined(SKYLIGHTING)
-			skyColor *= skylightingDiffuse;
-			if (SharedData::iblSettings.SkylightingAffectsEnv != 0)
-				envColor *= skylightingDiffuse;
+		reflectionColor *= skylightingDiffuse;
+		if (SharedData::iblSettings.SkylightingAffectsEnv != 0)
+			envColor *= skylightingDiffuse;
 #		endif
-			reflectionColor = skyColor;
-			envColor += skyColor;
-		}
-		envColor = ColorManagement::SceneToLinear(envColor);
+		envColor = ColorManagement::SceneToLinear(envColor + reflectionColor);
 		envColor = ImageBasedLighting::ApplyIBLReflectionFallback(envColor, ColorManagement::SceneToLinear(reflectionColor), worldPos);
 	} else
 #	endif
@@ -253,8 +250,7 @@ float3 SampleDiffuseFallbackCubemap(float3 worldPos, float3 worldNormal, float3 
 		float3 directionalAmbient = Color::Ambient(max(0, SharedData::GetAmbient(worldDir)));
 		envColor = ColorManagement::SceneToLinear(directionalAmbient);
 #	if defined(SKYLIGHTING)
-		if (!SharedData::InInterior)
-			envColor *= skylightingDiffuse;
+		envColor *= skylightingDiffuse;
 #	endif
 	}
 
@@ -374,8 +370,9 @@ void CalculateGI(
 						normalSample, true,
 						scalarWeight, directionWeight);
 
+					float radianceMip = clamp(log2(max(2.0 * s * screenspaceRadius * rcpNumSteps, 1.0)), 0.0, SSGI_MAX_RADIANCE_MIP);
 					float3 sampleRadiance = max(
-						srcRadiance.SampleLevel(samplerPointClamp, sampleUV * OUT_FRAME_SCALE, mipLevel).rgb,
+						srcRadiance.SampleLevel(samplerLinearClamp, sampleUV * OUT_FRAME_SCALE, radianceMip).rgb,
 						0);
 					float sampleLuminance = _NRD_LinearToYCoCg(sampleRadiance).x;
 					if (scalarWeight > 0.0) {
@@ -401,29 +398,20 @@ void CalculateGI(
 			[branch] if (SharedData::iblSettings.EnableIBL && SharedData::iblSettings.DALCMode < 2)
 				iblRatio = ImageBasedLighting::GetIBLRatio();
 #	endif
-			[unroll] for (uint j = 0; j < SSGI_FALLBACK_SAMPLE_COUNT; j++)
-			{
-				uint maskSize = SSGI_MAX_RAY / SSGI_FALLBACK_SAMPLE_COUNT;
-				uint mask = 0xFFFFFFFFu >> (SSGI_MAX_RAY - maskSize);
-				uint bitOffset = j * maskSize;
-				uint openBitfield = (~globalOccludedBitfield) & (mask << bitOffset);
-				float openWeight;
-				float3 openDirectionWeight;
-				IntegrateBitfield(
-					openBitfield,
-					projectedNormalNormalized, projectedNormalTangent,
-					projectedNormalLength, sinN, cosN,
-					float3(0, 0, 0), false,
-					openWeight, openDirectionWeight);
+			float openWeight;
+			float3 openDirectionWeight;
+			IntegrateBitfield(
+				~globalOccludedBitfield,
+				projectedNormalNormalized, projectedNormalTangent,
+				projectedNormalLength, sinN, cosN,
+				float3(0, 0, 0), false,
+				openWeight, openDirectionWeight);
 
-				if (openWeight <= 0)
-					continue;
-
+			if (openWeight > 0) {
 				float3 rayDir = normalize(openDirectionWeight / openWeight);
 				float3 worldDir = ViewToWorldVector(rayDir, FrameBuffer::CameraViewInverse);
 				float3 fallbackSample = SampleDiffuseFallbackCubemap(worldPos, worldNormal, worldDir, iblRatio);
-				float3 contrib = fallbackSample * openWeight;
-				fallbackRadiance += contrib;
+				fallbackRadiance += fallbackSample * openWeight;
 #	ifdef SSGI_SH
 				fallbackDirection += openDirectionWeight * _NRD_LinearToYCoCg(fallbackSample).x;
 #	endif

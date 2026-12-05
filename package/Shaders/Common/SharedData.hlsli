@@ -454,15 +454,10 @@ namespace SharedData
 		uint pad0;
 	};
 
-	struct PostProcessingSettings
+	struct FireColorSettings
 	{
-		uint EnableFire;
-		float FireIntensity;
-		float FireCurve;
-		float LightSpriteIntensity;
-		float LightSpriteCurve;
-		float FireColorPreservation;
-		float2 pad0;
+		float ColorPreservation;
+		float3 pad0;
 	};
 
 	struct ViewAtmosphereSettings
@@ -744,7 +739,7 @@ namespace SharedData
 		uint dirLightDiskIndex;
 		float4 dirLightDisc;
 		float4 diskBillboardScale;
-		float4 moonDiscRadiance[2];  // Masser, Secunda; w = 0: rgb is radiance per texture colour, 1: rgb is mean * solid angle / light Y for the glare tint, -1: vanilla
+		float4 moonDisc[2];  // Masser, Secunda; rgb = light hue at luminance 1 replacing the glare hue (0 keeps the glare), w = gain from Lunar Illuminance
 	};
 
 	struct RainRefractionSettings
@@ -776,13 +771,18 @@ namespace SharedData
 		float auroraTime;
 
 		float auroraLighting;
-		float3 pad0;
+		float galaxyIntensity;
+		float galaxyDust;
+		uint galaxyProcedural;
 
 		float3 shootingStarHead;
 		float shootingStarIntensity;
 
 		float3 shootingStarTail;
 		float shootingStarWidth;
+
+		uint galaxyStyle;
+		float3 galaxyPad;
 	};
 
 	struct NightEyeSettings
@@ -792,6 +792,68 @@ namespace SharedData
 		float4 Enemy;
 		float4 Ally;
 		float4 Neutral;
+	};
+
+	struct WaterCustomizationSettings
+	{
+		float Brightness;
+		float ReflectionAmount;
+		float RefractionAmount;
+		float SunSpecularMultiplier;
+		float WaveAmplitude;
+		float FresnelMin;
+		float FresnelMax;
+		float Muddiness;
+		float CausticsStrength;
+		float CausticsTiling;
+		float CausticsSpeed;
+		float CausticsDispersion;
+		float ParallaxStrength;
+		uint ParallaxQuality;
+		float2 pad0;
+	};
+
+	struct EyeShadingSettings
+	{
+		float CorneaRoughness;
+		float CorneaReflectance;
+		float IrisDepth;
+		float ScleraOcclusion;
+	};
+
+	struct IceCoverSettings
+	{
+		uint LakeCount;
+		float Hours;
+		float RefreezeHours;
+		float Opacity;
+
+		int2 Origin;
+		int2 LandOrigin;
+
+		uint LandSize;
+		uint FarIce;
+		float SeaHeight;
+		float pad;
+
+		uint4 ValidBlocks[2];
+
+		float4 LakeBounds[16];
+		float4 LakeHeights[4];
+		float4 LakeShelves[4];
+		float4 LakeLevels[4];
+	};
+
+	struct WaterEffectsSettings
+	{
+		uint Underwater;
+		float Clarity;
+		float ColorShift;
+		float DepthDarkening;
+		float ShaftIntensity;
+		float ShaftLength;
+		uint ShaftSteps;
+		float SurfaceHeight;
 	};
 
 	cbuffer FeatureData : register(b6)
@@ -825,9 +887,13 @@ namespace SharedData
 		ProceduralNightSkySettings proceduralNightSkySettings;
 		SSGISettings ssgiSettings;
 		SSRSettings ssrSettings;
-		PostProcessingSettings postProcessingSettings;
+		FireColorSettings fireColorSettings;
 		PhysSkyData physSkyData;
 		ViewAtmosphereSettings viewAtmosphereSettings;
+		WaterCustomizationSettings waterCustomizationSettings;
+		EyeShadingSettings eyeShadingSettings;
+		IceCoverSettings iceCoverSettings;
+		WaterEffectsSettings waterEffectsSettings;
 	};
 
 	Texture2D<float4> DepthTexture : register(t17);

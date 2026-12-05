@@ -4,7 +4,6 @@
 #include "Features/PostProcessing.h"
 #include "Features/Upscaling.h"
 #include "ShaderCache.h"
-#include "State.h"
 #include "Util.h"
 
 #include <cstdio>
@@ -33,14 +32,10 @@ void MotionBlur::SetupResources()
 		.MaxLOD = D3D11_FLOAT32_MAX
 	};
 
-	linearSampler = nullptr;
-	DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, linearSampler.put()));
-	Util::SetResourceName(linearSampler.get(), "MotionBlur::LinearSampler");
+	device->CreateSamplerState(&samplerDesc, linearSampler.put());
 
 	samplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
-	pointSampler = nullptr;
-	DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, pointSampler.put()));
-	Util::SetResourceName(pointSampler.get(), "MotionBlur::PointSampler");
+	device->CreateSamplerState(&samplerDesc, pointSampler.put());
 
 	// Compile shaders
 	CompileComputeShaders();
@@ -58,8 +53,8 @@ void MotionBlur::SetupResources()
 	// Create the actual D3D constant buffers
 	try {
 		// Create constant buffers using the ConstantBuffer helper class
-		blurConstantBufferObj = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<MotionBlurConstantBuffer>(), "MotionBlur::BlurConstants");
-		reductionPassConstantBufferObj = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<ReductionPassConstantBuffer>(), "MotionBlur::ReductionConstants");
+		blurConstantBufferObj = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<MotionBlurConstantBuffer>());
+		reductionPassConstantBufferObj = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<ReductionPassConstantBuffer>());
 
 		// Initial update
 		blurConstantBufferObj->Update(motionBlurCB);
@@ -106,7 +101,6 @@ void MotionBlur::ClearShaderCache()
 
 	lastWidth = lastHeight = 0;
 
-	globals::shaderCache->InvalidateShaderSources();
 	CompileComputeShaders();
 }
 
@@ -114,6 +108,9 @@ void MotionBlur::RestoreDefaultSettings()
 {
 	// Reset to defaults
 	settings = Settings{};
+	settings.VelocityScale = 300.0f;
+	settings.SampleCount = 8;  // 8 base samples = 16 actual samples
+	settings.ScalePreset = MotionScale::Medium;
 }
 
 void MotionBlur::LoadSettings(json& j)
@@ -173,7 +170,7 @@ void MotionBlur::DrawSettings()
 	}
 
 	// Samples (each UI sample represents 2 actual samples)
-	ImGui::SliderInt(T("feature.post_processing.motion_blur.samples", "Samples"), &settings.SampleCount, 8, 16, "%d", ImGuiSliderFlags_AlwaysClamp);
+	ImGui::SliderInt(T("feature.post_processing.motion_blur.samples", "Samples"), &settings.SampleCount, 8, 16, "%d");
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::TextUnformatted(T("feature.post_processing.motion_blur.sample_count_is_doubled_internally_for_smoother_results", "Sample count is doubled internally for smoother results.\nMore samples = better quality but slower performance"));
 }
@@ -318,15 +315,15 @@ bool MotionBlur::CheckAndResizeResources(const TextureInfo& inout_tex)
 				.Texture2D = { .MipSlice = 0 }
 			};
 
-			horizontalPassTexture = eastl::make_unique<Texture2D>(horizontalDesc, "MotionBlur::HorizontalPass");
+			horizontalPassTexture = eastl::make_unique<Texture2D>(horizontalDesc);
 			horizontalPassTexture->CreateSRV(gridSrvDesc);
 			horizontalPassTexture->CreateUAV(gridUavDesc);
 
-			verticalPassTexture = eastl::make_unique<Texture2D>(gridDesc, "MotionBlur::VerticalPass");
+			verticalPassTexture = eastl::make_unique<Texture2D>(gridDesc);
 			verticalPassTexture->CreateSRV(gridSrvDesc);
 			verticalPassTexture->CreateUAV(gridUavDesc);
 
-			neighborMaxTexture = eastl::make_unique<Texture2D>(gridDesc, "MotionBlur::NeighborMax");
+			neighborMaxTexture = eastl::make_unique<Texture2D>(gridDesc);
 			neighborMaxTexture->CreateSRV(gridSrvDesc);
 			neighborMaxTexture->CreateUAV(gridUavDesc);
 
@@ -347,14 +344,9 @@ bool MotionBlur::CheckAndResizeResources(const TextureInfo& inout_tex)
 				.Texture2D = { .MipSlice = 0 }
 			};
 
-			blurOutputTexture = eastl::make_unique<Texture2D>(blurDesc, "MotionBlur::BlurOutput");
+			blurOutputTexture = eastl::make_unique<Texture2D>(blurDesc);
 			blurOutputTexture->CreateSRV(blurSrvDesc);
 			blurOutputTexture->CreateUAV(blurUavDesc);
-
-			if (auto context = globals::d3d::context; context && blurOutputTexture->uav) {
-				const float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-				context->ClearUnorderedAccessViewFloat(blurOutputTexture->uav.get(), clearColor);
-			}
 		} catch (const std::exception& e) {
 			logger::error("Motion blur error creating textures: {}", e.what());
 			return false;
@@ -513,7 +505,7 @@ void MotionBlur::ExecuteHorizontalPass()
 
 	// Dispatch horizontal pass: output is [GRID_SIZE × height], so dispatch covers grid width and full height
 	uint32_t dispatchX = (FixedGridSize + 7) / 8;
-	uint32_t dispatchY = (horizontalPassTexture->desc.Height + 7) / 8;
+	uint32_t dispatchY = (dynamicHeight + 7) / 8;
 	context->Dispatch(dispatchX, dispatchY, 1);
 
 	ClearComputeResources(1);
@@ -563,9 +555,6 @@ void MotionBlur::ExecuteBlurPass(TextureInfo& inout_tex)
 	ID3D11SamplerState* samplers[] = { linearSampler.get(), pointSampler.get() };
 	context->CSSetSamplers(0, 2, samplers);
 
-	auto* sharedDataBuf = globals::state->sharedDataCB->CB();
-	context->CSSetConstantBuffers(5, 1, &sharedDataBuf);
-
 	// Setup blur pass
 	ID3D11ShaderResourceView* srvs[] = { inout_tex.srv, velocitySRV, neighborMaxTexture->srv.get(), depthSRV };
 	ID3D11Buffer* blurCB = blurConstantBufferObj->CB();
@@ -575,13 +564,6 @@ void MotionBlur::ExecuteBlurPass(TextureInfo& inout_tex)
 	// Dispatch blur pass at dynamic resolution (full-screen blur)
 	uint32_t dispatchX = (dynamicWidth + 7) / 8;
 	uint32_t dispatchY = (dynamicHeight + 7) / 8;
-	if (dispatchX == 0 || dispatchY == 0) {
-		ClearComputeResources(4);
-		ID3D11SamplerState* nullSamplersEarly[2] = { nullptr, nullptr };
-		context->CSSetSamplers(0, 2, nullSamplersEarly);
-		context->CSSetShader(nullptr, nullptr, 0);
-		return;
-	}
 	context->Dispatch(dispatchX, dispatchY, 1);
 
 	// Cleanup

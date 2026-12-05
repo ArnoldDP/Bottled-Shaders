@@ -3,7 +3,6 @@
 
 #include "Features/PostProcessing.h"
 #include "RasterPass.h"
-#include "ShaderCache.h"
 #include "State.h"
 #include "Util.h"
 
@@ -246,7 +245,6 @@ void PhysicalLens::ClearShaderCache()
 	ghostWaveValid = false;
 	lastGhostFrame = ~0u;
 	shadersRequested = false;
-	globals::shaderCache->InvalidateShaderSources();
 	if (IsActive() && resourcesReady)
 		CompileShaders();
 }

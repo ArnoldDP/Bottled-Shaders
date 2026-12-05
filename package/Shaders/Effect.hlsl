@@ -492,19 +492,24 @@ cbuffer PerGeometry : register(b2)
 
 #	include "Common/ShadowSampling.hlsli"
 
+#	if defined(SNOW_COVER)
+#		include "Common/BRDF.hlsli"
+#		include "IceCover/IceCover.hlsli"
+#	endif
+
+/** @brief Share of an authored, unlit colour kept under the given light: all of it from unit luminance up, proportionally less below. */
+float GetAuthoredColorScale(float3 light)
+{
+	return saturate(Color::RGBToLuminance(light));
+}
+
 #	if defined(LIGHTING)
 float3 GetLightingColor(float3 msPosition, float3 worldPosition, float2 screenPosition, inout float shadowVariance)
 {
-	float3 color = DLightColor.xyz * Color::EffectLightingScale;
 	const float3 sceneAmbientColor = ShadowSampling::GetAmbientLighting(worldPosition);
-	bool suppressExternalEmittance = SharedData::InInterior && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::SuppressExternalEmittance);
-	if (suppressExternalEmittance) {
-		color = sceneAmbientColor + ShadowSampling::GetDirectionalLighting();
-	}
-
-	float3 dirColor;
-	float3 ambientColor;
-	ShadowSampling::ExtractLightingFromAmbient(color, sceneAmbientColor, dirColor, ambientColor);
+	const float sceneLightingScale = Color::EffectLightingScale;
+	float3 dirColor = ShadowSampling::GetDirectionalLighting() * sceneLightingScale;
+	float3 ambientColor = sceneAmbientColor * sceneLightingScale;
 
 #		if defined(EFFECTS11)
 	if (SharedData::enbSettings.EnableParticle) {
@@ -536,8 +541,10 @@ float3 GetLightingColor(float3 msPosition, float3 worldPosition, float2 screenPo
 #		endif
 
 #		if defined(PHYSICAL_SKY)
-	if (SharedData::physSkyData.enabled)
+	if (SharedData::physSkyData.enabled) {
 		dirColor *= PhysSky::SampleDirLightTr(SampDepthSampler);
+		dirColor *= PhysSky::GetDirlightTransmittance(worldPosition + FrameBuffer::CameraPosAdjust.xyz, SampDepthSampler, true);
+	}
 #		endif
 
 #		if defined(SKYLIGHTING)
@@ -556,7 +563,7 @@ float3 GetLightingColor(float3 msPosition, float3 worldPosition, float2 screenPo
 	}
 #		endif
 
-	color = dirColor + ambientColor;
+	float3 color = dirColor + ambientColor;
 
 #		if defined(LIGHT_LIMIT_FIX)
 	if (!(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld))
@@ -616,10 +623,20 @@ float GetViewRayShadow(float3 worldPosition, float2 screenPosition, float depth)
 	return shadow;
 }
 
-/** @brief Takes the shadowed share of the sun out of a lit colour; unshadowed, the colour is unchanged. */
-float3 GetLightingShadow(float3 color, float3 worldPosition, float2 screenPosition, float depth, inout float shadowVariance)
+/** @brief Scene light with the view-ray and shadow-map shadowed share of the directional light removed and the sky share occluded by Skylighting; unshadowed and unoccluded, it equals sceneLight. */
+float3 GetShadowedSceneLight(float3 sceneLight, float3 worldPosition, float2 screenPosition, float depth, inout float shadowVariance)
 {
 	float shadow = GetViewRayShadow(worldPosition, screenPosition, depth);
+
+#		if defined(VOLUMETRIC_SHADOWS)
+	if ((Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld) && ShadowSampling::HasDirectionalShadows()) {
+		const float3 viewDirection = normalize(worldPosition);
+		const float mapRayLength = min(Permutation::EffectRadius * 0.2, 256.0);
+		float unusedSurfaceShadow;
+		shadow *= VolumetricShadows::GetVSMShadow3D(worldPosition - viewDirection * mapRayLength, worldPosition + viewDirection * mapRayLength,
+			Random::InterleavedGradientNoise(screenPosition, SharedData::FrameCount), 4, unusedSurfaceShadow);
+	}
+#		endif
 
 	shadowVariance = 1.0 - sqrt(saturate(fwidth(shadow)));
 
@@ -635,9 +652,17 @@ float3 GetLightingShadow(float3 color, float3 worldPosition, float2 screenPositi
 		sunlightTransmission *= PhysSky::SampleDirLightTr(SampDepthSampler);
 #		endif
 
-	float3 dirLight = ShadowSampling::GetDirectionalLighting();
-	float3 sceneLight = ShadowSampling::GetSceneLightingColor(worldPosition);
-	return color * (1.0 - saturate(dirLight * (1.0 - sunlightTransmission) / max(sceneLight, EPSILON_DIVISION)));
+	const float3 dirLight = ShadowSampling::GetDirectionalLighting();
+	float3 skyLight = max(sceneLight - dirLight, 0.0);
+
+#		if defined(SKYLIGHTING)
+	if ((Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld) && !SharedData::InInterior) {
+		sh2 skylightingSH = Skylighting::SampleNoBias(worldPosition);
+		skyLight = ColorManagement::SceneColor::ScaleByLinear(skyLight, Skylighting::EvaluateDiffuse(skylightingSH, float3(0, 0, 1), Skylighting::GetFadeOutFactor(worldPosition)));
+	}
+#		endif
+
+	return max(skyLight + dirLight * sunlightTransmission, 0.0);
 }
 #	endif
 
@@ -766,6 +791,7 @@ PS_OUTPUT main(PS_INPUT input)
 
 	float lightingInfluence = LightingInfluence.x;
 	float3 propertyColor = PropertyColor.xyz;
+	float unlitScale = 1.0;
 	float shadowVariance = 1.0;
 
 	bool isFire = false;
@@ -922,38 +948,38 @@ PS_OUTPUT main(PS_INPUT input)
 	}
 #	endif
 
+	const float3 fireColor = max(baseColor.xyz, 0.0);
+	float fireIntensity = 1.0;
 #	if defined(EFFECTS11)
 	if (SharedData::enbSettings.Enable) {
 		if (effectClass == EffectClass::Fire)
 			baseColor.xyz = pow(max(baseColor.xyz, 0.0), SharedData::enbSettings.FireCurve) * SharedData::enbSettings.FireIntensity;
 		else if (effectClass == EffectClass::LightSprite)
 			baseColor.xyz = pow(max(baseColor.xyz, 0.0), SharedData::enbSettings.LightSpriteCurve) * SharedData::enbSettings.LightSpriteIntensity;
-	} else
+		fireIntensity = SharedData::enbSettings.FireIntensity;
+	}
+#	elif defined(ENABLE_LL)
+	const bool isFireClass = GetEffectClass() == EffectClass::Fire;
+	if (isFireClass) {
+		baseColor.xyz = pow(fireColor, SharedData::linearLightingSettings.fireEffectCurve) * SharedData::linearLightingSettings.fireEffectMult;
+		fireIntensity = SharedData::linearLightingSettings.fireEffectMult;
+	}
 #	endif
-	[branch] if (SharedData::postProcessingSettings.EnableFire)
+	const float fireColorPreservation = SharedData::fireColorSettings.ColorPreservation;
+	[branch] if (fireColorPreservation > 0.0 && GetEffectClass() == EffectClass::Fire)
 	{
-		const uint additiveClass = GetEffectClass();
-		if (additiveClass == EffectClass::Fire) {
-			const float3 fireColor = max(baseColor.xyz, 0.0);
-			baseColor.xyz = pow(fireColor, SharedData::postProcessingSettings.FireCurve) * SharedData::postProcessingSettings.FireIntensity;
-			const float fireColorPreservation = SharedData::postProcessingSettings.FireColorPreservation;
-			[branch] if (fireColorPreservation > 0.0)
-			{
 #	if defined(ENABLE_ACESCG)
-				float3 authoredFire = max(AP1TosRGB(fireColor), 0.0);
+		float3 authoredFire = max(AP1TosRGB(fireColor), 0.0);
 #	else
-				float3 authoredFire = fireColor;
+		float3 authoredFire = fireColor;
 #	endif
 #	if defined(ENABLE_LL)
-				authoredFire = pow(authoredFire, 1.0 / ColorManagement::LEGACY_TEXTURE_GAMMA);
+		authoredFire = pow(authoredFire, 1.0 / ColorManagement::LEGACY_TEXTURE_GAMMA);
 #	endif
-				const float3 displayedFire = Color::LinearSRGBToWorking(pow(saturate(authoredFire * pow(max(SharedData::postProcessingSettings.FireIntensity, 0.0), 1.0 / 2.2)), 2.2));
-				const float displayedLuminance = Color::RGBToLuminance(displayedFire);
-				const float3 matchedFire = displayedLuminance > 1e-6 ? displayedFire * (Color::RGBToLuminance(baseColor.xyz) / displayedLuminance) : baseColor.xyz;
-				baseColor.xyz = lerp(baseColor.xyz, matchedFire, fireColorPreservation);
-			}
-		} else if (additiveClass == EffectClass::LightSprite)
-			baseColor.xyz = pow(max(baseColor.xyz, 0.0), SharedData::postProcessingSettings.LightSpriteCurve) * SharedData::postProcessingSettings.LightSpriteIntensity;
+		const float3 displayedFire = Color::LinearSRGBToWorking(pow(saturate(authoredFire * pow(max(fireIntensity, 0.0), 1.0 / 2.2)), 2.2));
+		const float displayedLuminance = Color::RGBToLuminance(displayedFire);
+		const float3 matchedFire = displayedLuminance > 1e-6 ? displayedFire * (Color::RGBToLuminance(baseColor.xyz) / displayedLuminance) : baseColor.xyz;
+		baseColor.xyz = lerp(baseColor.xyz, matchedFire, fireColorPreservation);
 	}
 
 #	if !defined(MOTIONVECTORS_NORMALS)
@@ -1005,6 +1031,7 @@ PS_OUTPUT main(PS_INPUT input)
 	}
 
 #		endif
+	unlitScale = GetAuthoredColorScale(propertyColor);
 #	elif defined(MEMBRANE)
 	propertyColor *= 0;
 	lightingInfluence = 0;
@@ -1015,7 +1042,7 @@ PS_OUTPUT main(PS_INPUT input)
 		propertyColor *= Color::ParticleEffectMult();
 #	endif
 
-	float3 lightColor = lerp(baseColor.xyz, propertyColor * baseColor.xyz, lightingInfluence);
+	float3 lightColor = lerp(baseColor.xyz * unlitScale, propertyColor * baseColor.xyz, lightingInfluence);
 
 #	if defined(ENABLE_LL) && !defined(DEFERRED) && !defined(MEMBRANE) && !defined(BLOOD) && !defined(MULTBLEND) && !defined(MULTBLEND_DECAL)
 	if ((Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::SourceAlphaBlend) &&
@@ -1032,18 +1059,15 @@ PS_OUTPUT main(PS_INPUT input)
 	applyViewRayShadow = applyViewRayShadow && !isEnbVolumetricFog;
 #		endif
 	if (applyViewRayShadow) {
-		// One call site: each GetLightingShadow inlines the whole view-ray shadow loop.
-		float3 unshadowedColor = lightColor;
+		// One call site: each GetShadowedSceneLight inlines the whole view-ray shadow loop.
+		const float3 sceneLight = ShadowSampling::GetSceneLightingColor(input.WorldPosition.xyz);
+		const float3 shadowedLight = GetShadowedSceneLight(sceneLight, input.WorldPosition.xyz, input.Position.xy, nativeDepth, shadowVariance);
 #		if defined(PHYSICAL_SKY)
-		const bool lightSkyStatics = SharedData::physSkyData.enabled && SharedData::physSkyData.lightSkyStatics;
-		if (lightSkyStatics)
-			unshadowedColor = ShadowSampling::GetSceneLightingColor(input.WorldPosition.xyz);
+		if (SharedData::physSkyData.enabled && SharedData::physSkyData.lightSkyStatics)
+			lightColor = baseColor.xyz * Color::RGBToLuminance(shadowedLight) * SharedData::physSkyData.skyStaticsBrightness / Math::PI;
+		else
 #		endif
-		lightColor = GetLightingShadow(unshadowedColor, input.WorldPosition.xyz, input.Position.xy, nativeDepth, shadowVariance);
-#		if defined(PHYSICAL_SKY)
-		if (lightSkyStatics)
-			lightColor = baseColor.xyz * lightColor * SharedData::physSkyData.skyStaticsBrightness / Math::PI;
-#		endif
+			lightColor = baseColor.xyz * Color::RGBToLuminance(propertyColor) * Color::RGBToLuminance(shadowedLight) / max(Color::RGBToLuminance(sceneLight), EPSILON_DIVISION) * GetAuthoredColorScale(sceneLight);
 	}
 #	endif
 
@@ -1174,6 +1198,12 @@ PS_OUTPUT main(PS_INPUT input)
 	finalColor.xyz *= alpha;
 #	else
 	finalColor *= composeMedium ? 1.0 : fogMul;
+#	endif
+#	if defined(SNOW_COVER) && !defined(MULTBLEND) && !defined(MULTBLEND_DECAL)
+	[branch] if (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::PlacedEffect)
+	{
+		finalColor *= 1.0 - IceCover::GetCover(input.WorldPosition.xyz);
+	}
 #	endif
 	psout.Diffuse = finalColor;
 

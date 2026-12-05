@@ -1,0 +1,111 @@
+shaders:
+    - file: SpawnCS.hlsl
+      configs:
+          CSHADER:
+              common_defines:
+                  - D3DCOMPILE_DEBUG
+                  - D3DCOMPILE_SKIP_OPTIMIZATION
+                  - COMPUTESHADER
+                  - WINPC
+                  - DX11
+              entries:
+                  - entry: SpawnCS:Compute:0
+                  - entry: SpawnCS:Compute:1
+                    defines:
+                        - SKYLIGHTING
+                  - entry: SpawnCS:Compute:2
+                    defines:
+                        - SKYLIGHTING
+                        - TERRAIN_BLENDING
+                        - EFFECTS11
+                        - REVERSE_Z
+                        - ENABLE_LL
+    - file: SimulateCS.hlsl
+      configs:
+          CSHADER:
+              common_defines:
+                  - D3DCOMPILE_DEBUG
+                  - D3DCOMPILE_SKIP_OPTIMIZATION
+                  - COMPUTESHADER
+                  - WINPC
+                  - DX11
+              entries:
+                  - entry: SimulateCS:Compute:0
+                  - entry: SimulateCS:Compute:1
+                    defines:
+                        - SKYLIGHTING
+                  - entry: SimulateCS:Compute:2
+                    defines:
+                        - SKYLIGHTING
+                        - TERRAIN_BLENDING
+                        - EFFECTS11
+                        - REVERSE_Z
+                        - ENABLE_LL
+    - file: DyeCS.hlsl
+      configs:
+          CSHADER:
+              common_defines:
+                  - D3DCOMPILE_DEBUG
+                  - D3DCOMPILE_SKIP_OPTIMIZATION
+                  - COMPUTESHADER
+                  - WINPC
+                  - DX11
+              entries:
+                  - entry: DyeCS:Compute:0
+                  - entry: DyeCS:Compute:1
+                    defines:
+                        - REVERSE_Z
+                        - ENABLE_LL
+    - file: ParticleVS.hlsl
+      configs:
+          VSHADER:
+              common_defines:
+                  - D3DCOMPILE_DEBUG
+                  - D3DCOMPILE_SKIP_OPTIMIZATION
+                  - VSHADER
+                  - WINPC
+                  - DX11
+              entries:
+                  - entry: ParticleVS:Vertex:0
+                  - entry: ParticleVS:Vertex:1
+                    defines:
+                        - REVERSE_Z
+                        - ENABLE_LL
+    - file: ParticlePS.hlsl
+      configs:
+          PSHADER:
+              common_defines:
+                  - D3DCOMPILE_DEBUG
+                  - D3DCOMPILE_SKIP_OPTIMIZATION
+                  - PSHADER
+                  - WINPC
+                  - DX11
+              entries:
+                  - entry: ParticlePS:Pixel:0
+                  - entry: ParticlePS:Pixel:1
+                    defines:
+                        - VOLUMETRIC_SHADOWS
+                  - entry: ParticlePS:Pixel:2
+                    defines:
+                        - SKYLIGHTING
+                        - IBL
+                        - EXP_HEIGHT_FOG
+                        - LIGHT_LIMIT_FIX
+                        - TERRAIN_SHADOWS
+                        - CLOUD_SHADOWS
+                        - PHYSICAL_SKY
+                        - VOLUMETRIC_SHADOWS
+                  - entry: ParticlePS:Pixel:3
+                    defines:
+                        - SKYLIGHTING
+                        - IBL
+                        - EXP_HEIGHT_FOG
+                        - LIGHT_LIMIT_FIX
+                        - TERRAIN_SHADOWS
+                        - CLOUD_SHADOWS
+                        - PHYSICAL_SKY
+                        - VOLUMETRIC_SHADOWS
+                        - EFFECTS11
+                        - TERRAIN_BLENDING
+                        - REVERSE_Z
+                        - ENABLE_LL

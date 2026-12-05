@@ -41,6 +41,8 @@ UNCATALOGED_PERSISTED_AGGREGATE_TYPES = {
     "DebugSettings",
     # Tonemap ownership switch arbitrated by State::GetTonemapOwner, not a per-scene look.
     "PostProcessing::Settings",
+    # World-map fog: scene layers never resolve while the map is open.
+    "ExponentialHeightFog::MapFogSettings",
 }
 
 PRIMITIVE_TYPES = {

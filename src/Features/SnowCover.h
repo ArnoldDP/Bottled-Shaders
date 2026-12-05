@@ -2,6 +2,7 @@
 
 #include "Buffer.h"
 #include "Feature.h"
+#include "IceCover.h"
 #include "State.h"
 #include "TruePBR.h"
 #include "Utils/FormIdParser.h"
@@ -11,7 +12,7 @@
 #pragma warning(push)
 #pragma warning(disable: 4324)
 
-struct SnowCover : Feature
+struct SnowCover : Feature, RE::BSTEventSink<RE::TESCellFullyLoadedEvent>
 {
 private:
 	static constexpr float DEFAULT_FOLIAGE_EFFECT_OFFSET = -2048.0f;  // color foliage earlier/later than snow appears
@@ -42,15 +43,13 @@ private:
 	static constexpr uint32_t FIRST_SRV_SLOT = 38;  // t38-t44, see SnowCover.hlsli
 	static constexpr uint32_t MAX_FIRE_MELT_SOURCES = 8;
 	static constexpr uint32_t MAX_TRACKED_FIRES = 64;
-	static constexpr uint32_t MAX_FIRE_BASE_CLASSIFICATIONS_PER_SCAN = 512;
 	static constexpr float FIRE_MELT_MAX_DISTANCE = 16384.0f;
 	static constexpr float FIRE_MELT_DISTANCE_FADE = 2048.0f;
 	static constexpr float FIRE_MELT_SLOT_FADE = 512.0f;
 	static constexpr float FIRE_MELT_MIN_RADIUS = 16.0f;
 	static constexpr float FIRE_MELT_MAX_RADIUS = 512.0f;
-	static constexpr float FIRE_MELT_CLUSTER_DISTANCE = 256.0f;
-	static constexpr float FIRE_MELT_MAX_REF_OFFSET = 4096.0f;
 	static constexpr float FIRE_MELT_SCAN_INTERVAL = 0.25f;
+	static constexpr std::string_view FIRE_USER_FILE = "SnowCoverUser.json";
 	static constexpr uint32_t FIRE_MELT_GRACE_SCANS = 3;
 	static constexpr float FIRE_MELT_FADE_TIME = 1.0f;
 	static constexpr uint32_t FIRE_MELT_FOOTPRINT_SAMPLES = 32;
@@ -184,10 +183,12 @@ public:
 	};
 
 	std::vector<TrackedFire> trackedFires;
-	std::vector<RE::NiBound> fireSamples;
 	std::vector<FireCluster> fireClusters;
 	std::vector<std::pair<float, uint32_t>> fireOrder;
-	ankerl::unordered_dense::map<RE::FormID, bool> fireBaseCache;
+	std::unordered_map<std::string, float> fireModels;
+	std::unordered_set<std::string> userFireModels;
+	ankerl::unordered_dense::map<RE::FormID, const float*> fireBaseCache;
+	std::string fireListStatus;
 	float fireScanTimer = FIRE_MELT_SCAN_INTERVAL;
 	bool fireMeltSnap = true;
 	Util::FrameChecker fireMeltFrame;
@@ -195,6 +196,10 @@ public:
 	void UpdateFireMelt();
 	bool ScanFireSources();
 	void UploadFireMelt();
+	void LoadFireModels();
+	void SaveUserFire(const std::string& a_model, std::optional<float> a_radius);
+	void DrawFireModels();
+	static std::string GetFireModelKey(std::string_view a_model);
 	static bool IsWorldFireSource(RE::TESBoundObject* a_base);
 	static bool IsFireGeometry(RE::BSGeometry* a_geometry);
 	static void CollectFireGeometry(RE::NiAVObject* a_object, bool a_hidden, bool& a_hasFire, std::vector<RE::NiBound>& a_samples);
@@ -209,6 +214,7 @@ public:
 	void UpdateSurvival();
 	void LoadSnowMapCpu();
 	float GetEnvironmentSnowAmount(const RE::NiPoint3& a_position);
+	float GetEnvironmentSnowAmount(const RE::NiPoint3& a_position, float a_altitude);
 
 	struct SnowMapLevel
 	{
@@ -287,7 +293,11 @@ public:
 	/** @brief Drops the accumulated snowfall and restarts its clock: both belong to the session being left. */
 	virtual void GameReset() override;
 	/** @brief Restarts the snowfall clock from the loaded save's game time. */
-	virtual void GameLoaded() override { GameReset(); }
+	virtual void GameLoaded() override
+	{
+		GameReset();
+		ice.GameLoaded();
+	}
 
 	virtual void DrawSettings();
 
@@ -301,7 +311,18 @@ public:
 	void ReleaseTextures();
 	void UpdateMapTransform();
 
-	virtual inline void PostPostLoad() override { Hooks::Install(); }
+	virtual inline void PostPostLoad() override
+	{
+		Hooks::Install();
+		ice.PostPostLoad();
+	}
+	virtual void ClearShaderCache() override { ice.ClearShaderCache(); }
+	RE::BSEventNotifyControl ProcessEvent(const RE::TESCellFullyLoadedEvent*, RE::BSTEventSource<RE::TESCellFullyLoadedEvent>*) override;
+
+	IceCover ice;
+	std::optional<float> SeasonalSnowAt(const RE::NiPoint3& a_position);
+	std::optional<float> SummerSnowAt(const RE::NiPoint3& a_position);
+	bool IsPeakWinter() const;
 
 	void BSLightingShader_Setup(RE::BSRenderPass* Pass);
 	static bool IsHarvestableFlora(RE::TESObjectREFR* a_ref);

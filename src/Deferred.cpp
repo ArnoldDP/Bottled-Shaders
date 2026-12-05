@@ -26,8 +26,14 @@
 #include "Features/SubsurfaceScattering.h"
 #include "Features/TerrainBlending.h"
 #include "Features/Upscaling.h"
+#include "Features/VolumetricLighting.h"
 
 #include "Hooks.h"
+
+namespace
+{
+	constexpr UINT FORWARD_SSGI_SLOT = 75;
+}
 
 struct DepthStates
 {
@@ -276,6 +282,10 @@ void Deferred::PrepassPasses()
 void Deferred::StartDeferred()
 {
 	sceneDepthFinal = false;
+	{
+		ID3D11ShaderResourceView* nullSRV = nullptr;
+		globals::d3d::context->PSSetShaderResources(FORWARD_SSGI_SLOT, 1, &nullSRV);
+	}
 	if (!globals::state->inWorld)
 		return;
 	globals::state->UpdateSharedData(true, false);
@@ -506,6 +516,11 @@ void Deferred::DeferredPasses()
 		context->CSSetShader(nullptr, nullptr, 0);
 	}
 
+	{
+		ID3D11ShaderResourceView* forwardSSGI = ssgi.loaded && ssgi.GetCommonBufferData().ReplaceAmbient ? ssgiOutput : nullptr;
+		context->PSSetShaderResources(FORWARD_SSGI_SLOT, 1, &forwardSSGI);
+	}
+
 	if (dynamicCubemaps.loaded)
 		dynamicCubemaps.PostDeferred();
 
@@ -513,6 +528,9 @@ void Deferred::DeferredPasses()
 		globals::features::effects11.DrawVolumetricRays();
 		globals::features::effects11.DrawSunRays();
 	}
+
+	if (globals::features::volumetricLighting.loaded)
+		globals::features::volumetricLighting.DrawSunRays();
 }
 
 void Deferred::EndDeferred()

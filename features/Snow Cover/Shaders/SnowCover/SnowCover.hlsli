@@ -15,6 +15,10 @@ namespace SnowCover
 	Texture2D<float4> IceRmaos : register(t43);
 	Texture2D<float> SnowMap : register(t44);
 
+	static const float2 TreeClump = float2(0.15, 0.45);
+	static const float TreeClumpSize = 40.0;
+	static const float TreeClumpNoise = 0.35;
+
 	// https://blog.selfshadow.com/publications/blending-in-detail/
 	// for when s = (0,0,1)
 	float3 MyReorientNormal(float3 n1, float3 n2)
@@ -170,7 +174,7 @@ namespace SnowCover
 #	endif
 
 #	if !defined(BASIC_SNOW_COVER)
-	float ApplySnowBase(float3 worldNormal, inout float2 uv, out bool alt, out float2 uvDdx, out float2 uvDdy, float disp, float3 p, float skylight, float waterDist, float viewDist, float lift)
+	float ApplySnowBase(float3 worldNormal, inout float2 uv, out bool alt, out float2 uvDdx, out float2 uvDdy, float disp, float3 p, float skylight, float waterDist, float viewDist, float lift, float cover)
 	{
 		float2 snowUV = SharedData::snowCoverSettings.UVScale * (p.xy / 100 + worldNormal.xy * disp);
 		uvDdx = ddx(snowUV);
@@ -188,7 +192,12 @@ namespace SnowCover
 #		else
 		float distMult = 1;
 #		endif
-		float mult = distMult * skylight * env_mult * smoothstep(SharedData::snowCoverSettings.minAngle, SharedData::snowCoverSettings.maxAngle, worldNormal.z);
+		float coverage = env_mult * smoothstep(SharedData::snowCoverSettings.minAngle, SharedData::snowCoverSettings.maxAngle, worldNormal.z);
+#		if defined(TREE_ANIM)
+		coverage = smoothstep(TreeClump.x, TreeClump.y, coverage + Random::perlinNoise(p / TreeClumpSize) * TreeClumpNoise);
+#		endif
+		float mult = distMult * skylight * coverage;
+		mult = max(mult, cover);
 		[branch] if (mult > 0)
 			mult *= 1 - GetFireMelt(p);
 		if (mult <= 0) {
@@ -204,11 +213,11 @@ namespace SnowCover
 	}
 
 #		if defined(TRUE_PBR)
-	float ApplySnowPBR(inout MaterialProperties material, inout float3 worldNormal, out float mult, float disp, float3 p, float skylight, float waterDist, float viewDist, float2 uv, float lift = 0)
+	float ApplySnowPBR(inout MaterialProperties material, inout float3 worldNormal, out float mult, float disp, float3 p, float skylight, float waterDist, float viewDist, float2 uv, float lift = 0, float cover = 0)
 	{
 		bool alt;
 		float2 uvDdx, uvDdy;
-		mult = ApplySnowBase(worldNormal, uv, alt, uvDdx, uvDdy, disp, p, skylight, waterDist, viewDist, lift);
+		mult = ApplySnowBase(worldNormal, uv, alt, uvDdx, uvDdy, disp, p, skylight, waterDist, viewDist, lift, cover);
 		if (mult <= 0)
 			return mult;
 		float4 rmaos;
@@ -246,11 +255,11 @@ namespace SnowCover
 	}
 #		else
 
-	float ApplySnow(inout MaterialProperties material, inout float3 worldNormal, float disp, float3 p, float skylight, float waterDist, float viewDist, float2 uv, float lift = 0)
+	float ApplySnow(inout MaterialProperties material, inout float3 worldNormal, float disp, float3 p, float skylight, float waterDist, float viewDist, float2 uv, float lift = 0, float cover = 0)
 	{
 		bool alt;
 		float2 uvDdx, uvDdy;
-		float mult = ApplySnowBase(worldNormal, uv, alt, uvDdx, uvDdy, disp, p, skylight, waterDist, viewDist, lift);
+		float mult = ApplySnowBase(worldNormal, uv, alt, uvDdx, uvDdy, disp, p, skylight, waterDist, viewDist, lift, cover);
 		if (mult <= 0.0)
 			return 0;
 		float4 rmaos;

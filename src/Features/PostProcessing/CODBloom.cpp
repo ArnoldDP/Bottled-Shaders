@@ -45,7 +45,7 @@ void CODBloom::DrawDebugSection()
 {
 	Util::SectionCard card("##CODBloomMips", ICON_TI_SPARKLES, T("feature.post_processing.codbloom.debug_card_mips", "Bloom Mips"));
 	static int mip = 0;
-	ImGui::SliderInt(T("feature.post_processing.codbloom.debug_mip_level", "Debug Mip Level"), &mip, 0, (int)s_BloomMips - 1, "%d", ImGuiSliderFlags_NoInput | ImGuiSliderFlags_AlwaysClamp);
+	ImGui::SliderInt(T("feature.post_processing.codbloom.debug_mip_level", "Debug Mip Level"), &mip, 0, (int)mipCount - 1, "%d", ImGuiSliderFlags_NoInput | ImGuiSliderFlags_AlwaysClamp);
 	Util::SettingHint(T("feature.post_processing.codbloom.debug_mip_hint", "Shows one mip of the bloom texture, from full size down to the smallest."), false);
 	if (texBloomMipSRVs[mip] && texBloom)
 		ImGui::Image(texBloomMipSRVs[mip].get(), { texBloom->desc.Width * .2f, texBloom->desc.Height * .2f });
@@ -73,7 +73,7 @@ void CODBloom::SetupResources()
 
 	logger::debug("Creating buffers...");
 	{
-		bloomCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<BloomCB>(), "CODBloom::Constants");
+		bloomCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<BloomCB>());
 	}
 
 	logger::debug("Creating 2D textures...");
@@ -90,35 +90,34 @@ void CODBloom::SetupResources()
 			.Texture2D = { .MostDetailedMip = 0, .MipLevels = 1 }
 		};
 
-		texDesc.MipLevels = srvDesc.Texture2D.MipLevels = s_BloomMips;
+		mipCount = Util::MipChainLength(texDesc.Width, texDesc.Height, s_BloomMips);
+		texBloomMipSRVs = {};
+		texBloomMipRTVs = {};
+		texDesc.MipLevels = srvDesc.Texture2D.MipLevels = mipCount;
 		texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
 		texDesc.MiscFlags = 0;
 
-		texBloom = std::make_unique<Texture2D>(texDesc, "CODBloom::Bloom");
+		texBloom = std::make_unique<Texture2D>(texDesc);
 		texBloom->CreateSRV(srvDesc);
 
 		// SRV for each mip
-		for (uint i = 0; i < s_BloomMips; i++) {
+		for (uint i = 0; i < mipCount; i++) {
 			D3D11_SHADER_RESOURCE_VIEW_DESC mipSrvDesc = {
 				.Format = texDesc.Format,
 				.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
 				.Texture2D = { .MostDetailedMip = i, .MipLevels = 1 }
 			};
-			texBloomMipSRVs[i] = nullptr;
 			DX::ThrowIfFailed(device->CreateShaderResourceView(texBloom->resource.get(), &mipSrvDesc, texBloomMipSRVs[i].put()));
-			Util::SetResourceName(texBloomMipSRVs[i].get(), "CODBloom::Bloom SRV mip%u", i);
 		}
 
 		// RTV for each mip
-		for (uint i = 0; i < s_BloomMips; i++) {
+		for (uint i = 0; i < mipCount; i++) {
 			D3D11_RENDER_TARGET_VIEW_DESC mipRtvDesc = {
 				.Format = texDesc.Format,
 				.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D,
 				.Texture2D = { .MipSlice = i }
 			};
-			texBloomMipRTVs[i] = nullptr;
 			DX::ThrowIfFailed(device->CreateRenderTargetView(texBloom->resource.get(), &mipRtvDesc, texBloomMipRTVs[i].put()));
-			Util::SetResourceName(texBloomMipRTVs[i].get(), "CODBloom::Bloom RTV mip%u", i);
 		}
 	}
 
@@ -134,9 +133,7 @@ void CODBloom::SetupResources()
 			.MaxLOD = D3D11_FLOAT32_MAX
 		};
 
-		colorSampler = nullptr;
 		DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, colorSampler.put()));
-		Util::SetResourceName(colorSampler.get(), "CODBloom::ColorSampler");
 	}
 
 	logger::debug("Creating blend states...");
@@ -154,9 +151,7 @@ void CODBloom::SetupResources()
 		blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
 		blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
 
-		upsampleBlendState = nullptr;
 		DX::ThrowIfFailed(device->CreateBlendState(&blendDesc, upsampleBlendState.put()));
-		Util::SetResourceName(upsampleBlendState.get(), "CODBloom::UpsampleBlendState");
 	}
 
 	CompileRasterShaders();
@@ -179,7 +174,6 @@ void CODBloom::ClearShaderCache()
 			}
 	}
 
-	globals::shaderCache->InvalidateShaderSources();
 	CompileRasterShaders();
 }
 
@@ -231,10 +225,15 @@ void CODBloom::Draw(TextureInfo& inout_tex)
 	context->PSSetConstantBuffers(1, 1, &cb);
 	context->PSSetSamplers(0, 1, &sampler);
 
+	// D3D mip dimensions floor at 1, so a thin axis never yields a zero-size viewport.
+	auto setMipTarget = [&](int mip) {
+		pass.SetTargets({ texBloomMipRTVs[mip].get() }, (float)std::max(1u, texBloom->desc.Width >> mip), (float)std::max(1u, texBloom->desc.Height >> mip));
+	};
+
 	// Threshold
 	{
 		globals::profiler->BeginPass("PostProcessing::CODBloom::Threshold");
-		pass.SetTargets({ texBloomMipRTVs[0].get() }, (float)texBloom->desc.Width, (float)texBloom->desc.Height);
+		setMipTarget(0);
 		srvs.at(0) = inout_tex.srv;
 		context->PSSetShaderResources(0, (uint)srvs.size(), srvs.data());
 		pass.SetShaders(vs, thresholdPS.get());
@@ -242,7 +241,7 @@ void CODBloom::Draw(TextureInfo& inout_tex)
 		globals::profiler->EndPass();
 	}
 
-	const int usedMips = static_cast<int>(settings.MipBlendFactor[s_BloomMips - 2] == 0.f && settings.MipBlendFactor[s_BloomMips - 3] == 1.f ? s_BloomMips - 1 : s_BloomMips);
+	const int usedMips = static_cast<int>(std::min<size_t>(mipCount, settings.MipBlendFactor[s_BloomMips - 2] == 0.f && settings.MipBlendFactor[s_BloomMips - 3] == 1.f ? s_BloomMips - 1 : s_BloomMips));
 
 	// Downsample
 	globals::profiler->BeginPass("PostProcessing::CODBloom::Downsample");
@@ -251,9 +250,7 @@ void CODBloom::Draw(TextureInfo& inout_tex)
 		if (i == 1)
 			pass.SetShaders(vs, downsamplePS.get());
 
-		uint mipWidth = texBloom->desc.Width >> (i + 1);
-		uint mipHeight = texBloom->desc.Height >> (i + 1);
-		pass.SetTargets({ texBloomMipRTVs[i + 1].get() }, (float)mipWidth, (float)mipHeight);
+		setMipTarget(i + 1);
 
 		srvs.fill(nullptr);
 		srvs.at(1) = texBloomMipSRVs[i].get();
@@ -265,11 +262,9 @@ void CODBloom::Draw(TextureInfo& inout_tex)
 	// upsample (ROP blend accumulates into the destination mip)
 	globals::profiler->BeginPass("PostProcessing::CODBloom::Upsample");
 	pass.SetShaders(vs, upsamplePS.get());
-	srvs.fill(nullptr);
-	context->PSSetShaderResources(0, (uint)srvs.size(), srvs.data());
 	for (int i = usedMips - 2; i >= 1; i--) {
 		cbData.UpsampleMult = 1.f;
-		if (i == s_BloomMips - 2)
+		if (i == usedMips - 2)
 			cbData.UpsampleMult = settings.MipBlendFactor[i];
 		cbData.CurrentMipMult = settings.MipBlendFactor[i - 1];
 		bloomCB->Update(cbData);
@@ -277,9 +272,7 @@ void CODBloom::Draw(TextureInfo& inout_tex)
 		float blendFactor[4] = { cbData.CurrentMipMult, cbData.CurrentMipMult, cbData.CurrentMipMult, 0.f };
 		pass.SetBlendState(upsampleBlendState.get(), blendFactor);
 
-		uint mipWidth = texBloom->desc.Width >> i;
-		uint mipHeight = texBloom->desc.Height >> i;
-		pass.SetTargets({ texBloomMipRTVs[i].get() }, (float)mipWidth, (float)mipHeight);
+		setMipTarget(i);
 
 		srvs.fill(nullptr);
 		srvs.at(1) = texBloomMipSRVs[i + 1].get();

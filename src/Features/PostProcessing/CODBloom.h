@@ -11,7 +11,6 @@ struct CODBloom : public PostProcessFeature
 	virtual inline std::string GetDisplayName() const override { return T("feature.post_processing.codbloom.name", "COD Bloom"); }
 	virtual inline std::string GetDesc() const override { return T("feature.post_processing.codbloom.description", "Bloom effect used in Call of Duty: Advanced Warfare. Expect HDR linear RGB inputs."); }
 	virtual bool WritesToMainTexture() const override { return false; }
-	virtual inline bool DisableInMainLoadingMenu() const override { return true; }
 
 	/// Get mip 1 of the accumulated bloom; Composite performs the final upsample.
 	TextureInfo GetBloomOutput() const { return outputReady ? TextureInfo{ texBloom->resource.get(), texBloomMipSRVs[1].get() } : TextureInfo{}; }
@@ -41,6 +40,7 @@ struct CODBloom : public PostProcessFeature
 	winrt::com_ptr<ID3D11SamplerState> colorSampler = nullptr;
 
 	std::unique_ptr<Texture2D> texBloom = nullptr;
+	uint mipCount = s_BloomMips;
 	std::array<winrt::com_ptr<ID3D11ShaderResourceView>, s_BloomMips> texBloomMipSRVs = { nullptr };
 	std::array<winrt::com_ptr<ID3D11RenderTargetView>, s_BloomMips> texBloomMipRTVs = { nullptr };
 

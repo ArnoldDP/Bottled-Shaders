@@ -64,7 +64,7 @@ uint2 GetVelocitySamplePosition(uint2 targetPixel, uint2 velocityDimensions)
 		float2 velocity = TexVelocity[velocityPixel].xy;
 
 		// Apply velocity scale
-		velocity *= g_VelocityParams.x * float2(1.0f, g_TargetResolution.y / max(g_TargetResolution.x, 1.0f));
+		velocity *= g_VelocityParams.x;
 
 		// Keep largest velocity
 		float velocityMagnitude = length(velocity);
@@ -77,9 +77,9 @@ uint2 GetVelocitySamplePosition(uint2 targetPixel, uint2 velocityDimensions)
 	// Encode velocity for output
 	// R: normalized x direction mapped to 0..1
 	// G: normalized y direction mapped to 0..1
-	// B: velocity magnitude scaled by 1/20
+	// B: velocity magnitude scaled to 0..1
 	float2 normalizedDir = maxVelocityMagnitude > 0.001f ? normalize(maxVelocity) : float2(0.0f, 0.0f);
-	float encodedMagnitude = maxVelocityMagnitude * 0.05f;
+	float encodedMagnitude = saturate(maxVelocityMagnitude * 0.05f);
 
 	// Create output color
 	float4 outputColor = float4(

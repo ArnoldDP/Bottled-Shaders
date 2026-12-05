@@ -33,7 +33,7 @@ void Composite::UpdateAutoEnabled()
 
 void Composite::SetupResources()
 {
-	compositeCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<CompositeCB>(), "Composite::Parameters");
+	compositeCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<CompositeCB>(), "Composite Parameters");
 	CompileRasterShaders();
 }
 
@@ -51,7 +51,6 @@ void Composite::ClearShaderCache()
 		}
 	}
 
-	globals::shaderCache->InvalidateShaderSources();
 	CompileRasterShaders();
 }
 

@@ -10,6 +10,14 @@
 #include "Common/Random.hlsli"
 #include "Common/SharedData.hlsli"
 
+#if defined(PHYSICAL_SKY)
+/** @brief True when Physical Sky replaces the vanilla cloud layers, which then draw nothing. */
+bool AreVanillaCloudsHidden()
+{
+	return SharedData::physSkyData.enabled && !SharedData::physSkyData.enableVanillaClouds;
+}
+#endif
+
 #if defined(VSHADER)
 struct VS_INPUT
 {
@@ -92,7 +100,7 @@ float GetSunGlareVisibility()
 #		else
 			bool isSky = sampleDepth >= 1.0;
 #		endif
-			visibleSamples += isSky;
+			visibleSamples += FrameBuffer::IsOutsideFrame(sampleUV) || isSky;
 		}
 		visibility = FlareOcclusion::GetVisibility(visibleSamples);
 	}
@@ -207,6 +215,13 @@ VS_OUTPUT main(VS_INPUT input)
 	vsout.WorldPosition = mul(World, inputPosition);
 	vsout.FogPosition = vsout.WorldPosition.xyz - EyePosition.xyz;
 	vsout.PreviousWorldPosition = mul(PreviousWorld, inputPosition);
+
+#	if defined(PHYSICAL_SKY) && defined(TEX) && defined(CLOUDS)
+	// Hidden in the PS anyway; reflections still feed Cloud Shadows.
+	if (AreVanillaCloudsHidden() &&
+		(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld) && !(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection))
+		vsout.Position = float4(2, 0, 0, 1);
+#	endif
 
 	return vsout;
 }
@@ -404,10 +419,10 @@ PS_OUTPUT main(PS_INPUT input)
 #		if defined(PS_CLOUDS) && defined(CLOUD_SHADOWS)
 	if (SharedData::physSkyData.enabled && SharedData::physSkyData.enableVanillaClouds)
 		baseColor.rgb = PhysSky::RelightCloud(baseColor, viewDir, float3(0, 0, 0) + viewDir * psCloudDist, PhysSky::SampTr, SampBaseSampler);
-	else if (SharedData::physSkyData.enabled && !SharedData::physSkyData.enableVanillaClouds)
+	else if (AreVanillaCloudsHidden())
 		baseColor.a = 0;  // Hide vanilla clouds when disabled
 #		elif defined(PS_CLOUDS)
-	if (SharedData::physSkyData.enabled && !SharedData::physSkyData.enableVanillaClouds)
+	if (AreVanillaCloudsHidden())
 		baseColor.a = 0;  // Hide vanilla clouds when disabled (no cloud shadows)
 #		endif
 
@@ -466,7 +481,10 @@ PS_OUTPUT main(PS_INPUT input)
 	float3 starDirection = normalize(input.StarDirection);
 	float starPixelAngle = length(fwidth(starDirection));
 	bool proceduralNightSkyActive = SharedData::proceduralNightSkySettings.enabled && (Permutation::ExtraShaderDescriptor & (Permutation::ExtraFlags::InWorld | Permutation::ExtraFlags::InReflection));
-	[branch] if (proceduralNightSkyActive)
+	bool proceduralStarField = proceduralNightSkyActive && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsStarField);
+	if (proceduralNightSkyActive && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsGalaxyLayer))
+		psout.Color.xyz *= SharedData::proceduralNightSkySettings.galaxyIntensity;
+	[branch] if (proceduralStarField)
 	{
 		float3 starTint = 1.5 * input.Color.xyz * input.Color.w;
 #				if defined(EFFECTS11)
@@ -481,12 +499,10 @@ PS_OUTPUT main(PS_INPUT input)
 	float3 vertexColor = input.Color.xyz;
 #			if defined(PHYSICAL_SKY) && defined(TEX) && !defined(DITHER) && !defined(CLOUDS) && !defined(MOONMASK)
 	if (SharedData::physSkyData.enabled && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsMoon)) {
-		const float4 discRadiance = SharedData::physSkyData.moonDiscRadiance[(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsSecunda) ? 1 : 0];
-		// Glare mode scales the glare-tinted texture so its mean integrates to the light's illuminance; a negative mode keeps the vanilla disc
-		if (discRadiance.w == 0.0)
-			vertexColor = discRadiance.rgb;
-		else if (discRadiance.w > 0.0)
-			vertexColor /= max(Color::RGBToLuminance(discRadiance.rgb * vertexColor), 1e-6);
+		const float4 disc = SharedData::physSkyData.moonDisc[(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsSecunda) ? 1 : 0];
+		if (any(disc.rgb > 0.0))
+			vertexColor = disc.rgb * Color::RGBToLuminance(vertexColor);
+		vertexColor *= disc.w;
 	}
 #			endif
 
@@ -660,7 +676,7 @@ PS_OUTPUT main(PS_INPUT input)
 #		if (defined(TEX) || defined(HORIZFADE)) && !defined(MOONMASK) && !defined(CLOUDS)
 	bool linearizeAlpha = (!Permutation::RenderToUI || inReflection) && !SharedData::physSkyData.enabled;
 #			if defined(PROCEDURAL_NIGHT_SKY) && defined(HORIZFADE)
-	linearizeAlpha = linearizeAlpha && !proceduralNightSkyActive;
+	linearizeAlpha = linearizeAlpha && !proceduralStarField;
 #			endif
 	if (linearizeAlpha) {
 		psout.Color.w = pow(saturate(psout.Color.w), TransferFunctions::GAME_GAMMA);

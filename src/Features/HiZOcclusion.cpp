@@ -1,12 +1,13 @@
 #include "HiZOcclusion.h"
 
+#include "Features/HiZOcclusion/LampShadows.h"
 #include "Features/TerrainBlending.h"
 #include "Menu.h"
-#include "Menu/Fonts.h"
 #include "ShaderCache.h"
 #include "State.h"
 #include "Util.h"
 #include "Utils/D3D.h"
+#include "Utils/DebugSection.h"
 #include "Utils/Game.h"
 #include "Utils/UI.h"
 
@@ -17,37 +18,12 @@
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	HiZOcclusion::Settings,
-	enableHiZViewer,
-	hizViewerMip,
-	hizViewerScale,
 	enableHiZCulling,
-	conservativeBias,
-	showCullingStats,
-	debugMode,
-	enableBoundsViewer,
-	boundsMaxObjects,
-	showVisTestPassed,
-	showVisInsideBounds,
-	showVisInvalidRadius,
-	showCulledFrustum,
-	showCulledNoEarlyOut,
-	cullNoEarlyOut,
-	consecutiveOccludedThreshold,
-	shadowSweepDistance,
-	guardAngle,
-	motionMarginFrames,
-	cullRenderMode)
+	sunShadowCulling,
+	staggeredSunShadows,
+	lampShadowReuse)
 
 #define I18N_KEY_PREFIX "feature.hiz_occlusion."
-
-namespace
-{
-	bool BeginSubheadingTab(const char* label)
-	{
-		MenuFonts::FontRoleGuard tabFont(Menu::FontRole::Subheading);
-		return ImGui::BeginTabItem(label);
-	}
-}
 
 namespace
 {
@@ -115,6 +91,10 @@ HiZOcclusion::~HiZOcclusion()
 	if (hiZTestCSDebug) {
 		hiZTestCSDebug->Release();
 		hiZTestCSDebug = nullptr;
+	}
+	if (hiZTileDepthCS) {
+		hiZTileDepthCS->Release();
+		hiZTileDepthCS = nullptr;
 	}
 
 	ReleaseGPUCullingResources();
@@ -240,252 +220,134 @@ void HiZOcclusion::DrawSettings()
 {
 	const auto& theme = Menu::GetSingleton()->GetTheme();
 
-	// Main toggle at the top - always visible
 	ImGui::Checkbox(T(TKEY("enable_culling"), "Enable Occlusion Culling"), &settings.enableHiZCulling);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("enable_culling_tooltip"), "Skip rendering objects hidden behind other geometry.\nImproves performance by reducing unnecessary draw calls."));
 	}
 
-	if (!settings.enableHiZCulling) {
-		ImGui::TextDisabled("%s", T(TKEY("enable_culling_hint"), "Enable occlusion culling to access settings."));
-		return;
+	{
+		auto _disabled = Util::DisableGuard(!settings.enableHiZCulling);
+		ImGui::Checkbox(T(TKEY("sun_shadow_culling"), "Sun Shadow Culling (Experimental)"), &settings.sunShadowCulling);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("sun_shadow_culling_tooltip"), "Also skips sun shadow casters whose shadow is hidden from view.\nMay cause missing or popping shadows."));
+		}
 	}
 
-	ImGui::Separator();
+	ImGui::Checkbox(T(TKEY("sun_cascades_enable"), "Staggered Sun Shadows"), &settings.staggeredSunShadows);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("sun_cascades_enable_tooltip"), "The far sun shadow cascades redraw every few frames and keep their last shadow map in between.\nThe nearest cascade still redraws every frame."));
+	}
+	if (!SunCascades::Installed()) {
+		ImGui::TextDisabled("%s", T(TKEY("sun_cascades_unavailable"), "Not available on this game version."));
+	}
 
-	const auto drawRenderModeTable = [&](const char* tableId, bool advanced) {
-		if (!ImGui::BeginTable(tableId, 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg))
-			return;
-		ImGui::TableSetupColumn(T(TKEY("render_mode_column_pass"), "Pass"));
-		ImGui::TableSetupColumn(T(TKEY("render_mode_column_test"), "Test"));
-		ImGui::TableSetupColumn(T(TKEY("render_mode_column_calls"), "Calls"));
-		ImGui::TableHeadersRow();
-		for (uint32_t i = 0; i < static_cast<uint32_t>(settings.cullRenderMode.size()); i++) {
-			if (IsAdvancedRenderMode(i) != advanced)
-				continue;
+	ImGui::Checkbox(T(TKEY("lamp_shadow_reuse"), "Shadow Reuse"), &settings.lampShadowReuse);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("lamp_shadow_reuse_tooltip"), "Lamps and sun shadows keep a copy of the shadows cast by objects that never move while the view stands still.\nOnly moving objects are redrawn each frame."));
+	}
+	if (!LampShadows::Installed()) {
+		ImGui::TextDisabled("%s", T(TKEY("lamp_shadow_reuse_unavailable"), "Not available while another mod caches lamp shadows."));
+	}
 
-			const uint8_t pass = GetPassKind(i);
-			const uint32_t calls = stats.renderModeCalls[i].load();
-			if (!pass && !calls)
-				continue;
+	ImGui::Spacing();
+	ImGui::Text("%s %s", T(TKEY("status"), "Status:"), HiZStatusToString(status));
+	if (!statusMessage.empty()) {
+		ImGui::TextColored(theme.StatusPalette.Warning, "  %s", statusMessage.c_str());
+	}
+}
 
-			ImGui::PushID(static_cast<int>(i));
-			ImGui::TableNextRow();
-			ImGui::TableNextColumn();
-			{
-				auto _disabled = Util::DisableGuard(!pass);
-				const auto label = std::format("{} ({})", GetRenderModeName(i), i);
-				bool enabled = pass && settings.cullRenderMode[i];
-				if (ImGui::Checkbox(label.c_str(), &enabled))
-					settings.cullRenderMode[i] = enabled;
+void HiZOcclusion::DrawDebugSection()
+{
+	{
+		Util::DebugSection section;
+		if (section) {
+			const auto& theme = Menu::GetSingleton()->GetTheme();
+
+			ImGui::SeparatorText(T(TKEY("visualization"), "Visualization"));
+			ImGui::Checkbox(T(TKEY("debug_mode"), "Debug mode"), &settings.debugMode);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("debug_mode_tooltip"), "Enables debug mode."));
 			}
-			ImGui::TableNextColumn();
-			if (pass == kCameraPass)
-				ImGui::TextUnformatted(T(TKEY("render_mode_test_camera"), "Camera occlusion"));
-			else if (pass == kSunShadowPass)
-				ImGui::TextUnformatted(T(TKEY("render_mode_test_shadow"), "Shadow + caster occlusion"));
-			else
-				ImGui::TextDisabled("%s", T(TKEY("render_mode_test_unsupported"), "Not cullable"));
-			ImGui::TableNextColumn();
-			ImGui::Text("%u", calls);
-			ImGui::PopID();
-		}
-		ImGui::EndTable();
-	};
 
-	if (ImGui::BeginTabBar("##HiZTabs", ImGuiTabBarFlags_None)) {
-		// General Settings Tab
-		if (BeginSubheadingTab(T(TKEY("tab_settings"), "Settings"))) {
-			if (ImGui::BeginChild("##HiZSettingsFrame", { 0, 0 }, ImGuiChildFlags_Borders)) {
-				// Culling Options
-				ImGui::SeparatorText(T(TKEY("culling_options"), "Culling Options"));
-
-				ImGui::SliderFloat(T(TKEY("conservative_bias"), "Conservative Bias"), &settings.conservativeBias, 0.000f, 0.050f, "%.3f");
-				if (auto _tt = Util::HoverTooltipWrapper()) {
-					ImGui::Text("%s", T(TKEY("conservative_bias_tooltip"),
-										  "How aggressively objects are culled, as a fraction of the occluder's distance.\n"
-										  "Lower = more culling, better performance, but may cause pop-in.\n"
-										  "Higher = safer, fewer artifacts, but less performance gain."));
-				}
-
-				ImGui::Text("%s", T(TKEY("render_mode_culling"), "Render Mode Culling:"));
-				drawRenderModeTable("##HiZRenderModes", false);
-
-				ImGui::SliderFloat(T(TKEY("motion_margin_frames"), "Motion Margin (frames)"), &settings.motionMarginFrames, 0.0f, 10.0f, "%.1f");
-				if (auto _tt = Util::HoverTooltipWrapper()) {
-					ImGui::Text("%s", T(TKEY("motion_margin_frames_tooltip"),
-										  "Grows every bound by this many frames of camera movement to hide readback latency.\n"
-										  "Higher = less pop-in while moving, less culling."));
-				}
-
-				int threshold = static_cast<int>(settings.consecutiveOccludedThreshold);
-				if (ImGui::SliderInt(T(TKEY("consecutive_threshold"), "Consecutive Occluded Threshold"), &threshold, 1, 100)) {
-					settings.consecutiveOccludedThreshold = static_cast<uint32_t>(threshold);
-				}
-				if (auto _tt = Util::HoverTooltipWrapper()) {
-					ImGui::Text("%s", T(TKEY("consecutive_threshold_tooltip"),
-										  "Number of consecutive occluded test results required before an object is hidden.\n"
-										  "1 = hide after first failed test (aggressive, may cause pop-in). Higher values are safer but slower to react."));
-				}
-
-				// Performance Statistics
-				ImGui::Spacing();
-				ImGui::SeparatorText(T(TKEY("performance"), "Performance"));
-
-				// Early culling (best savings - prevents all CPU work)
-				if (stats.earlyCulledCount > 0) {
-					ImGui::TextColored(theme.StatusPalette.SuccessColor, "%s %u", T(TKEY("objects_culled_early"), "Objects culled early:"), stats.earlyCulledCount.load());
-					if (auto _tt = Util::HoverTooltipWrapper()) {
-						ImGui::Text("%s", T(TKEY("objects_culled_early_tooltip"), "Culled during scene traversal - maximum CPU savings."));
-					}
-				}
-
-				// Status
-				ImGui::Spacing();
-				ImGui::Text("%s %s", T(TKEY("status"), "Status:"), HiZStatusToString(status));
-				if (!statusMessage.empty()) {
-					ImGui::TextColored(theme.StatusPalette.Warning, "  %s", statusMessage.c_str());
-				}
-
-				ImGui::Text("%s", T(TKEY("accumulator_registrations"), "Accumulator registrations:"));
+			ImGui::Checkbox(T(TKEY("show_pyramid_viewer"), "Show Depth Pyramid Viewer"), &settings.enableHiZViewer);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("show_pyramid_viewer_tooltip"), "Opens a window showing the hierarchical depth buffer."));
+			}
+			if (settings.enableHiZViewer) {
 				ImGui::Indent();
-				ImGui::Text("%s %u", T(TKEY("main_pass"), "Main pass:"), stats.accumRegisterCalls.load());
+				const uint32_t maxMip = hiZMipCount > 0 ? hiZMipCount - 1 : 0;
+				settings.hizViewerMip = std::min(settings.hizViewerMip, maxMip);
+				ImGui::SliderInt(T(TKEY("mip_level"), "Mip Level"), reinterpret_cast<int*>(&settings.hizViewerMip), 0, static_cast<int>(maxMip));
+				ImGui::SliderFloat(T(TKEY("display_scale"), "Display Scale"), &settings.hizViewerScale, 0.1f, 4.0f, "%.1fx");
 				ImGui::Unindent();
 			}
-			ImGui::EndChild();
-			ImGui::EndTabItem();
-		}
 
-		if (BeginSubheadingTab(T(TKEY("tab_advanced"), "Advanced"))) {
-			if (ImGui::BeginChild("##HiZAdvancedFrame", { 0, 0 }, ImGuiChildFlags_Borders)) {
-				ImGui::SeparatorText(T(TKEY("sun_shadow_culling"), "Sun Shadow Culling"));
-				ImGui::TextDisabled("%s", T(TKEY("sun_shadow_culling_hint"), "Off by default. May cause missing or popping shadows."));
-
-				drawRenderModeTable("##HiZAdvancedRenderModes", true);
-
-				auto _disabled = Util::DisableGuard(!settings.cullRenderMode[14]);
-				ImGui::SliderFloat(T(TKEY("shadow_sweep_distance"), "Shadow Reach"), &settings.shadowSweepDistance, 0.0f, 16384.0f, "%.0f");
-				if (auto _tt = Util::HoverTooltipWrapper()) {
-					ImGui::Text("%s", T(TKEY("shadow_sweep_distance_tooltip"),
-										  "How far a caster's shadow is followed along the sun direction.\n"
-										  "A caster is only dropped from the shadow map when it and its shadow are hidden. 0 disables shadow culling."));
-				}
-
-				ImGui::SliderFloat(T(TKEY("guard_angle"), "Turn Guard (degrees)"), &settings.guardAngle, 0.0f, 45.0f, "%.1f");
-				if (auto _tt = Util::HoverTooltipWrapper()) {
-					ImGui::Text("%s", T(TKEY("guard_angle_tooltip"),
-										  "Shadows just outside the view are kept so turning does not reveal missing shadows.\n"
-										  "Shadow culling also resets when the camera turns further than this before new results arrive."));
-				}
+			ImGui::Checkbox(T(TKEY("show_bounds_overlay"), "Show Bounds Overlay"), &settings.enableBoundsViewer);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("show_bounds_overlay_tooltip"), "Draw colored outlines around objects showing their culling status."));
 			}
-			ImGui::EndChild();
-			ImGui::EndTabItem();
-		}
-
-		// Developer/Debug Tab
-		if (BeginSubheadingTab(T(TKEY("tab_developer"), "Developer"))) {
-			if (ImGui::BeginChild("##HiZDevFrame", { 0, 0 }, ImGuiChildFlags_Borders)) {
-				// Debug Visualization
-				ImGui::SeparatorText(T(TKEY("visualization"), "Visualization"));
-
-				ImGui::Checkbox(T(TKEY("debug_mode"), "Debug mode"), &settings.debugMode);
-				if (auto _tt = Util::HoverTooltipWrapper()) {
-					ImGui::Text("%s", T(TKEY("debug_mode_tooltip"), "Enables debug mode."));
-				}
-
-				ImGui::Checkbox(T(TKEY("show_pyramid_viewer"), "Show Depth Pyramid Viewer"), &settings.enableHiZViewer);
-				if (auto _tt = Util::HoverTooltipWrapper()) {
-					ImGui::Text("%s", T(TKEY("show_pyramid_viewer_tooltip"), "Opens a window showing the hierarchical depth buffer."));
-				}
-
-				if (settings.enableHiZViewer) {
-					ImGui::Indent();
-					uint32_t maxMip = hiZMipCount > 0 ? (hiZMipCount - 1) : 0;
-					if (settings.hizViewerMip > maxMip)
-						settings.hizViewerMip = maxMip;
-					ImGui::SliderInt(T(TKEY("mip_level"), "Mip Level"), reinterpret_cast<int*>(&settings.hizViewerMip), 0, static_cast<int>(maxMip));
-					ImGui::SliderFloat(T(TKEY("display_scale"), "Display Scale"), &settings.hizViewerScale, 0.1f, 4.0f, "%.1fx");
-					ImGui::Unindent();
-				}
-
-				ImGui::Spacing();
-				ImGui::Checkbox(T(TKEY("show_bounds_overlay"), "Show Bounds Overlay"), &settings.enableBoundsViewer);
-				if (auto _tt = Util::HoverTooltipWrapper()) {
-					ImGui::Text("%s", T(TKEY("show_bounds_overlay_tooltip"), "Draw colored outlines around objects showing their culling status."));
-				}
-
-				if (settings.enableBoundsViewer) {
-					ImGui::Indent();
-					ImGui::SliderInt(T(TKEY("max_objects"), "Max Objects"), reinterpret_cast<int*>(&settings.boundsMaxObjects), 8, 2048);
-
-					ImGui::Text("%s", T(TKEY("show"), "Show:"));
-					ImGui::Checkbox(T(TKEY("visible_green"), "Visible (green)"), &settings.showVisTestPassed);
-					ImGui::SameLine();
-					ImGui::Text(": %u", stats.visTestPassed);
-
-					ImGui::Checkbox(T(TKEY("undecided_teal"), "Undecided (teal)"), &settings.showVisInsideBounds);
-					ImGui::SameLine();
-					ImGui::Text(": %u", stats.visInsideBounds);
-
-					ImGui::Checkbox(T(TKEY("invalid_bounds_cyan"), "Invalid bounds (cyan)"), &settings.showVisInvalidRadius);
-					ImGui::SameLine();
-					ImGui::Text(": %u", stats.visInvalidRadius);
-
-					ImGui::Spacing();
-					ImGui::Checkbox(T(TKEY("outside_magenta"), "Outside view (magenta)"), &settings.showCulledFrustum);
-					ImGui::SameLine();
-					ImGui::Text(": %u", stats.culledFrustum);
-
-					ImGui::Spacing();
-					ImGui::Text("%s", T(TKEY("cull"), "Cull:"));
-					ImGui::Checkbox(T(TKEY("occluded_red"), "Occluded (red)"), &settings.cullNoEarlyOut);
-					ImGui::SameLine();
-					ImGui::Text(": %u", stats.culledNoEarlyOut);
-					ImGui::Unindent();
-				}
-
-				// Detailed Statistics
-				ImGui::Spacing();
-				ImGui::SeparatorText(T(TKEY("statistics"), "Statistics"));
-
-				ImGui::Text("%s %u", T(TKEY("frame"), "Frame:"), globals::state ? globals::state->frameCount : 0);
-				ImGui::Text("%s %u", T(TKEY("geometry_tested"), "Geometry tested:"), stats.geometryListSize);
-				ImGui::Text("%s %u", T(TKEY("total_tests"), "Total tests:"), stats.totalTested);
-				ImGui::Text("%s %zu", T(TKEY("occluded_set_size"), "Occluded set size:"), cameraOcclusion.occluded.size());
-				ImGui::Text("%s %zu", T(TKEY("shadow_occluded_set_size"), "Shadow casters culled:"), shadowOcclusion.occluded.size());
-
-				if (stats.staleFrameCount > 0) {
-					ImGui::TextColored(theme.StatusPalette.Warning, "%s %u", T(TKEY("results_stale"), "Results stale (frames):"), stats.staleFrameCount);
-				} else {
-					ImGui::Text("%s", T(TKEY("results_fresh"), "Results: Fresh"));
-				}
-
-				// Timing
-				ImGui::Spacing();
-				ImGui::SeparatorText(T(TKEY("timing"), "Timing (microseconds)"));
-				ImGui::Text("%s %.1f", T(TKEY("timing_gpu_culling"), "GPU culling:"), stats.gpuCullingTimeMs * 1000.0f);
-				ImGui::Text("%s %.1f", T(TKEY("timing_copy_results"), "Copy results:"), stats.copyTimeMs * 1000.0f);
-				ImGui::Text("%s %.1f", T(TKEY("timing_map_buffer"), "Map buffer:"), stats.mapTimeMs * 1000.0f);
-				ImGui::Text("%s %.1f", T(TKEY("timing_copy_data"), "Copy data:"), stats.copyDataTimeMs * 1000.0f);
-				ImGui::Text("%s %.1f", T(TKEY("timing_unmap"), "Unmap:"), stats.unmapTimeMs * 1000.0f);
-				ImGui::Text("%s %.1f", T(TKEY("timing_total_readback"), "Total readback:"), stats.readbackTimeMs * 1000.0f);
+			if (settings.enableBoundsViewer) {
+				ImGui::Indent();
+				ImGui::SliderInt(T(TKEY("max_objects"), "Max Objects"), reinterpret_cast<int*>(&settings.boundsMaxObjects), 8, 2048);
+				ImGui::Text("%s", T(TKEY("show"), "Show:"));
+				ImGui::Checkbox(T(TKEY("visible_green"), "Visible (green)"), &settings.showVisTestPassed);
+				ImGui::SameLine();
+				ImGui::Text(": %u", stats.visTestPassed);
+				ImGui::Checkbox(T(TKEY("undecided_teal"), "Undecided (teal)"), &settings.showVisInsideBounds);
+				ImGui::SameLine();
+				ImGui::Text(": %u", stats.visInsideBounds);
+				ImGui::Checkbox(T(TKEY("invalid_bounds_cyan"), "Invalid bounds (cyan)"), &settings.showVisInvalidRadius);
+				ImGui::SameLine();
+				ImGui::Text(": %u", stats.visInvalidRadius);
+				ImGui::Checkbox(T(TKEY("outside_magenta"), "Outside view (magenta)"), &settings.showCulledFrustum);
+				ImGui::SameLine();
+				ImGui::Text(": %u", stats.culledFrustum);
+				ImGui::Text("%s", T(TKEY("cull"), "Cull:"));
+				ImGui::Checkbox(T(TKEY("occluded_red"), "Occluded (red)"), &settings.cullNoEarlyOut);
+				ImGui::SameLine();
+				ImGui::Text(": %u", stats.culledNoEarlyOut);
+				ImGui::Unindent();
 			}
-			ImGui::EndChild();
-			ImGui::EndTabItem();
-		}
 
-		ImGui::EndTabBar();
+			ImGui::SeparatorText(T(TKEY("statistics"), "Statistics"));
+			ImGui::Checkbox(T(TKEY("recheck"), "Current View Recheck"), &settings.recheck);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("recheck_tooltip"), "Checks hidden objects again with this frame's camera before skipping them."));
+			}
+			ImGui::Text("%s %u", T(TKEY("objects_culled_early"), "Objects culled early:"), stats.earlyCulledCount.load());
+			ImGui::Text("%s %u", T(TKEY("recheck_revived"), "Brought back by recheck:"), stats.recheckRevived.load());
+			ImGui::Text("%s %u", T(TKEY("recheck_no_coverage"), "Recheck without coverage:"), stats.recheckNoCoverage.load());
+			ImGui::Text("%s %u", T(TKEY("recheck_view_changed"), "Rechecked, view changed:"), stats.recheckViewChanged.load());
+			ImGui::Text("%s %u", T(TKEY("recheck_untested"), "Rechecked, no fresh result:"), stats.recheckUntested.load());
+			ImGui::Text("%s %u", T(TKEY("recheck_moved"), "Rechecked, object moved:"), stats.recheckMoved.load());
+			ImGui::Text("%s %u", T(TKEY("main_pass"), "Main pass:"), stats.accumRegisterCalls.load());
+			ImGui::Text("%s %u", T(TKEY("geometry_tested"), "Geometry tested:"), stats.geometryListSize);
+			ImGui::Text("%s %u", T(TKEY("total_tests"), "Total tests:"), stats.totalTested);
+			ImGui::Text("%s %zu", T(TKEY("occluded_set_size"), "Occluded set size:"), cameraOcclusion.occluded.size());
+			ImGui::Text("%s %zu", T(TKEY("shadow_occluded_set_size"), "Shadow casters culled:"), shadowOcclusion.occluded.size());
+			if (stats.staleFrameCount > 0) {
+				ImGui::TextColored(theme.StatusPalette.Warning, "%s %u", T(TKEY("results_stale"), "Results stale (frames):"), stats.staleFrameCount);
+			} else {
+				ImGui::Text("%s", T(TKEY("results_fresh"), "Results: Fresh"));
+			}
+
+			ImGui::SeparatorText(T(TKEY("timing"), "Timing (microseconds)"));
+			ImGui::Text("%s %.1f", T(TKEY("timing_gpu_culling"), "GPU culling:"), stats.gpuCullingTimeMs * 1000.0f);
+			ImGui::Text("%s %.1f", T(TKEY("timing_copy_results"), "Copy results:"), stats.copyTimeMs * 1000.0f);
+			ImGui::Text("%s %.1f", T(TKEY("timing_map_buffer"), "Map buffer:"), stats.mapTimeMs * 1000.0f);
+			ImGui::Text("%s %.1f", T(TKEY("timing_copy_data"), "Copy data:"), stats.copyDataTimeMs * 1000.0f);
+			ImGui::Text("%s %.1f", T(TKEY("timing_unmap"), "Unmap:"), stats.unmapTimeMs * 1000.0f);
+			ImGui::Text("%s %.1f", T(TKEY("timing_total_readback"), "Total readback:"), stats.readbackTimeMs * 1000.0f);
+		}
 	}
 
-	// Separate viewer window
 	if (settings.enableHiZViewer) {
 		if (ImGui::Begin(T(TKEY("pyramid_window"), "Hi-Z Depth Pyramid###HiZDepthPyramid"), &settings.enableHiZViewer)) {
 			if (hiZTexture) {
-				uint32_t mip = settings.hizViewerMip;
-				uint32_t w = std::max(1u, hiZWidth >> mip);
-				uint32_t h = std::max(1u, hiZHeight >> mip);
-				ImVec2 size = ImVec2(w * settings.hizViewerScale, h * settings.hizViewerScale);
-
+				const uint32_t mip = settings.hizViewerMip;
+				const uint32_t w = std::max(1u, hiZWidth >> mip);
+				const uint32_t h = std::max(1u, hiZHeight >> mip);
+				const ImVec2 size{ w * settings.hizViewerScale, h * settings.hizViewerScale };
 				ImGui::Text("%s %u (%ux%u)", T(TKEY("mip"), "Mip"), mip, w, h);
 				if (mip < hiZSRVsPerMip.size() && hiZSRVsPerMip[mip]) {
 					ImGui::Image(reinterpret_cast<ImTextureID>(hiZSRVsPerMip[mip]), size);
@@ -501,6 +363,11 @@ void HiZOcclusion::DrawSettings()
 
 	stats.Reset();
 	statsDrawnFrame.store(globals::state->frameCount, std::memory_order_relaxed);
+}
+
+bool HiZOcclusion::CullsRenderMode(uint32_t renderMode) const
+{
+	return renderMode == 0 || (settings.sunShadowCulling && IsAdvancedRenderMode(renderMode));
 }
 
 bool HiZOcclusion::IsCollectingStats() const
@@ -538,13 +405,6 @@ bool HiZOcclusion::IsOverlayVisible() const
 void HiZOcclusion::LoadSettings(json& o_json)
 {
 	settings = o_json;
-	settings.conservativeBias = std::clamp(settings.conservativeBias, 0.0f, 0.05f);
-	settings.consecutiveOccludedThreshold = std::clamp(settings.consecutiveOccludedThreshold, 1u, 100u);
-	settings.boundsMaxObjects = std::clamp(settings.boundsMaxObjects, 8u, 2048u);
-	settings.hizViewerScale = std::clamp(settings.hizViewerScale, 0.1f, 4.0f);
-	settings.shadowSweepDistance = std::clamp(settings.shadowSweepDistance, 0.0f, 16384.0f);
-	settings.guardAngle = std::clamp(settings.guardAngle, 0.0f, 45.0f);
-	settings.motionMarginFrames = std::clamp(settings.motionMarginFrames, 0.0f, 10.0f);
 }
 
 void HiZOcclusion::SaveSettings(json& o_json)
@@ -643,6 +503,16 @@ void HiZOcclusion::InitShaders()
 		}
 	}
 
+	if (!hiZTileDepthCS) {
+		hiZTileDepthCS = (ID3D11ComputeShader*)Util::CompileShader(L"Data\\Shaders\\HiZOcclusion\\HiZTileDepthCS.hlsl", shaderDefines, "cs_5_0");
+		if (!hiZTileDepthCS) {
+			status = HiZStatus::Error;
+			statusMessage = "Failed to compile HiZTileDepthCS";
+			logger::error("{}", statusMessage);
+			return;
+		}
+	}
+
 	// Compile debug shader variant (includes overlay visualization)
 	// Only compiled when needed to avoid unnecessary shader bloat in production
 	if (!hiZTestCSDebug && (settings.debugMode || settings.enableBoundsViewer)) {
@@ -691,12 +561,23 @@ void HiZOcclusion::ClearShaderCache()
 		hiZTestCSDebug->Release();
 		hiZTestCSDebug = nullptr;
 	}
+	if (hiZTileDepthCS) {
+		hiZTileDepthCS->Release();
+		hiZTileDepthCS = nullptr;
+	}
 	resourcesSetup = false;
 	debugShaderCompileAttempted = false;
 }
 
 void HiZOcclusion::Reset()
 {
+	// sun cascades reset on load
+	if (globals::state->IsMainOrLoadingMenuOpen()) {
+		SunCascades::Reset();
+		LampShadows::Reset();
+	}
+	LampShadows::OnFrame();
+
 	{
 		std::lock_guard<std::mutex> lock(threadVectorsMutex);
 		for (auto* threadVec : allThreadVectors) {
@@ -719,6 +600,7 @@ void HiZOcclusion::Reset()
 			// Release and clear all resources
 			ReleaseBoundsOverlayResources();
 			ReleaseDebugBuffer();
+			ReleaseTileResources();
 			UnbindD3DResources();
 			// Reset stats
 			stats.frameIndex = 0;
@@ -826,7 +708,10 @@ void HiZOcclusion::Prepass()
 		ExecuteVisibilityTests();
 	}
 
-	if (!shadowOcclusion.occluded.empty() && Angle(appliedShadowForward, currentCameraForward) + frameRotation > settings.guardAngle)
+	ReadTileDepth();
+	DispatchTileDepth();
+
+	if (!shadowOcclusion.occluded.empty() && Angle(appliedShadowForward, currentCameraForward) + frameRotation > kGuardAngle)
 		ClearShadowOcclusionState();
 
 	// Only process visibility tests if we have geometry from previous frame
@@ -1545,11 +1430,11 @@ void HiZOcclusion::ExecuteVisibilityTests()
 
 		DirectX::XMFLOAT4 sunSweep{ 0.0f, 0.0f, 0.0f, 0.0f };
 		bool hasSunSweep = false;
-		if (sunShadowDirectionCaptured.exchange(false, std::memory_order_acquire) && settings.shadowSweepDistance > 0.0f) {
+		if (sunShadowDirectionCaptured.exchange(false, std::memory_order_acquire) && kShadowSweepDistance > 0.0f) {
 			const RE::NiPoint3 direction{ sunShadowDirection[0].load(std::memory_order_relaxed), sunShadowDirection[1].load(std::memory_order_relaxed), sunShadowDirection[2].load(std::memory_order_relaxed) };
 			const float length = direction.Length();
 			if (length > 0.0f) {
-				const float scale = settings.shadowSweepDistance / length;
+				const float scale = kShadowSweepDistance / length;
 				sunSweep = { direction.x * scale, direction.y * scale, direction.z * scale, 0.0f };
 				hasSunSweep = true;
 			}
@@ -1566,11 +1451,11 @@ void HiZOcclusion::ExecuteVisibilityTests()
 
 			if (passes & kCameraPass) {
 				geometryBounds.push_back({ bounds, { 0.0f, 0.0f, 0.0f, 0.0f } });
-				pendingGeometrySnapshot.push_back({ geometry, kCameraPass });
+				pendingGeometrySnapshot.push_back({ geometry, kCameraPass, bounds });
 			}
 			if ((passes & kSunShadowPass) && hasSunSweep && geometryBounds.size() < maxGeometryCount) {
 				geometryBounds.push_back({ bounds, sunSweep });
-				pendingGeometrySnapshot.push_back({ geometry, kSunShadowPass });
+				pendingGeometrySnapshot.push_back({ geometry, kSunShadowPass, bounds });
 			}
 		}
 
@@ -1613,6 +1498,11 @@ void HiZOcclusion::ExecuteVisibilityTests()
 		pendingGeometrySnapshot.clear();
 		readbackState.geometryCount[writeIdx] = numGeometry;
 		readbackState.cameraForward[writeIdx] = currentCameraForward;
+		auto* testCamera = RE::Main::WorldRootCamera();
+		readbackState.hasCameraWorld[writeIdx] = testCamera != nullptr;
+		if (testCamera) {
+			readbackState.cameraWorld[writeIdx] = testCamera->world;
+		}
 
 		// Mark buffer as pending
 		readbackState.hasPendingRead[writeIdx] = true;
@@ -1674,15 +1564,14 @@ void HiZOcclusion::DispatchComputeShader()
 		HiZSettings params{};
 		params.hiZParams = DirectX::XMFLOAT4(
 			static_cast<float>(hiZMipCount),
-			settings.conservativeBias,
+			kConservativeBias,
 			static_cast<float>(numGeometry),
 			settings.debugMode ? 1.0f : 0.0f);
 		auto eyePos = Util::GetEyePosition();
 		params.cameraWorldPos = DirectX::XMFLOAT3(eyePos.x, eyePos.y, eyePos.z);
-		params.motionMargin = motionMargin;
 
 		const auto& projection = globals::game::shadowState->GetRuntimeData().cameraData.getEye().projMat;
-		params.guardBand = { GuardBandUV(std::abs(projection(0, 0)), settings.guardAngle), GuardBandUV(std::abs(projection(1, 1)), settings.guardAngle) };
+		params.guardBand = { GuardBandUV(std::abs(projection(0, 0)), kGuardAngle), GuardBandUV(std::abs(projection(1, 1)), kGuardAngle) };
 
 		// Only pack overlay settings when debug/overlay is actually enabled
 		// This avoids unnecessary CPU work per dispatch in production
@@ -1724,7 +1613,7 @@ void HiZOcclusion::DispatchComputeShader()
 			logger::debug(
 				"HiZ Dispatch params: mipCount={}, bias={:.4f}, geomCount={}, "
 				"camPos=({:.1f},{:.1f},{:.1f}), bufDim=({:.0f},{:.0f})",
-				hiZMipCount, settings.conservativeBias, numGeometry,
+				hiZMipCount, kConservativeBias, numGeometry,
 				params.cameraWorldPos.x, params.cameraWorldPos.y, params.cameraWorldPos.z,
 				params.bufferDim.x, params.bufferDim.y);
 
@@ -1854,9 +1743,7 @@ void HiZOcclusion::ProcessVisibilityResults(uint32_t bufferIndex)
 	OcclusionTracker camera;
 	OcclusionTracker shadow;
 	camera.occluded.reserve(cameraOcclusion.occluded.size());
-	camera.counts.reserve(cameraOcclusion.counts.size());
 	shadow.occluded.reserve(shadowOcclusion.occluded.size());
-	shadow.counts.reserve(shadowOcclusion.counts.size());
 
 	for (uint32_t i = 0; i < geometryCount && i < geometrySnapshot.size(); ++i) {
 		const auto& entry = geometrySnapshot[i];
@@ -1898,25 +1785,18 @@ void HiZOcclusion::ProcessVisibilityResults(uint32_t bufferIndex)
 			break;
 		}
 
+		// carried over, its bound is from an older test
 		if (keepState) {
-			if (auto it = previous.occluded.find(geometry); it != previous.occluded.end())
-				next.occluded.emplace(geometry, it->second);
-			if (auto it = previous.counts.find(geometry); it != previous.counts.end())
-				next.counts.emplace(geometry, it->second);
+			if (auto it = previous.occluded.find(geometry); it != previous.occluded.end()) {
+				next.occluded.emplace(geometry, OccludedEntry{ it->second.geometry, it->second.bounds, false });
+			}
 			continue;
 		}
 
 		if (!occluded)
 			continue;
 
-		// Track consecutive frames for conservative culling
-		uint32_t count = 1;
-		if (auto it = previous.counts.find(geometry); it != previous.counts.end())
-			count = it->second + 1;
-		next.counts[geometry] = count;
-
-		if (count >= settings.consecutiveOccludedThreshold)
-			next.occluded.emplace(geometry, entry.geometry);
+		next.occluded.emplace(geometry, OccludedEntry{ entry.geometry, entry.bounds, true });
 	}
 
 	for (auto& [geometry, geo] : cameraOcclusion.occluded) {
@@ -1934,6 +1814,8 @@ void HiZOcclusion::ProcessVisibilityResults(uint32_t bufferIndex)
 	cameraOcclusion = std::move(camera);
 	shadowOcclusion = std::move(shadow);
 	appliedShadowForward = readbackState.cameraForward[bufferIndex];
+	appliedCameraWorld = readbackState.cameraWorld[bufferIndex];
+	appliedCameraWorldValid = readbackState.hasCameraWorld[bufferIndex];
 
 	if (settings.debugMode) {
 		logger::debug(
@@ -1960,6 +1842,7 @@ void HiZOcclusion::ClearOcclusionState()
 		SetOccludedFlag(geometry, false);
 	cameraOcclusion = {};
 	shadowOcclusion = {};
+	appliedCameraWorldValid = false;
 }
 
 void HiZOcclusion::ClearShadowOcclusionState()
@@ -1999,9 +1882,6 @@ void HiZOcclusion::UpdateCameraMotion()
 			for (uint32_t i = 0; i < AsyncReadbackState::BUFFER_COUNT; ++i)
 				ReleaseReadbackSlot(i);
 			readbackState.readIndex = readbackState.writeIndex;
-			motionMargin = 0.0f;
-		} else {
-			motionMargin = moved * settings.motionMarginFrames;
 		}
 	}
 
@@ -2109,6 +1989,659 @@ bool HiZOcclusion::IsPlayerAttachedGeometry(RE::BSGeometry* geometry, RE::TESObj
 			return true;
 	}
 	return false;
+}
+
+namespace
+{
+	enum RecheckSegmentResult : uint32_t
+	{
+		kSegmentHidden,
+		kSegmentOutside,
+		kSegmentVisible,
+		kSegmentUndecided
+	};
+
+	struct TileParams
+	{
+		uint32_t renderW;
+		uint32_t renderH;
+		uint32_t countX;
+		uint32_t countY;
+		uint32_t tileSize;
+		uint32_t pad[3];
+	};
+
+	constexpr std::array<float, 6> kSweepFractions{ 0.0f, 0.0625f, 0.125f, 0.25f, 0.5f, 1.0f };
+
+	// no clib name, RegisterObject 99923 / 106567
+	constexpr std::uintptr_t kAccumulatorLightMaskMode = 0x160;
+	constexpr std::uintptr_t kAccumulatorLightMask = 0x164;
+
+	struct Projected
+	{
+		float u;
+		float v;
+		float depth;
+	};
+
+	// NiCamera::WorldPtToScreenPt3 69270 / 70640, top left origin
+	Projected Project(const HiZOcclusion::ViewBasis& a_basis, const RE::NiPoint3& a_point)
+	{
+		const auto& m = a_basis.worldToCam;
+		const float x = m[0][0] * a_point.x + m[0][1] * a_point.y + m[0][2] * a_point.z + m[0][3];
+		const float y = m[1][0] * a_point.x + m[1][1] * a_point.y + m[1][2] * a_point.z + m[1][3];
+		const float w = std::abs(m[3][0] * a_point.x + m[3][1] * a_point.y + m[3][2] * a_point.z + m[3][3]);
+		return { 0.5f * x / w + 0.5f, 0.5f - 0.5f * y / w, w };
+	}
+
+	RE::NiPoint3 Unproject(const HiZOcclusion::ViewBasis& a_basis, float a_u, float a_v, float a_depth)
+	{
+		const auto& m = a_basis.worldToCam;
+		const auto& n = a_basis.unproject;
+		const float x = (2.0f * a_u - 1.0f) * a_depth - m[0][3];
+		const float y = (1.0f - 2.0f * a_v) * a_depth - m[1][3];
+		const float w = a_basis.depthSign * a_depth - m[3][3];
+		return { n[0][0] * x + n[0][1] * y + n[0][2] * w, n[1][0] * x + n[1][1] * y + n[1][2] * w, n[2][0] * x + n[2][1] * y + n[2][2] * w };
+	}
+
+	float ViewDepth(const HiZOcclusion::ViewBasis& a_basis, const RE::NiPoint3& a_point)
+	{
+		return (a_point - a_basis.eye).Dot(a_basis.forward);
+	}
+
+	float QuadArea(const std::array<RE::NiPoint2, 4>& a_quad)
+	{
+		float area = 0.0f;
+		for (uint32_t i = 0; i < 4; ++i) {
+			const auto& p = a_quad[i];
+			const auto& q = a_quad[(i + 1) % 4];
+			area += p.x * q.y - q.x * p.y;
+		}
+		return 0.5f * area;
+	}
+
+	bool InsideQuad(const std::array<RE::NiPoint2, 4>& a_quad, float a_sign, float a_x, float a_y)
+	{
+		for (uint32_t i = 0; i < 4; ++i) {
+			const auto& p = a_quad[i];
+			const auto& q = a_quad[(i + 1) % 4];
+			if (a_sign * ((q.x - p.x) * (a_y - p.y) - (q.y - p.y) * (a_x - p.x)) < 0.0f) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// view aligned box of the sphere, as the gpu test
+	void ExtendRect(const HiZOcclusion::ViewBasis& a_basis, const RE::NiPoint3& a_center, float a_radius, float& a_uMin, float& a_vMin, float& a_uMax, float& a_vMax)
+	{
+		for (uint32_t i = 0; i < 8; ++i) {
+			const auto corner = a_center + a_basis.right * ((i & 1) ? a_radius : -a_radius) + a_basis.up * ((i & 2) ? a_radius : -a_radius) + a_basis.forward * ((i & 4) ? a_radius : -a_radius);
+			const auto projected = Project(a_basis, corner);
+			a_uMin = std::min(a_uMin, projected.u);
+			a_vMin = std::min(a_vMin, projected.v);
+			a_uMax = std::max(a_uMax, projected.u);
+			a_vMax = std::max(a_vMax, projected.v);
+		}
+	}
+}
+
+HiZOcclusion::ViewBasis HiZOcclusion::CaptureBasis(const RE::NiCamera* camera)
+{
+	ViewBasis basis;
+	if (!camera) {
+		return basis;
+	}
+
+	const auto& frustum = camera->GetRuntimeData2().viewFrustum;
+	if (frustum.bOrtho || frustum.fRight <= frustum.fLeft || frustum.fTop <= frustum.fBottom || frustum.fNear <= 0.0f || frustum.fFar <= frustum.fNear) {
+		return basis;
+	}
+
+	std::memcpy(basis.worldToCam, camera->GetRuntimeData().worldToCam, sizeof(basis.worldToCam));
+	const auto& m = basis.worldToCam;
+	const float a = m[0][0];
+	const float b = m[0][1];
+	const float c = m[0][2];
+	const float d = m[1][0];
+	const float e = m[1][1];
+	const float f = m[1][2];
+	const float g = m[3][0];
+	const float h = m[3][1];
+	const float k = m[3][2];
+	const float determinant = a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g);
+	if (!(std::abs(determinant) > 1e-12f)) {
+		return basis;
+	}
+	const float inverse = 1.0f / determinant;
+	basis.unproject[0][0] = (e * k - f * h) * inverse;
+	basis.unproject[0][1] = (c * h - b * k) * inverse;
+	basis.unproject[0][2] = (b * f - c * e) * inverse;
+	basis.unproject[1][0] = (f * g - d * k) * inverse;
+	basis.unproject[1][1] = (a * k - c * g) * inverse;
+	basis.unproject[1][2] = (c * d - a * f) * inverse;
+	basis.unproject[2][0] = (d * h - e * g) * inverse;
+	basis.unproject[2][1] = (b * g - a * h) * inverse;
+	basis.unproject[2][2] = (a * e - b * d) * inverse;
+
+	const auto& rotate = camera->world.rotate;
+	basis.eye = camera->world.translate;
+	basis.forward = { rotate.entry[0][0], rotate.entry[1][0], rotate.entry[2][0] };
+	basis.up = { rotate.entry[0][1], rotate.entry[1][1], rotate.entry[2][1] };
+	basis.right = { rotate.entry[0][2], rotate.entry[1][2], rotate.entry[2][2] };
+	const auto ahead = basis.eye + basis.forward;
+	basis.depthSign = m[3][0] * ahead.x + m[3][1] * ahead.y + m[3][2] * ahead.z + m[3][3] < 0.0f ? -1.0f : 1.0f;
+	basis.guardScaleX = 2.0f / (frustum.fRight - frustum.fLeft);
+	basis.guardScaleY = 2.0f / (frustum.fTop - frustum.fBottom);
+	basis.nearPlane = frustum.fNear;
+	basis.farPlane = frustum.fFar;
+	basis.valid = true;
+	return basis;
+}
+
+bool HiZOcclusion::EnsureTileResources()
+{
+	auto* device = globals::d3d::device;
+	if (!device || !hiZWidth || !hiZHeight) {
+		return false;
+	}
+	if (tileDepthTexture && tileRenderW == hiZWidth && tileRenderH == hiZHeight) {
+		return true;
+	}
+
+	ReleaseTileResources();
+
+	const uint32_t size = hiZWidth > kLargeRenderWidth ? 32u : 16u;
+	const uint32_t countX = (hiZWidth + size - 1) / size;
+	const uint32_t countY = (hiZHeight + size - 1) / size;
+
+	// one extra row and column for the last corners
+	D3D11_TEXTURE2D_DESC desc{};
+	desc.Width = countX + 1;
+	desc.Height = countY + 1;
+	desc.MipLevels = 1;
+	desc.ArraySize = 1;
+	desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+	desc.SampleDesc.Count = 1;
+	desc.Usage = D3D11_USAGE_DEFAULT;
+	desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+	if (FAILED(device->CreateTexture2D(&desc, nullptr, tileDepthTexture.put())) || FAILED(device->CreateUnorderedAccessView(tileDepthTexture.get(), nullptr, tileDepthUAV.put()))) {
+		ReleaseTileResources();
+		return false;
+	}
+	Util::SetResourceName(tileDepthTexture.get(), "HiZOcclusion::TileDepth");
+
+	D3D11_TEXTURE2D_DESC stagingDesc = desc;
+	stagingDesc.Usage = D3D11_USAGE_STAGING;
+	stagingDesc.BindFlags = 0;
+	stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	D3D11_QUERY_DESC queryDesc{ D3D11_QUERY_EVENT, 0 };
+	for (auto& slot : tileSlots) {
+		if (FAILED(device->CreateTexture2D(&stagingDesc, nullptr, slot.staging.put())) || FAILED(device->CreateQuery(&queryDesc, slot.done.put()))) {
+			ReleaseTileResources();
+			return false;
+		}
+	}
+
+	if (!tileParamsCB) {
+		tileParamsCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<TileParams>(), "HiZOcclusion::TileParams");
+	}
+
+	tileCountX = countX;
+	tileCountY = countY;
+	tileRenderW = hiZWidth;
+	tileRenderH = hiZHeight;
+	tileSize = size;
+	tileWriteIndex = 0;
+	return true;
+}
+
+void HiZOcclusion::ReleaseTileResources()
+{
+	for (auto& slot : tileSlots) {
+		slot.staging = nullptr;
+		slot.done = nullptr;
+		slot.pending = false;
+	}
+	tileDepthUAV = nullptr;
+	tileDepthTexture = nullptr;
+	tileCountX = 0;
+	tileCountY = 0;
+	tileRenderW = 0;
+	tileRenderH = 0;
+	tileWriteIndex = 0;
+}
+
+void HiZOcclusion::DispatchTileDepth()
+{
+	auto* context = globals::d3d::context;
+	auto* depthSRV = GetSourceDepthSRV();
+	if (!context || !hiZTileDepthCS || !depthSRV || !EnsureTileResources()) {
+		return;
+	}
+
+	const TileParams params{ tileRenderW, tileRenderH, tileCountX, tileCountY, tileSize, { 0, 0, 0 } };
+	tileParamsCB->Update(params);
+
+	ID3D11ShaderResourceView* srvs[1]{ depthSRV };
+	ID3D11UnorderedAccessView* uavs[1]{ tileDepthUAV.get() };
+	ID3D11Buffer* constantBuffers[1]{ tileParamsCB->CB() };
+	ID3D11Buffer* frameBuffers[1]{ *globals::game::perFrame.get() };
+	context->CSSetShaderResources(0, 1, srvs);
+	context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+	context->CSSetConstantBuffers(0, 1, constantBuffers);
+	context->CSSetConstantBuffers(12, 1, frameBuffers);
+	context->CSSetShader(hiZTileDepthCS, nullptr, 0);
+	context->Dispatch(tileCountX + 1, tileCountY + 1, 1);
+
+	ID3D11ShaderResourceView* nullSRVs[1]{ nullptr };
+	ID3D11UnorderedAccessView* nullUAVs[1]{ nullptr };
+	context->CSSetShaderResources(0, 1, nullSRVs);
+	context->CSSetUnorderedAccessViews(0, 1, nullUAVs, nullptr);
+	context->CSSetShader(nullptr, nullptr, 0);
+
+	auto& slot = tileSlots[tileWriteIndex];
+	context->CopyResource(slot.staging.get(), tileDepthTexture.get());
+	context->End(slot.done.get());
+	slot.basis = CaptureBasis(RE::Main::WorldRootCamera());
+	slot.countX = tileCountX;
+	slot.countY = tileCountY;
+	slot.renderW = tileRenderW;
+	slot.renderH = tileRenderH;
+	slot.tileSize = tileSize;
+	slot.pending = true;
+	tileWriteIndex = (tileWriteIndex + 1) % kTileSlots;
+}
+
+void HiZOcclusion::ReadTileDepth()
+{
+	auto* context = globals::d3d::context;
+	if (!context || !tileDepthTexture) {
+		return;
+	}
+
+	// newest finished copy
+	int32_t newest = -1;
+	for (uint32_t step = 0; step < kTileSlots; ++step) {
+		const uint32_t index = (tileWriteIndex + step) % kTileSlots;
+		auto& slot = tileSlots[index];
+		if (!slot.pending) {
+			continue;
+		}
+		BOOL done = FALSE;
+		if (context->GetData(slot.done.get(), &done, sizeof(done), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK || !done) {
+			continue;
+		}
+		if (newest >= 0) {
+			tileSlots[newest].pending = false;
+		}
+		newest = static_cast<int32_t>(index);
+	}
+	if (newest < 0) {
+		return;
+	}
+
+	auto& slot = tileSlots[newest];
+	slot.pending = false;
+	D3D11_MAPPED_SUBRESOURCE mapped{};
+	if (FAILED(context->Map(slot.staging.get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+		return;
+	}
+	{
+		std::lock_guard lock(tileLock);
+		const uint32_t rowLength = slot.countX + 1;
+		latestTiles.resize(static_cast<size_t>(rowLength) * (slot.countY + 1));
+		for (uint32_t y = 0; y <= slot.countY; ++y) {
+			std::memcpy(latestTiles.data() + static_cast<size_t>(y) * rowLength, static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch, rowLength * sizeof(DirectX::XMFLOAT4));
+		}
+		latestBasis = slot.basis;
+		latestTileCountX = slot.countX;
+		latestTileCountY = slot.countY;
+		latestRenderW = slot.renderW;
+		latestRenderH = slot.renderH;
+		latestTileSize = slot.tileSize;
+	}
+	context->Unmap(slot.staging.get(), 0);
+}
+
+void HiZOcclusion::BuildCoverage()
+{
+	coverageMips.clear();
+	coverageMipSizes.clear();
+	coverageBasis = CaptureBasis(RE::Main::WorldRootCamera());
+
+	std::lock_guard lock(tileLock);
+	const auto& from = latestBasis;
+	const auto& to = coverageBasis;
+	const uint32_t countX = latestTileCountX;
+	const uint32_t countY = latestTileCountY;
+	const uint32_t rowLength = countX + 1;
+	if (!to.valid || !from.valid || !countX || !countY || latestTiles.size() != static_cast<size_t>(rowLength) * (countY + 1)) {
+		coverageBasis.valid = false;
+		return;
+	}
+
+	// tiles share their corners, so the projected quads leave no seams
+	const uint32_t latticeW = countX * kCoverageSamples + 1;
+	const uint32_t latticeH = countY * kCoverageSamples + 1;
+	const float latticeScaleX = static_cast<float>(countX * kCoverageSamples);
+	const float latticeScaleY = static_cast<float>(countY * kCoverageSamples);
+	const float renderW = static_cast<float>(latestRenderW);
+	const float renderH = static_cast<float>(latestRenderH);
+	std::vector<Projected> corners(latestTiles.size(), Projected{ 0.0f, 0.0f, 0.0f });
+	for (uint32_t y = 0; y <= countY; ++y) {
+		for (uint32_t x = 0; x <= countX; ++x) {
+			const size_t index = static_cast<size_t>(y) * rowLength + x;
+			const float depth = latestTiles[index].z;
+			if (!(depth > 0.0f)) {
+				continue;
+			}
+			const float u = (static_cast<float>(std::min(x * latestTileSize, latestRenderW - 1)) + 0.5f) / renderW;
+			const float v = (static_cast<float>(std::min(y * latestTileSize, latestRenderH - 1)) + 0.5f) / renderH;
+			const auto point = Unproject(from, u, v, depth);
+			if (ViewDepth(to, point) <= to.nearPlane) {
+				continue;
+			}
+			const auto projected = Project(to, point);
+			corners[index] = { projected.u * latticeScaleX, projected.v * latticeScaleY, projected.depth };
+		}
+	}
+
+	// lattice points inside a tile quad take its far depth, a cell needs all its points
+	std::vector<float> lattice(static_cast<size_t>(latticeW) * latticeH, std::numeric_limits<float>::infinity());
+	for (uint32_t y = 0; y < countY; ++y) {
+		for (uint32_t x = 0; x < countX; ++x) {
+			const auto& tile = latestTiles[static_cast<size_t>(y) * rowLength + x];
+			if (!(tile.y < kTileSky) || !(tile.x > 0.0f)) {
+				continue;
+			}
+
+			const std::array<size_t, 4> indices{ static_cast<size_t>(y) * rowLength + x, static_cast<size_t>(y) * rowLength + x + 1, static_cast<size_t>(y + 1) * rowLength + x + 1, static_cast<size_t>(y + 1) * rowLength + x };
+			std::array<RE::NiPoint2, 4> quad{};
+			float projectedFar = 0.0f;
+			float cornerFar = 0.0f;
+			bool usable = true;
+			for (uint32_t corner = 0; corner < 4; ++corner) {
+				const auto& projected = corners[indices[corner]];
+				if (!(projected.depth > 0.0f)) {
+					usable = false;
+				}
+				quad[corner] = { projected.u, projected.v };
+				projectedFar = std::max(projectedFar, projected.depth);
+				cornerFar = std::max(cornerFar, latestTiles[indices[corner]].z);
+			}
+			if (!usable) {
+				continue;
+			}
+
+			const float area = QuadArea(quad);
+			if (std::abs(area) < 1e-6f) {
+				continue;
+			}
+			const float sign = area > 0.0f ? 1.0f : -1.0f;
+			// the tile's farthest pixel may lie behind its corners
+			const float claim = projectedFar * std::max(1.0f, tile.y / cornerFar);
+
+			float minX = quad[0].x;
+			float minY = quad[0].y;
+			float maxX = quad[0].x;
+			float maxY = quad[0].y;
+			for (const auto& point : quad) {
+				minX = std::min(minX, point.x);
+				minY = std::min(minY, point.y);
+				maxX = std::max(maxX, point.x);
+				maxY = std::max(maxY, point.y);
+			}
+
+			const int32_t pointX0 = static_cast<int32_t>(std::ceil(std::clamp(minX, 0.0f, latticeScaleX + 1.0f)));
+			const int32_t pointY0 = static_cast<int32_t>(std::ceil(std::clamp(minY, 0.0f, latticeScaleY + 1.0f)));
+			const int32_t pointX1 = static_cast<int32_t>(std::floor(std::clamp(maxX, -1.0f, latticeScaleX)));
+			const int32_t pointY1 = static_cast<int32_t>(std::floor(std::clamp(maxY, -1.0f, latticeScaleY)));
+			for (int32_t pointY = pointY0; pointY <= pointY1; ++pointY) {
+				for (int32_t pointX = pointX0; pointX <= pointX1; ++pointX) {
+					if (InsideQuad(quad, sign, static_cast<float>(pointX), static_cast<float>(pointY))) {
+						auto& point = lattice[static_cast<size_t>(pointY) * latticeW + pointX];
+						point = std::min(point, claim);
+					}
+				}
+			}
+		}
+	}
+
+	std::vector<float> cells(static_cast<size_t>(countX) * countY, 0.0f);
+	for (uint32_t cellY = 0; cellY < countY; ++cellY) {
+		for (uint32_t cellX = 0; cellX < countX; ++cellX) {
+			float value = 0.0f;
+			for (uint32_t sampleY = 0; sampleY <= kCoverageSamples; ++sampleY) {
+				for (uint32_t sampleX = 0; sampleX <= kCoverageSamples; ++sampleX) {
+					value = std::max(value, lattice[static_cast<size_t>(cellY * kCoverageSamples + sampleY) * latticeW + cellX * kCoverageSamples + sampleX]);
+				}
+			}
+			cells[static_cast<size_t>(cellY) * countX + cellX] = value;
+		}
+	}
+
+	// farthest depth chain
+	coverageMipSizes.emplace_back(countX, countY);
+	coverageMips.push_back(std::move(cells));
+	while (coverageMipSizes.back().first > 1 || coverageMipSizes.back().second > 1) {
+		const auto [sourceW, sourceH] = coverageMipSizes.back();
+		const uint32_t targetW = std::max(1u, sourceW >> 1);
+		const uint32_t targetH = std::max(1u, sourceH >> 1);
+		const auto& source = coverageMips.back();
+		std::vector<float> target(static_cast<size_t>(targetW) * targetH, 0.0f);
+		for (uint32_t ty = 0; ty < targetH; ++ty) {
+			for (uint32_t tx = 0; tx < targetW; ++tx) {
+				const uint32_t lastX = std::min((tx == targetW - 1 && (sourceW & 1)) ? tx * 2 + 2 : tx * 2 + 1, sourceW - 1);
+				const uint32_t lastY = std::min((ty == targetH - 1 && (sourceH & 1)) ? ty * 2 + 2 : ty * 2 + 1, sourceH - 1);
+				float value = 0.0f;
+				for (uint32_t sy = ty * 2; sy <= lastY; ++sy) {
+					for (uint32_t sx = tx * 2; sx <= lastX; ++sx) {
+						value = std::max(value, source[static_cast<size_t>(sy) * sourceW + sx]);
+					}
+				}
+				target[static_cast<size_t>(ty) * targetW + tx] = value;
+			}
+		}
+		coverageMipSizes.emplace_back(targetW, targetH);
+		coverageMips.push_back(std::move(target));
+	}
+}
+
+float HiZOcclusion::SampleCoverage(float uMin, float vMin, float uMax, float vMax) const
+{
+	const auto [baseW, baseH] = coverageMipSizes.front();
+	const float pxMinX = uMin * baseW;
+	const float pxMinY = vMin * baseH;
+	const float pxMaxX = uMax * baseW;
+	const float pxMaxY = vMax * baseH;
+
+	const float extent = std::max(std::max(pxMaxX - pxMinX, pxMaxY - pxMinY), 1.0f);
+	const int32_t lastLevel = static_cast<int32_t>(coverageMips.size()) - 1;
+	int32_t level = std::min(static_cast<int32_t>(std::ceil(std::log2(extent))), lastLevel);
+	if (level > 0) {
+		const float finer = std::exp2(-static_cast<float>(level - 1));
+		const bool spanX = std::floor(pxMaxX * finer) - std::floor(pxMinX * finer) <= 1.0f;
+		const bool spanY = std::floor(pxMaxY * finer) - std::floor(pxMinY * finer) <= 1.0f;
+		if (spanX && spanY) {
+			level -= 1;
+		}
+	}
+
+	const auto [mipW, mipH] = coverageMipSizes[level];
+	const auto& mip = coverageMips[level];
+	const float scale = std::exp2(-static_cast<float>(level));
+	const int32_t lastX = static_cast<int32_t>(mipW) - 1;
+	const int32_t lastY = static_cast<int32_t>(mipH) - 1;
+	const int32_t x0 = std::clamp(static_cast<int32_t>(std::floor(pxMinX * scale)), 0, lastX);
+	const int32_t y0 = std::clamp(static_cast<int32_t>(std::floor(pxMinY * scale)), 0, lastY);
+	const int32_t x1 = std::clamp(static_cast<int32_t>(std::floor(pxMaxX * scale)), 0, lastX);
+	const int32_t y1 = std::clamp(static_cast<int32_t>(std::floor(pxMaxY * scale)), 0, lastY);
+
+	float depth = mip[static_cast<size_t>(y0) * mipW + x0];
+	depth = std::max(depth, mip[static_cast<size_t>(y0) * mipW + x1]);
+	depth = std::max(depth, mip[static_cast<size_t>(y1) * mipW + x0]);
+	depth = std::max(depth, mip[static_cast<size_t>(y1) * mipW + x1]);
+	return depth;
+}
+
+uint32_t HiZOcclusion::RecheckSegment(const RE::NiPoint3& a, const RE::NiPoint3& b, float radius, bool swept) const
+{
+	const auto& basis = coverageBasis;
+	const float aDepth = ViewDepth(basis, a);
+	const float bDepth = ViewDepth(basis, b);
+
+	const float zMin = std::min(aDepth, bDepth) - radius;
+	const float zMax = std::max(aDepth, bDepth) + radius;
+	if (zMax <= basis.nearPlane) {
+		return kSegmentOutside;
+	}
+	if (zMin <= basis.nearPlane) {
+		return kSegmentUndecided;
+	}
+
+	float uMin = std::numeric_limits<float>::max();
+	float vMin = std::numeric_limits<float>::max();
+	float uMax = std::numeric_limits<float>::lowest();
+	float vMax = std::numeric_limits<float>::lowest();
+	ExtendRect(basis, a, radius, uMin, vMin, uMax, vMax);
+	if (swept) {
+		ExtendRect(basis, b, radius, uMin, vMin, uMax, vMax);
+	}
+
+	const float bandU = swept ? GuardBandUV(basis.guardScaleX, kGuardAngle) : 0.0f;
+	const float bandV = swept ? GuardBandUV(basis.guardScaleY, kGuardAngle) : 0.0f;
+	if (uMax < -bandU || vMax < -bandV || uMin > 1.0f + bandU || vMin > 1.0f + bandV) {
+		return kSegmentOutside;
+	}
+	if (uMin < 0.0f || vMin < 0.0f || uMax > 1.0f || vMax > 1.0f) {
+		return kSegmentUndecided;
+	}
+	if (zMin >= basis.farPlane) {
+		return kSegmentUndecided;
+	}
+
+	const float occluder = SampleCoverage(uMin, vMin, uMax, vMax);
+	return zMin <= occluder * (1.0f + kConservativeBias) ? kSegmentVisible : kSegmentHidden;
+}
+
+bool HiZOcclusion::IsStillHidden(RE::BSGeometry* geometry, uint8_t pass)
+{
+	if (!settings.recheck) {
+		return true;
+	}
+	// same view and bound as the gpu test, its result is exact
+	if (HasExactResult(geometry, pass)) {
+		return true;
+	}
+	const bool hidden = RecheckHidden(geometry, pass);
+	if (!hidden) {
+		stats.recheckRevived.fetch_add(1, std::memory_order_relaxed);
+	}
+	return hidden;
+}
+
+bool HiZOcclusion::IsTestedView()
+{
+	const uint32_t frame = globals::state->frameCountAtomic.load(std::memory_order_relaxed);
+	if (testedViewFrame.load(std::memory_order_acquire) != frame) {
+		std::unique_lock lock(coverageLock);
+		if (testedViewFrame.load(std::memory_order_relaxed) != frame) {
+			auto* camera = RE::Main::WorldRootCamera();
+			const bool same = appliedCameraWorldValid && camera && std::memcmp(&camera->world, &appliedCameraWorld, sizeof(appliedCameraWorld)) == 0;
+			testedView.store(same, std::memory_order_relaxed);
+			testedViewFrame.store(frame, std::memory_order_release);
+		}
+	}
+	return testedView.load(std::memory_order_relaxed);
+}
+
+// same view and bound as the gpu test
+bool HiZOcclusion::HasExactResult(RE::BSGeometry* geometry, uint8_t pass)
+{
+	if (!IsTestedView()) {
+		stats.recheckViewChanged.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	const auto& tracker = pass == kSunShadowPass ? shadowOcclusion : cameraOcclusion;
+	const auto it = tracker.occluded.find(geometry);
+	if (it == tracker.occluded.end() || !it->second.fresh) {
+		stats.recheckUntested.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	const auto& tested = it->second.bounds;
+	const auto& bound = geometry->worldBound;
+	if (tested.x != bound.center.x || tested.y != bound.center.y || tested.z != bound.center.z || tested.w != bound.radius) {
+		stats.recheckMoved.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	return true;
+}
+
+bool HiZOcclusion::RecheckHidden(RE::BSGeometry* geometry, uint8_t pass)
+{
+	const uint32_t frame = globals::state->frameCountAtomic.load(std::memory_order_relaxed);
+	if (coverageFrame.load(std::memory_order_acquire) != frame) {
+		std::unique_lock lock(coverageLock);
+		if (coverageFrame.load(std::memory_order_relaxed) != frame) {
+			BuildCoverage();
+			coverageFrame.store(frame, std::memory_order_release);
+		}
+	}
+
+	std::shared_lock lock(coverageLock);
+	if (!coverageBasis.valid || coverageMips.empty()) {
+		stats.recheckNoCoverage.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+
+	const auto& bound = geometry->worldBound;
+	const float radius = bound.radius;
+	if ((bound.center - coverageBasis.eye).Length() <= radius) {
+		return false;
+	}
+
+	if (pass != kSunShadowPass) {
+		return RecheckSegment(bound.center, bound.center, radius, false) == kSegmentHidden;
+	}
+
+	const RE::NiPoint3 direction{ sunShadowDirection[0].load(std::memory_order_relaxed), sunShadowDirection[1].load(std::memory_order_relaxed), sunShadowDirection[2].load(std::memory_order_relaxed) };
+	const float length = direction.Length();
+	if (length <= 0.0f) {
+		return false;
+	}
+
+	const auto sweep = direction * (kShadowSweepDistance / length);
+	for (uint32_t i = 0; i + 1 < kSweepFractions.size(); ++i) {
+		const uint32_t segment = RecheckSegment(bound.center + sweep * kSweepFractions[i], bound.center + sweep * kSweepFractions[i + 1], radius, true);
+		if (segment == kSegmentVisible || segment == kSegmentUndecided) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void HiZOcclusion::MarkShadowReceiver(const RE::BSGraphics::BSShaderAccumulator* accum, RE::BSGeometry* geometry)
+{
+	// RegisterObject tail
+	const auto* bytes = reinterpret_cast<const uint8_t*>(accum);
+	const uint32_t mode = *reinterpret_cast<const uint32_t*>(bytes + kAccumulatorLightMaskMode);
+	if (!mode) {
+		return;
+	}
+
+	auto* property = geometry->GetGeometryRuntimeData().shaderProperty.get();
+	auto* lightData = property ? property->lightData : nullptr;
+	if (!lightData) {
+		return;
+	}
+
+	std::atomic_ref activeLightMask(lightData->activeLightMask);
+	if (mode == 0xFFFF) {
+		activeLightMask.store(0);
+	} else {
+		activeLightMask.fetch_or(*reinterpret_cast<const uint32_t*>(bytes + kAccumulatorLightMask));
+	}
 }
 
 #undef I18N_KEY_PREFIX

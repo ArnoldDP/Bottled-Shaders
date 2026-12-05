@@ -27,6 +27,7 @@ void Skin::SetupResources()
 	RestoreSampler();
 	detailSampler = nullptr;
 	PerGeometryCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<PerGeometryData>(), "Skin::PerGeometryCB");
+	perGeometryUploaded = false;
 	D3D11_SAMPLER_DESC sampler{};
 	sampler.Filter = D3D11_FILTER_ANISOTROPIC;
 	sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
@@ -94,7 +95,7 @@ std::shared_ptr<Skin::TextureEntry> Skin::RequestTexture(const std::string& a_pa
 std::string Skin::ConventionTexture(const GeometryEntry& a_entry, std::string_view a_suffix)
 {
 	constexpr std::array<std::string_view, 4> stripped{ "_msn", "_n", "_d", "_s" };
-	for (const auto& key : { a_entry.diffuseKey, a_entry.normalKey }) {
+	for (const auto& key : { a_entry.diffuseKey, a_entry.normalKey, a_entry.specularKey }) {
 		if (key.size() <= 4)
 			continue;
 		std::string base = key.substr(0, key.size() - 4);
@@ -209,6 +210,7 @@ Skin::GeometryEntry& Skin::Observe(RE::BSGeometry* a_geometry, RE::BSShaderPrope
 		const auto keys = SkinSurfaces::TextureKeys(a_property);
 		entry.diffuseKey = keys.diffuse;
 		entry.normalKey = keys.normal;
+		entry.specularKey = keys.specular;
 		entry.activeKey.clear();
 		entry.head = SkinSurfaces::IsHead(a_geometry);
 		entry.extremity = 0;
@@ -542,7 +544,11 @@ void Skin::BSLightingShader_SetupGeometry(RE::BSRenderPass* a_pass)
 		}
 	}
 	currentWetness = data.skinPerGeometry;
-	PerGeometryCB->Update(data);
+	if (!perGeometryUploaded || std::memcmp(&data, &uploadedPerGeometryData, sizeof(data)) != 0) {
+		PerGeometryCB->Update(data);
+		uploadedPerGeometryData = data;
+		perGeometryUploaded = true;
+	}
 	ID3D11Buffer* buffer = PerGeometryCB->CB();
 	globals::d3d::context->PSSetConstantBuffers(7, 1, &buffer);
 }

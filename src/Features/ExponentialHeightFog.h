@@ -107,13 +107,31 @@ public:
 	static_assert(offsetof(Settings, interiorFogTint) == 304);
 	static_assert(sizeof(Settings) == 320);
 
+	struct MapFogSettings
+	{
+		bool enabled = true;
+		float strength = 1.0f;
+		float weatherInfluence = 1.0f;
+		float hazeHeight = -14000.0f;
+		float mistHeight = -9000.0f;
+		float mistAmount = 0.5f;
+		float sunScattering = 1.0f;
+		float horizonHaze = 0.3f;
+		float brightness = 1.0f;
+		float weatherDesaturation = 0.4f;
+		float weatherTint = 0.2f;
+		float weatherDarkening = 0.15f;
+	} mapFog;
+
 	Settings GetCommonBufferData() const;
+	void GradeMapWeather(RE::RENDER_TARGET a_target);
 	/** @brief Reports whether height fog contributes in the current scene. */
 	bool IsActive() const { return loaded && settings.enabled && !IsSuppressed(); }
 
 private:
 	void DrawHeightFogSettings();
 	void DrawVolumetricSettings();
+	void DrawMapFogSettings();
 
 	Settings previousFogSettings = {};
 
@@ -134,8 +152,10 @@ private:
 	};
 	STATIC_ASSERT_ALIGNAS_16(VolumetricFogCB);
 
-	/** @brief Shaders see height fog as disabled while the map is open. */
+	/** @brief Shaders see height fog as disabled while the map is open with World Map fog off. */
 	bool IsSuppressed() const;
+	/** @brief Follow Vanilla Fog applies outdoors only; interiors always use the manual height fog. */
+	bool FollowsVanillaFog() const;
 	void EnsureVolumetricResources();
 	void ReleaseVolumetricResources();
 	void BindIntegratedLightScattering();
@@ -149,6 +169,14 @@ private:
 	ID3D11ComputeShader* GetFarIntegrationCS();
 	ID3D11ComputeShader* GetFogIBLColorCS();
 	void UpdateFogIBLColor();
+	ID3D11ComputeShader* GetMapGradeCS();
+
+	struct alignas(16) MapGradeCB
+	{
+		float4 tintColor = {};
+		float4 gradeParams = {};
+	};
+	STATIC_ASSERT_ALIGNAS_16(MapGradeCB);
 
 	std::unique_ptr<Texture3D> vBufferA;
 	std::unique_ptr<Texture3D> vBufferAFar;
@@ -176,6 +204,10 @@ private:
 	ID3D11ComputeShader* integrationCS = nullptr;
 	ID3D11ComputeShader* farIntegrationCS = nullptr;
 	ID3D11ComputeShader* fogIBLColorCS = nullptr;
+	ID3D11ComputeShader* mapGradeCS = nullptr;
+	std::unique_ptr<Texture2D> mapGradeCopy;
+	std::unique_ptr<ConstantBuffer> mapGradeCB;
+	uint32_t lastMapGradeFrame = UINT32_MAX;
 	std::unique_ptr<Texture2D> fogIBLColor;
 	DirectX::XMUINT4 currentGridSize = {};
 	DirectX::XMUINT4 currentFarGridSize = {};

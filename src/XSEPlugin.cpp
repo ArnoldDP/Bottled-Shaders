@@ -62,7 +62,7 @@ extern "C" DLLEXPORT bool SKSEAPI SKSEPlugin_Load(const SKSE::LoadInterface* a_s
 		Plugin::BUILD_DESCRIBE,
 		Plugin::BUILD_HASH.empty() ? "unknown" : Plugin::BUILD_HASH,
 		Plugin::BUILD_DIRTY ? " (dirty)" : "");
-	SKSE::AllocTrampoline(1 << 10);
+	SKSE::AllocTrampoline(1 << 11);
 	return Load();
 }
 
@@ -211,7 +211,6 @@ bool Load()
 		L"Data/SKSE/Plugins/MARA.dll",
 		L"Data/SKSE/Plugins/NativeWaterLightStabilizer.dll",
 		L"Data/SKSE/Plugins/DynamicWetness.dll",
-		L"Data/SKSE/Plugins/NMN_DeformableTerrain.dll",
 		L"Data/SKSE/Plugins/skyrim-runtime-extender/reversed_z.dll",
 		L"Data/SKSE/Plugins/NativeMeshLightFlickerFix.dll",
 		L"Data/SKSE/Plugins/DripSim.dll",

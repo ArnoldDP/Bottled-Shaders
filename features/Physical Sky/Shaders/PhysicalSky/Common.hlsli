@@ -198,8 +198,10 @@ Texture2D<float4> TexSkyTail : register(t66);
 		// Keep planet visibility separate from the smooth, unoccluded LUT.
 		const float discWidth = max(sin(angularRadius) * sinHorizon, 1e-6);
 		const float visibility = smoothstep(-discWidth, discWidth, mu - cosHorizon);
-		[branch] if (visibility <= 0.0 || radius < SharedData::physSkyData.rPlanet) return 0.0;
-		return transmittance.SampleLevel(samp, TrLutUv(radius, mu), 0).rgb * visibility;
+		float3 tr = 0.0;
+		[branch] if (visibility > 0.0 && radius >= SharedData::physSkyData.rPlanet)
+			tr = transmittance.SampleLevel(samp, TrLutUv(radius, mu), 0).rgb * visibility;
+		return tr;
 	}
 
 	float2 TrLutUvPlanet(float3 pos, float3 sunDir)
@@ -432,11 +434,16 @@ Texture2D<float4> TexSkyTail : register(t66);
 		return tr;
 	}
 
-	/// Transmittance towards the body lighting the scene, not along the shadow direction, which swings between bodies and holds above the horizon
-	float3 SampleDirLightTr(SamplerState samp)
+	/// Direction to the body lighting the scene, not the shadow direction, which swings between bodies and holds above the horizon
+	float3 GetDirLightBodyDir()
 	{
 		const float3 bodyDir = SharedData::physSkyData.dirLightBodyDir;
-		return SampleTr(dot(bodyDir, bodyDir) > 1e-6 ? bodyDir : normalize(SharedData::DirLightDirection.xyz), samp, SharedData::physSkyData.diskAngularRadius.w);
+		return dot(bodyDir, bodyDir) > 1e-6 ? bodyDir : normalize(SharedData::DirLightDirection.xyz);
+	}
+
+	float3 SampleDirLightTr(SamplerState samp)
+	{
+		return SampleTr(GetDirLightBodyDir(), samp, SharedData::physSkyData.diskAngularRadius.w);
 	}
 
 	float3 SampleViewCelestialTr(float3 direction, SamplerState samp)
@@ -461,13 +468,12 @@ Texture2D<float4> TexSkyTail : register(t66);
 
 		SharedData::PhysSkyData data = SharedData::physSkyData;
 
-		// TODO: use proper light Dir
-		float3 dirLightDir = SharedData::DirLightDirection.xyz;
+		float3 dirLightDir = GetDirLightBodyDir();
 		float3 dirLightColor = SharedData::DirLightColor;
 
 		// TODO: planet shadowing
 
-		float3 trAtmos = SampleAtmosphereLightTr(TexTrLut, sampTr, cloudPosWS + float3(0, 0, data.zCameraPlanet), dirLightDir, data.diskAngularRadius[data.dirLightDiskIndex]);
+		float3 trAtmos = SampleAtmosphereLightTr(TexTrLut, sampTr, cloudPosWS + float3(0, 0, data.zCameraPlanet), dirLightDir, data.diskAngularRadius.w);
 		trAtmos = lerp(1, trAtmos, data.trMix);
 		dirLightColor *= trAtmos;
 

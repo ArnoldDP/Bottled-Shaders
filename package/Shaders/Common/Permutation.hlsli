@@ -94,6 +94,9 @@ namespace Permutation
 		static const uint ProjectedTextureIsSRGB = (1 << 21);
 		static const uint GrassPBR = (1 << 22);
 		static const uint IsSecunda = (1 << 23);
+		static const uint IsStarField = (1 << 24);
+		static const uint IsGalaxyLayer = (1 << 25);
+		static const uint PlacedEffect = (1 << 26);
 	}
 
 	namespace ExtraFeatureFlags
@@ -121,5 +124,17 @@ namespace Permutation
 		float GrassCanopyHeight;  // Model-space height of the grass mesh being drawn
 	};
 
+}
+
+// Scene encoding depends on the draw permutation, so it lives here.
+#include "Common/PreExposure.hlsli"
+
+namespace PreExposure
+{
+	// Reflection captures and menu models are lighting/UI data, not scene color.
+	float3 EncodeScene(float3 value)
+	{
+		return !Permutation::RenderToUI && !(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection) ? Encode(value) : value;
+	}
 }
 #endif  // __PERMUTATION_DEPENDENCY_HLSL__

@@ -351,6 +351,34 @@ void ScreenSpaceReflections::SetupResources()
 			}
 		}
 
+		{
+			D3D11_TEXTURE2D_DESC pyramidDesc{
+				.Width = std::max(1u, (fullW + 1) / 2),
+				.Height = std::max(1u, (fullH + 1) / 2),
+				.MipLevels = kColorPyramidMips,
+				.ArraySize = 1,
+				.Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+				.SampleDesc = { 1, 0 },
+				.Usage = D3D11_USAGE_DEFAULT,
+				.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+			};
+			texColorPyramid = eastl::make_unique<Texture2D>(pyramidDesc, "SSR::ColorPyramid");
+			texColorPyramid->CreateSRV({ .Format = pyramidDesc.Format,
+				.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+				.Texture2D = { .MostDetailedMip = 0, .MipLevels = kColorPyramidMips } });
+
+			for (uint i = 0; i < kColorPyramidMips; i++) {
+				D3D11_UNORDERED_ACCESS_VIEW_DESC mipUavDesc = {
+					.Format = pyramidDesc.Format,
+					.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D,
+					.Texture2D = { .MipSlice = i }
+				};
+				colorPyramidUAVs[i] = nullptr;
+				DX::ThrowIfFailed(device->CreateUnorderedAccessView(texColorPyramid->resource.get(), &mipUavDesc, colorPyramidUAVs[i].put()));
+				Util::SetResourceName(colorPyramidUAVs[i].get(), "SSR::ColorPyramid UAV mip%u", i);
+			}
+		}
+
 		SetupNRDResources(fullW, fullH);
 	}
 
@@ -428,6 +456,7 @@ void ScreenSpaceReflections::ClearShaderCache()
 	prefilterHiZDepthCompute = nullptr;
 	prefilterHiZMipsCompute = nullptr;
 	depthDownsampleCompute = nullptr;
+	prefilterColorCompute = nullptr;
 	specularGICompute = nullptr;
 	CompileComputeShaders();
 }
@@ -445,6 +474,11 @@ void ScreenSpaceReflections::CompileComputeShaders()
 		auto path = std::filesystem::path("Data\\Shaders\\ScreenSpaceReflections") / "depthDownsample.cs.hlsl";
 		if (auto rawPtr = reinterpret_cast<ID3D11ComputeShader*>(Util::CompileShader(path.c_str(), {}, "cs_5_0")))
 			depthDownsampleCompute.attach(rawPtr);
+	}
+	{
+		auto path = std::filesystem::path("Data\\Shaders\\ScreenSpaceReflections") / "prefilterColor.cs.hlsl";
+		if (auto rawPtr = reinterpret_cast<ID3D11ComputeShader*>(Util::CompileShader(path.c_str(), {}, "cs_5_0")))
+			prefilterColorCompute.attach(rawPtr);
 	}
 	{
 		std::vector<std::pair<const char*, const char*>> defines;
@@ -472,7 +506,7 @@ bool ScreenSpaceReflections::CanDenoise() const
 
 bool ScreenSpaceReflections::ShadersOK()
 {
-	return prefilterHiZDepthCompute && prefilterHiZMipsCompute && depthDownsampleCompute && specularGICompute;
+	return prefilterHiZDepthCompute && prefilterHiZMipsCompute && depthDownsampleCompute && prefilterColorCompute && specularGICompute;
 }
 
 void ScreenSpaceReflections::UpdateSB()
@@ -541,7 +575,7 @@ void ScreenSpaceReflections::DrawSSR()
 	if (recompileFlag)
 		ClearShaderCache();
 
-	if (!(settings.Enabled && globals::features::dynamicCubemaps.loaded && ShadersOK() && texHiZDepth && texNRDSpecInput))
+	if (!(settings.Enabled && globals::features::dynamicCubemaps.loaded && ShadersOK() && texHiZDepth && texColorPyramid && texNRDSpecInput))
 		return;
 
 	if (globals::state->isMapMenuOpen)
@@ -649,6 +683,26 @@ void ScreenSpaceReflections::DrawSSR()
 			globals::state->EndPerfEvent();
 	}
 
+	auto main = rts[globals::deferred->forwardRenderTargets[0]];
+
+	{
+		TracyD3D11Zone(globals::state->tracyCtx, "SSR - Color Pyramid");
+		globals::profiler->BeginPass("ScreenSpaceReflections::ColorPyramid");
+		resetViews();
+		auto* srv = main.SRV;
+		context->CSSetShaderResources(0, 1, &srv);
+		std::array<ID3D11UnorderedAccessView*, kColorPyramidMips> uavs;
+		for (uint i = 0; i < kColorPyramidMips; ++i)
+			uavs[i] = colorPyramidUAVs[i].get();
+		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
+		context->CSSetShader(prefilterColorCompute.get(), nullptr, 0);
+		const uint halfW = ((uint)dynres.x + 1) / 2;
+		const uint halfH = ((uint)dynres.y + 1) / 2;
+		context->Dispatch((halfW + 15) / 16, (halfH + 15) / 16, 1);
+		resetViews();
+		globals::profiler->EndPass();
+	}
+
 	// Specular GI ray march
 	{
 		TracyD3D11Zone(globals::state->tracyCtx, "SSR - Specular GI");
@@ -657,14 +711,13 @@ void ScreenSpaceReflections::DrawSSR()
 
 		auto depth = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY];
 		auto normal = rts[NORMALROUGHNESS];
-		auto main = rts[globals::deferred->forwardRenderTargets[0]];
 
 		auto& dynamicCubemaps = globals::features::dynamicCubemaps;
 		auto& ibl = globals::features::ibl;
 		auto& skylighting = globals::features::skylighting;
 
 		resetViews();
-		std::array<ID3D11ShaderResourceView*, 7> specSRVs = { nullptr };
+		std::array<ID3D11ShaderResourceView*, 8> specSRVs = { nullptr };
 		specSRVs[0] = depth.depthSRV;
 		specSRVs[1] = normal.SRV;
 		specSRVs[2] = main.SRV;
@@ -672,6 +725,7 @@ void ScreenSpaceReflections::DrawSSR()
 		specSRVs[4] = dynamicCubemaps.loaded ? dynamicCubemaps.envTexture->srv.get() : nullptr;
 		specSRVs[5] = dynamicCubemaps.loaded ? dynamicCubemaps.envReflectionsTexture->srv.get() : nullptr;
 		specSRVs[6] = dynamicCubemaps.loaded && skylighting.loaded && skylighting.texProbeArray ? skylighting.texProbeArray->srv.get() : nullptr;
+		specSRVs[7] = texColorPyramid->srv.get();
 		ID3D11ShaderResourceView* envIBLSrv = ibl.loaded && ibl.envIBLTexture ? ibl.envIBLTexture->srv.get() : nullptr;
 
 		ID3D11UnorderedAccessView* specUAV = texNRDSpecInput->uav.get();
@@ -761,7 +815,7 @@ ID3D11ShaderResourceView* ScreenSpaceReflections::GetOutputTexture()
 ScreenSpaceReflections::SharedData ScreenSpaceReflections::GetCommonBufferData()
 {
 	SharedData data;
-	data.Enabled = (loaded && settings.Enabled && globals::features::dynamicCubemaps.loaded && !recompileFlag && ShadersOK() && texHiZDepth && texNRDSpecInput && !globals::state->isMapMenuOpen) ? 1u : 0u;
+	data.Enabled = (loaded && settings.Enabled && globals::features::dynamicCubemaps.loaded && !recompileFlag && ShadersOK() && texHiZDepth && texColorPyramid && texNRDSpecInput && !globals::state->isMapMenuOpen) ? 1u : 0u;
 	data.SpecularMult = settings.SpecularMult;
 	data.SpecCubemapMult = settings.UseDynamicCubemapsAsFallback && globals::features::dynamicCubemaps.loaded ? settings.SpecCubemapMult : 0.0f;
 	data.pad0 = 0;

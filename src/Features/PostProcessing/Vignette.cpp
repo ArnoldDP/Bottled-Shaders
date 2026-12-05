@@ -12,7 +12,6 @@
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	Vignette::Settings,
 	FocalLength,
-	Anamorphism,
 	Power)
 
 void Vignette::DrawSettings()
@@ -69,7 +68,7 @@ void Vignette::SetupResources()
 {
 	logger::debug("Creating buffers...");
 	{
-		vignetteCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<VignetteCB>(), "Vignette::Constants");
+		vignetteCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<VignetteCB>());
 	}
 
 	CompileRasterShaders();
@@ -91,7 +90,6 @@ void Vignette::ClearShaderCache()
 			}
 	}
 
-	globals::shaderCache->InvalidateShaderSources();
 	CompileRasterShaders();
 }
 
@@ -127,7 +125,7 @@ void Vignette::Draw(TextureInfo& inout_tex)
 	res = Util::ConvertToDynamic(res);
 	VignetteCB data = {
 		.settings = effective,
-		.AspectRatio = res.y / res.x / std::max(effective.Anamorphism, 0.1f),
+		.AspectRatio = res.y / res.x / effective.Anamorphism,
 		.RcpDynRes = float2(1.f) / res
 	};
 	vignetteCB->Update(data);

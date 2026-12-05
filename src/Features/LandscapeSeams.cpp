@@ -20,7 +20,6 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 
 namespace
 {
-	constexpr uint32_t LightingTechniqueStart = 0x4800002D;
 	constexpr uint32_t SeamsFlag = static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::LandscapeSeams);
 
 	constexpr uint32_t FlagPbr = 1u << 0;
@@ -868,7 +867,7 @@ struct LandscapeSeams::Hooks
 				if (pass->shader->shaderType.get() != RE::BSShader::Type::Lighting)
 					continue;
 
-				auto technique = pass->passEnum - LightingTechniqueStart;
+				auto technique = pass->passEnum - SIE::ShaderCache::LightingTechniqueStart;
 				const auto type = static_cast<SIE::ShaderCache::LightingShaderTechniques>((technique >> 24) & 0x3F);
 				if (type != SIE::ShaderCache::LightingShaderTechniques::MTLand && type != SIE::ShaderCache::LightingShaderTechniques::MTLandLODBlend)
 					continue;
@@ -877,7 +876,7 @@ struct LandscapeSeams::Hooks
 					technique |= SeamsFlag;
 				else
 					technique &= ~SeamsFlag;
-				pass->passEnum = technique + LightingTechniqueStart;
+				pass->passEnum = technique + SIE::ShaderCache::LightingTechniqueStart;
 			}
 
 			return renderPasses;
@@ -889,7 +888,7 @@ struct LandscapeSeams::Hooks
 	{
 		static void thunk(RE::BSShader* a_shader, RE::BSRenderPass* a_pass, uint32_t a_renderFlags)
 		{
-			if (a_pass != nullptr && ((a_pass->passEnum - LightingTechniqueStart) & SeamsFlag) != 0)
+			if (a_pass != nullptr && ((a_pass->passEnum - SIE::ShaderCache::LightingTechniqueStart) & SeamsFlag) != 0)
 				globals::features::landscapeSeams.Bind(a_pass->geometry);
 			func(a_shader, a_pass, a_renderFlags);
 		}

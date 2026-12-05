@@ -28,8 +28,8 @@
 #include <dxgi.h>
 #include <imgui.h>
 #include <imgui_internal.h>
-#include <utility>
 #include <imgui_stdlib.h>
+#include <utility>
 #include <wrl/client.h>
 
 #include "../Feature.h"
@@ -2411,7 +2411,6 @@ namespace Util
 			{ "ExponentialHeightFog", "mist ground fog" },
 			{ "ExtendedMaterials", "parallax pom complex material displacement" },
 			{ "ExtendedTranslucency", "transparency cloth fabric glass alpha" },
-			{ "FootstepParticles", "dust splashes footprints" },
 			{ "FurShells", "cloaks creatures" },
 			{ "GrassCollision", "bending trample" },
 			{ "GrassOptimizations", "performance fps culling" },
@@ -2426,6 +2425,7 @@ namespace Util
 			{ "LODBlending", "lod pop transition distant" },
 			{ "NightEye", "night vision" },
 			{ "NRD", "denoiser denoise nvidia reblur" },
+			{ "ParticleSim", "footsteps dust splashes leaves fireflies breath spells magic trails" },
 			{ "PerformanceOverlay", "fps frame time vram benchmark" },
 			{ "PhysicalSky", "atmosphere clouds sun moon stars" },
 			{ "PostProcessing", "bloom tonemap tonemapping lut color grading colour grading dof depth of field exposure vignette" },

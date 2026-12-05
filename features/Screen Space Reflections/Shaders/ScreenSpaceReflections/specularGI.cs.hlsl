@@ -22,6 +22,7 @@ Texture2D<float> DepthTexture : register(t0);
 Texture2D<unorm float3> NormalRoughnessTexture : register(t1);
 Texture2D<float4> ScreenColorTexture : register(t2);
 Texture2D<float> DepthTextureMips : register(t3);
+Texture2D<float3> ColorPyramidTexture : register(t7);
 #if defined(DYNAMIC_CUBEMAPS)
 TextureCube<float3> EnvTexture : register(t4);
 TextureCube<float3> EnvReflectionsTexture : register(t5);
@@ -36,6 +37,8 @@ RWTexture2D<float4> OutSpecRadianceHitDist : register(u0);
 SamplerState LinearSampler : register(s1);
 
 static const float DenoiserMaxExposedLuminance = 16.0;
+static const float ColorPyramidMaxMip = 4.0;
+static const float HitFootprintScale = 4.0 / 3.0;
 
 float3 ClampDenoiserRadiance(float3 radiance)
 {
@@ -441,7 +444,16 @@ float SSRT_ValidateHit(float3 hit,
 	float screenConfidence = isBackfaceHit ? traceWeight : confidence;
 	float3 sampleColor = 0;
 	if (confidence > 0.0f) {
-		sampleColor = ColorManagement::SceneToLinear(PreExposure::Decode(ScreenColorTexture.SampleLevel(LinearSampler, hit.xy * FrameBuffer::DynamicResolutionParams1.xy, 0).xyz));
+		const float2 hitUV = hit.xy * FrameBuffer::DynamicResolutionParams1.xy;
+		sampleColor = ColorManagement::SceneToLinear(PreExposure::Decode(ScreenColorTexture.SampleLevel(LinearSampler, hitUV, 0).xyz));
+		const float2 renderSize = float2(screen_size) * FrameBuffer::DynamicResolutionParams1.xy;
+		const float footprint = 1.0 + HitFootprintScale * length((hit.xy - uv) * renderSize) * roughness * roughness;
+		const float lod = log2(footprint);
+		[branch] if (lod > 0.0)
+		{
+			const float3 prefiltered = ColorPyramidTexture.SampleLevel(LinearSampler, hitUV, clamp(lod - 1.0, 0.0, ColorPyramidMaxMip));
+			sampleColor = lerp(sampleColor, prefiltered, saturate(lod));
+		}
 		sampleColor *= SharedData::ssrSettings.SpecularMult;
 	}
 
@@ -452,55 +464,48 @@ float SSRT_ValidateHit(float3 hit,
 		float3 biased_view_space_ray_direction = normalize(view_space_ray);
 		const float NdotV = saturate(dot(biased_view_space_ray_direction, view_space_surface_normal));
 		float3 envSampleRaw = EnvTexture.SampleLevel(LinearSampler, world_space_reflected_direction, envLevel);
-		float3 envColor = envSampleRaw;
+		float3 envColor;
 
+		[branch] if (SharedData::InInterior)
+		{
+			envColor = ColorManagement::SceneToLinear(envSampleRaw);
+		}
+		else
+		{
 #	if defined(SKYLIGHTING)
-		float skylightingSpecular = 1.0;
-		if (!SharedData::InInterior) {
 			float3 world_space_normal = normalize(mul(FrameBuffer::CameraViewInverse, float4(normalVS, 0)).xyz);
 			float3 positionMS = mul(FrameBuffer::CameraViewInverse, float4(unbiased_view_space_ray, 1)).xyz;
 			float3 world_space_view = -normalize(positionMS);
 
 			sh2 skylightingSH = Skylighting::Sample(Skylighting::ClampToArrayHeight(positionMS), world_space_reflected_direction);
 			float fadeOutFactor = Skylighting::GetFadeOutFactor(positionMS);
-			float3 skylightingNormal = normalize(float3(world_space_normal.xy, max(0, world_space_normal.z)));
-			skylightingSpecular = Skylighting::EvaluateSpecular(skylightingSH, SphericalHarmonics::FauxSpecularLobe(world_space_normal, world_space_view, roughness), fadeOutFactor);
-		}
+			float skylightingSpecular = Skylighting::EvaluateSpecular(skylightingSH, SphericalHarmonics::FauxSpecularLobe(world_space_normal, world_space_view, roughness), fadeOutFactor);
 #	endif
 
 #	if defined(IBL)
-		if (SharedData::iblSettings.EnableIBL) {
-			uint dalcMode = SharedData::iblSettings.DALCMode;
+			if (SharedData::iblSettings.EnableIBL) {
+				uint dalcMode = SharedData::iblSettings.DALCMode;
 
-			if (dalcMode >= 2) {
-				// Mode 2: DALC-normalized env scaled by DALCAmount
-				float envLum = Color::RGBToLuminance(EnvTexture.SampleLevel(LinearSampler, world_space_reflected_direction, 15));
-				float directionalAmbientColorSpecular = Color::RGBToLuminance(Color::Ambient(max(0, SharedData::GetAmbient(world_space_reflected_direction)))) * Color::ReflectionNormalisationScale;
-				envColor = (envSampleRaw / max(envLum, 0.001)) * directionalAmbientColorSpecular * SharedData::iblSettings.DALCAmount;
-			} else {
-				// Mode 0/1: ratio-based
-				float3 ratio = ImageBasedLighting::GetIBLRatio();
-				envColor = envSampleRaw * ratio * SharedData::iblSettings.EnvIBLScale;
-			}
+				if (dalcMode >= 2) {
+					float envLum = Color::RGBToLuminance(EnvTexture.SampleLevel(LinearSampler, world_space_reflected_direction, 15));
+					float directionalAmbientColorSpecular = Color::RGBToLuminance(Color::Ambient(max(0, SharedData::GetAmbient(world_space_reflected_direction)))) * Color::ReflectionNormalisationScale;
+					envColor = (envSampleRaw / max(envLum, 0.001)) * directionalAmbientColorSpecular * SharedData::iblSettings.DALCAmount;
+				} else {
+					float3 ratio = ImageBasedLighting::GetIBLRatio();
+					envColor = envSampleRaw * ratio * SharedData::iblSettings.EnvIBLScale;
+				}
 
-			if (!SharedData::InInterior) {
 				float3 fullSample = EnvReflectionsTexture.SampleLevel(LinearSampler, world_space_reflected_direction, envLevel);
 				float3 skyColor = max(fullSample - envSampleRaw, 0) * SharedData::iblSettings.SkySpecularIBLScale;
 #		if defined(SKYLIGHTING)
 				skyColor *= skylightingSpecular;
 #		endif
-				envColor += skyColor;
-			}
-			envColor = ColorManagement::SceneToLinear(envColor);
-		} else
+				envColor = ColorManagement::SceneToLinear(envColor + skyColor);
+			} else
 #	endif
-		{
-			float directionalAmbientColorSpecular = Color::RGBToLuminance(Color::Ambient(max(0, SharedData::GetAmbient(world_space_reflected_direction)))) * Color::ReflectionNormalisationScale;
+			{
+				float directionalAmbientColorSpecular = Color::RGBToLuminance(Color::Ambient(max(0, SharedData::GetAmbient(world_space_reflected_direction)))) * Color::ReflectionNormalisationScale;
 #	if defined(SKYLIGHTING)
-			if (SharedData::InInterior) {
-				float envLum = Color::RGBToLuminance(EnvTexture.SampleLevel(LinearSampler, world_space_reflected_direction, 15));
-				envColor = ColorManagement::SceneToLinear((envSampleRaw / max(envLum, 0.001)) * directionalAmbientColorSpecular);
-			} else {
 				float3 fullIrradiance = 0;
 				if (skylightingSpecular > 0.0) {
 					float3 fullSample = EnvReflectionsTexture.SampleLevel(LinearSampler, world_space_reflected_direction, envLevel);
@@ -516,12 +521,12 @@ float SSRT_ValidateHit(float3 hit,
 				}
 
 				envColor = lerp(envIrradiance, fullIrradiance, skylightingSpecular);
-			}
 #	else
-			float3 fullSample = EnvReflectionsTexture.SampleLevel(LinearSampler, world_space_reflected_direction, envLevel);
-			float fullLum = Color::RGBToLuminance(EnvReflectionsTexture.SampleLevel(LinearSampler, world_space_reflected_direction, 15));
-			envColor = ColorManagement::SceneToLinear((fullSample / max(fullLum, 0.001)) * directionalAmbientColorSpecular);
+				float3 fullSample = EnvReflectionsTexture.SampleLevel(LinearSampler, world_space_reflected_direction, envLevel);
+				float fullLum = Color::RGBToLuminance(EnvReflectionsTexture.SampleLevel(LinearSampler, world_space_reflected_direction, 15));
+				envColor = ColorManagement::SceneToLinear((fullSample / max(fullLum, 0.001)) * directionalAmbientColorSpecular);
 #	endif
+			}
 		}
 
 		envColor *= SpecCubemapMult;

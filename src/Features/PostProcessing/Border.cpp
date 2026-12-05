@@ -70,7 +70,6 @@ void Border::ClearShaderCache()
 			}
 	}
 
-	globals::shaderCache->InvalidateShaderSources();
 	CompileComputeShaders();
 }
 

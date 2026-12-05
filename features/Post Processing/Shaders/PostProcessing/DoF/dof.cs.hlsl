@@ -149,10 +149,7 @@ Texture2D<float> TexReduceCoCInput : register(t18);
 // xy = shaped sample position, z = radial accumulation weight, w = canonical disc distance.
 // Keeping w separate is essential for polygon corners: shaped xy may extend beyond unit radius,
 // but its intersection distance still belongs to the same canonical gather ring.
-cbuffer DoFBokehSamplesCB : register(b2)
-{
-	float4 BokehSamples[120];
-};
+StructuredBuffer<float4> BokehSamples : register(t19);
 
 cbuffer DoFCB : register(b1)
 {
@@ -281,19 +278,9 @@ float CalculateBlurDiscSize(FocusInfo focusInfo)
 
 float3 AccentuateWhites(float3 fragment)
 {
-	if (HighlightBoost <= 0.f)
-		return fragment;
-	float3 x = max(fragment, 0.0f);
-	return x * (1.0f + HighlightBoost * x / (1.0f + x));
-}
-
-float3 CorrectForWhiteAccentuation(float3 fragment)
-{
-	if (HighlightBoost <= 0.f)
-		return fragment;
-	float3 y = max(fragment, 0.0f);
-	float k = 1.0f + HighlightBoost;
-	return (y - 1.0f + sqrt((1.0f - y) * (1.0f - y) + 4.0f * k * y)) / (2.0f * k);
+	// apply small tow to the incoming fragment, so the whitepoint gets slightly lower than max.
+	// We don't need to de-tonemap since we are under HDR.
+	return fragment / (HighlightBoost > 0.f ? max((1.001 - (HighlightBoost * fragment)), 0.001) : 1.0f);
 }
 
 // returns 2 vectors, (x,y) are up vector, (z,w) are right vector.
@@ -1049,38 +1036,25 @@ float4 Median9(float4 samples[9])
 		min(high[0], min(high[1], high[2])));
 }
 
-#define POSTFILTER_TILE 10
-groupshared float4 PostfilterFar[POSTFILTER_TILE * POSTFILTER_TILE];
-groupshared float4 PostfilterNear[POSTFILTER_TILE * POSTFILTER_TILE];
-
-float4 MedianFromTile(bool nearLayer, uint2 groupThreadID)
+float4 GatherMedianAt(Texture2D<float4> inputTexture, uint2 pixel)
 {
 	float4 samples[9];
 	[unroll] for (int i = 0; i < 9; ++i)
 	{
-		uint index = (groupThreadID.y + i / 3) * POSTFILTER_TILE + groupThreadID.x + i % 3;
-		samples[i] = nearLayer ? PostfilterNear[index] : PostfilterFar[index];
+		int2 offset = int2(i % 3, i / 3) - 1;
+		samples[i] = inputTexture[ClampToHalfRes(int2(pixel) + offset)];
 	}
 	return Median9(samples);
 }
 
-[numthreads(8, 8, 1)] void CS_GatherPostfilter(uint2 DTid : SV_DispatchThreadID, uint2 Gid : SV_GroupID, uint2 GTid : SV_GroupThreadID, uint GI : SV_GroupIndex) {
-	const int2 tileOrigin = int2(Gid) * 8 - 1;
-	[unroll] for (uint t = GI; t < POSTFILTER_TILE * POSTFILTER_TILE; t += 64)
-	{
-		int2 p = ClampToHalfRes(tileOrigin + int2(t % POSTFILTER_TILE, t / POSTFILTER_TILE));
-		PostfilterFar[t] = TexColor[p];
-		PostfilterNear[t] = TexNearBlur[p];
-	}
-	GroupMemoryBarrierWithGroupSync();
-
+[numthreads(8, 8, 1)] void CS_GatherPostfilter(uint2 DTid : SV_DispatchThreadID) {
 	if (any(DTid >= HalfResDim))
 		return;
 
 	// u3 is the otherwise idle tile UAV slot. Filtering both layers in one dispatch avoids adding a
 	// second postfilter dispatch while giving near and far identical outlier rejection.
-	RWTexOut[DTid] = MedianFromTile(false, GTid);
-	RWTexCoCTile[DTid] = MedianFromTile(true, GTid);
+	RWTexOut[DTid] = GatherMedianAt(TexColor, DTid);
+	RWTexCoCTile[DTid] = GatherMedianAt(TexNearBlur, DTid);
 }
 
 	[numthreads(8, 8, 1)] void CS_Combiner(uint2 DTid : SV_DispatchThreadID)
@@ -1100,7 +1074,6 @@ float4 MedianFromTile(bool nearLayer, uint2 groupThreadID)
 	float4 color;
 	color = lerp(originalFragment, farFragment, blendFactor);
 	color.rgb = lerp(color.rgb, nearFragment.rgb, nearFragment.a * (NearPlaneMaxBlur != 0));
-	color.rgb = CorrectForWhiteAccentuation(color.rgb);
 	color.a = 1.0;
 	RWTexOut[DTid] = color;
 }
