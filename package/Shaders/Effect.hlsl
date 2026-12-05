@@ -618,10 +618,20 @@ float GetViewRayShadow(float3 worldPosition, float2 screenPosition, float depth)
 	return shadow;
 }
 
-/** @brief Scene light with the view-ray shadowed share of the directional light removed; unshadowed, it equals sceneLight. */
+/** @brief Scene light with the view-ray and shadow-map shadowed share of the directional light removed and the sky share occluded by Skylighting; unshadowed and unoccluded, it equals sceneLight. */
 float3 GetShadowedSceneLight(float3 sceneLight, float3 worldPosition, float2 screenPosition, float depth, inout float shadowVariance)
 {
 	float shadow = GetViewRayShadow(worldPosition, screenPosition, depth);
+
+#		if defined(VOLUMETRIC_SHADOWS)
+	if ((Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld) && ShadowSampling::HasDirectionalShadows()) {
+		const float3 viewDirection = normalize(worldPosition);
+		const float mapRayLength = min(Permutation::EffectRadius * 0.2, 256.0);
+		float unusedSurfaceShadow;
+		shadow *= VolumetricShadows::GetVSMShadow3D(worldPosition - viewDirection * mapRayLength, worldPosition + viewDirection * mapRayLength,
+			Random::InterleavedGradientNoise(screenPosition, SharedData::FrameCount), 4, unusedSurfaceShadow);
+	}
+#		endif
 
 	shadowVariance = 1.0 - sqrt(saturate(fwidth(shadow)));
 
@@ -638,7 +648,15 @@ float3 GetShadowedSceneLight(float3 sceneLight, float3 worldPosition, float2 scr
 #		endif
 
 	const float3 dirLight = ShadowSampling::GetDirectionalLighting();
-	const float3 skyLight = max(sceneLight - dirLight, 0.0);
+	float3 skyLight = max(sceneLight - dirLight, 0.0);
+
+#		if defined(SKYLIGHTING)
+	if ((Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld) && !SharedData::InInterior) {
+		sh2 skylightingSH = Skylighting::SampleNoBias(worldPosition);
+		skyLight = ColorManagement::SceneColor::ScaleByLinear(skyLight, Skylighting::EvaluateDiffuse(skylightingSH, float3(0, 0, 1), Skylighting::GetFadeOutFactor(worldPosition)));
+	}
+#		endif
+
 	return max(skyLight + dirLight * sunlightTransmission, 0.0);
 }
 #	endif
@@ -1041,10 +1059,10 @@ PS_OUTPUT main(PS_INPUT input)
 		const float3 shadowedLight = GetShadowedSceneLight(sceneLight, input.WorldPosition.xyz, input.Position.xy, nativeDepth, shadowVariance);
 #		if defined(PHYSICAL_SKY)
 		if (SharedData::physSkyData.enabled && SharedData::physSkyData.lightSkyStatics)
-			lightColor = baseColor.xyz * shadowedLight * SharedData::physSkyData.skyStaticsBrightness / Math::PI;
+			lightColor = baseColor.xyz * Color::RGBToLuminance(shadowedLight) * SharedData::physSkyData.skyStaticsBrightness / Math::PI;
 		else
 #		endif
-			lightColor *= Color::RGBToLuminance(shadowedLight) / max(Color::RGBToLuminance(sceneLight), EPSILON_DIVISION) * GetAuthoredColorScale(sceneLight);
+			lightColor = baseColor.xyz * Color::RGBToLuminance(propertyColor) * Color::RGBToLuminance(shadowedLight) / max(Color::RGBToLuminance(sceneLight), EPSILON_DIVISION) * GetAuthoredColorScale(sceneLight);
 	}
 #	endif
 
