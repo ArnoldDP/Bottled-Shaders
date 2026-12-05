@@ -395,9 +395,10 @@ public:
 
 	/**
 	 * Updates Lighting shader permutation state from the current render pass.
-	 * @param a_pass The Lighting render pass whose blend state should be inspected.
+	 * @param a_shader The Lighting shader whose technique identifies eye passes.
+	 * @param a_pass The Lighting render pass whose blend state and eye material should be inspected.
 	 */
-	void UpdateLightingShaderPermutation(RE::BSRenderPass* a_pass);
+	void UpdateLightingShaderPermutation(RE::BSShader* a_shader, RE::BSRenderPass* a_pass);
 
 	struct LightingVariantState
 	{

@@ -2416,19 +2416,23 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 #		if defined(VANILLA_FRESNEL)
 	const bool enableVanillaFresnel = SharedData::vanillaFresnelSettings.Enable;
-	const bool isEyeMaterial = (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsEye) != 0;
+	const bool isEyeMaterial = IsEyeMaterial();
+	const bool vanillaFresnelEye = enableVanillaFresnel && isEyeMaterial && SharedData::vanillaFresnelSettings.EnableEyeSpecialHandling;
+	bool vanillaFresnelRoughness = false;
 	material.F0 = enableVanillaFresnel ? SharedData::vanillaFresnelSettings.MinF0 : 0.0;
 	if (hasSpecular && enableVanillaFresnel && !isEyeMaterial) {
 		material.F0 = saturate(glossiness * SpecularColor.xyz / Math::PI);
 		float roughnessFromSpecular = (1.0 - glossiness) * (1.0 - glossiness);
 		float roughnessFromShininess = ShininessToRoughness(material.Shininess);
 		material.Roughness = lerp(roughnessFromShininess, roughnessFromSpecular, SharedData::vanillaFresnelSettings.SpecularRoughnessBlend * (1.0 - glossiness));
-	}
-	if (enableVanillaFresnel && isEyeMaterial && SharedData::vanillaFresnelSettings.EnableEyeSpecialHandling) {
-		material.F0 = 0.027;
-		material.Roughness = 0.1;
+		vanillaFresnelRoughness = true;
 	}
 	material.F0 = max((enableVanillaFresnel ? SharedData::vanillaFresnelSettings.MinF0 : 0.0), material.F0 * SharedData::vanillaFresnelSettings.BaseF0Multiplier);
+	if (vanillaFresnelEye) {
+		material.F0 = 0.027;
+		material.Roughness = 0.1;
+		vanillaFresnelRoughness = true;
+	}
 	const float3 baseF0 = material.F0;
 #		endif  // VANILLA_FRESNEL
 #	endif      // TRUE_PBR
@@ -2532,18 +2536,20 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 			if (dynamicCubemap) {
 				float4 envColorBase = TexEnvSampler.SampleLevel(SampEnvSampler, float3(1.0, 0.0, 0.0), 15);
-				bool usingDynamicCubemap = envColorBase.a < 1.0;
+				bool usingDynamicCubemap = envColorBase.a < 1.0 && envSize.x == 1 && envSize.y == 1;
 
 				if (usingDynamicCubemap) {
 					material.F0 = TransferFunctions::GameGammaToLinear(envColorBase.rgb);
 					material.Roughness = envColorBase.a;
 				} else {
-#			if defined(VANILLA_FRESNEL)
-					material.F0 = saturate(TransferFunctions::GameGammaToLinear(envColorBase.rgb) * Math::PI * SharedData::vanillaFresnelSettings.CubemapToF0Multiplier);
-					material.Roughness = material.Roughness;
-#			else
 					material.F0 = 1.0;
 					material.Roughness = 1.0 / 8.0;
+#			if defined(VANILLA_FRESNEL)
+					if (enableVanillaFresnel) {
+						material.F0 = saturate(TransferFunctions::GameGammaToLinear(envColorBase.rgb) * Math::PI * SharedData::vanillaFresnelSettings.CubemapToF0Multiplier);
+						if (vanillaFresnelRoughness)
+							material.Roughness = originRoughness;
+					}
 #			endif
 				}
 
@@ -2582,13 +2588,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		endif
 
 #		if defined(VANILLA_FRESNEL) && !defined(TRUE_PBR)
-		if (enableVanillaFresnel) {
-			if (isEyeMaterial && SharedData::vanillaFresnelSettings.EnableEyeSpecialHandling) {
-				material.F0 = 0.027;
-				material.Roughness = 0.1;
-			}
-			material.Roughness = clamp(material.Roughness * SharedData::vanillaFresnelSettings.RoughnessMultiplier, 0.04, 1.0);
-		}
+		vanillaFresnelRoughness = vanillaFresnelRoughness || enableVanillaFresnel;
 #		endif
 
 		if (!dynamicCubemap) {
@@ -2603,6 +2603,22 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	}
 
 #	endif  // defined (ENVMAP) || defined (MULTI_LAYER_PARALLAX) || defined(EYE)
+
+#	if defined(VANILLA_FRESNEL) && !defined(TRUE_PBR)
+#		if defined(CS_SKIN_SHADING)
+	vanillaFresnelRoughness = vanillaFresnelRoughness && !skinEnabled;
+#		endif
+#		if defined(CS_HAIR_SHADING)
+	vanillaFresnelRoughness = vanillaFresnelRoughness && !SharedData::hairSpecularSettings.Enabled;
+#		endif
+	if (vanillaFresnelRoughness) {
+		if (vanillaFresnelEye) {
+			material.F0 = 0.027;
+			material.Roughness = 0.1;
+		}
+		material.Roughness = clamp(material.Roughness * SharedData::vanillaFresnelSettings.RoughnessMultiplier, 0.04, 1.0);
+	}
+#	endif
 
 #	if defined(EYE_SHADING)
 	EyeShading::ApplyCornea(material);

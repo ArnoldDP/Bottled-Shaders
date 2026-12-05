@@ -1,9 +1,5 @@
 #include "VanillaFresnel.h"
 
-#include "Globals.h"
-#include "ShaderCache.h"
-#include "State.h"
-
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	VanillaFresnel::Settings,
 	Enable,
@@ -17,78 +13,6 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	CubemapToF0Multiplier,
 	ComplexMaterialF0Multiplier)
 
-namespace
-{
-	constexpr auto IsEyeDescriptor = static_cast<std::uint32_t>(State::ExtraShaderDescriptors::IsEye);
-
-	bool ContainsEye(std::string_view a_name)
-	{
-		constexpr std::string_view eye = "eye";
-		return std::search(
-				   a_name.begin(), a_name.end(),
-				   eye.begin(), eye.end(),
-				   [](char a_lhs, char a_rhs) {
-					   return static_cast<char>(std::tolower(static_cast<unsigned char>(a_lhs))) == a_rhs;
-				   }) != a_name.end();
-	}
-
-	bool IsEyePass(const RE::BSLightingShader* a_shader, const RE::BSRenderPass* a_pass)
-	{
-		if (a_shader) {
-			const auto technique = static_cast<SIE::ShaderCache::LightingShaderTechniques>(0x3F & (a_shader->currentRawTechnique >> 24));
-			if (technique == SIE::ShaderCache::LightingShaderTechniques::Eye) {
-				return true;
-			}
-		}
-
-		if (!a_pass || !a_pass->shaderProperty) {
-			return false;
-		}
-
-		const auto* lightingProperty = a_pass->shaderProperty->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get() ?
-		                                   static_cast<const RE::BSLightingShaderProperty*>(a_pass->shaderProperty) :
-		                                   nullptr;
-		if (!lightingProperty || !lightingProperty->material) {
-			return false;
-		}
-
-		const auto feature = lightingProperty->material->GetFeature();
-		if (feature == RE::BSShaderMaterial::Feature::kEye) {
-			return true;
-		}
-
-		return feature == RE::BSShaderMaterial::Feature::kEnvironmentMap &&
-		       a_pass->geometry &&
-		       ContainsEye(a_pass->geometry->name.c_str());
-	}
-
-	void UpdateEyePermutation(const RE::BSLightingShader* a_shader, const RE::BSRenderPass* a_pass)
-	{
-		auto& descriptor = globals::state->permutationData.ExtraShaderDescriptor;
-		descriptor &= ~IsEyeDescriptor;
-
-		if (IsEyePass(a_shader, a_pass)) {
-			descriptor |= IsEyeDescriptor;
-		}
-	}
-
-	struct BSLightingShader_SetupGeometry
-	{
-		static void thunk(RE::BSLightingShader* a_shader, RE::BSRenderPass* a_pass, uint32_t a_renderFlags)
-		{
-			UpdateEyePermutation(a_shader, a_pass);
-			func(a_shader, a_pass, a_renderFlags);
-		}
-		static inline REL::Relocation<decltype(thunk)> func;
-	};
-}
-
-void VanillaFresnel::PostPostLoad()
-{
-	stl::write_vfunc<0x6, BSLightingShader_SetupGeometry>(RE::VTABLE_BSLightingShader[0]);
-	logger::info("[VanillaFresnel] Installed hooks - BSLightingShader_SetupGeometry");
-}
-
 void VanillaFresnel::RestoreDefaultSettings()
 {
 	settings = {};
@@ -97,6 +21,22 @@ void VanillaFresnel::RestoreDefaultSettings()
 void VanillaFresnel::LoadSettings(json& o_json)
 {
 	settings = o_json;
+
+	const Settings defaults{};
+	const auto sanitize = [](float& a_value, float a_min, float a_max, float a_default) {
+		a_value = std::isfinite(a_value) ? std::clamp(a_value, a_min, a_max) : a_default;
+	};
+	sanitize(settings.RoughnessMultiplier, 0.0f, 10.0f, defaults.RoughnessMultiplier);
+	sanitize(settings.SpecularRoughnessBlend, 0.0f, 1.0f, defaults.SpecularRoughnessBlend);
+	sanitize(settings.BaseF0Multiplier, 0.0f, 10.0f, defaults.BaseF0Multiplier);
+	sanitize(settings.MinF0, 0.0f, 0.04f, defaults.MinF0);
+	sanitize(settings.CubemapToF0Multiplier, 0.0f, 10.0f, defaults.CubemapToF0Multiplier);
+	sanitize(settings.ComplexMaterialF0Multiplier, 0.0f, 10.0f, defaults.ComplexMaterialF0Multiplier);
+
+	settings.Enable = settings.Enable != 0;
+	settings.EnableGGX = settings.EnableGGX != 0;
+	settings.EnableDynamicCubemapsConversion = settings.EnableGGX && settings.EnableDynamicCubemapsConversion != 0;
+	settings.EnableEyeSpecialHandling = settings.EnableEyeSpecialHandling != 0;
 }
 
 void VanillaFresnel::SaveSettings(json& o_json)

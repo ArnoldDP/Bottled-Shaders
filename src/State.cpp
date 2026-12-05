@@ -58,10 +58,54 @@ static thread_local std::vector<TracyCZoneCtx> s_tracyPerfZones;
 #endif
 static thread_local std::vector<bool> s_perfEventEmitted;
 
-void State::UpdateLightingShaderPermutation(RE::BSRenderPass* a_pass)
+namespace
+{
+	bool ContainsEye(std::string_view a_name)
+	{
+		constexpr std::string_view eye = "eye";
+		return std::search(
+				   a_name.begin(), a_name.end(),
+				   eye.begin(), eye.end(),
+				   [](char a_lhs, char a_rhs) {
+					   return static_cast<char>(std::tolower(static_cast<unsigned char>(a_lhs))) == a_rhs;
+				   }) != a_name.end();
+	}
+
+	bool IsEyePass(const RE::BSShader* a_shader, const RE::BSRenderPass* a_pass)
+	{
+		if (a_shader) {
+			const auto rawTechnique = static_cast<const RE::BSLightingShader*>(a_shader)->currentRawTechnique;
+			if (SIE::ShaderCache::GetLightingTechnique(rawTechnique) == SIE::ShaderCache::LightingShaderTechniques::Eye)
+				return true;
+		}
+
+		if (!a_pass || !a_pass->shaderProperty)
+			return false;
+
+		const auto* lightingProperty = a_pass->shaderProperty->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get() ?
+		                                   static_cast<const RE::BSLightingShaderProperty*>(a_pass->shaderProperty) :
+		                                   nullptr;
+		if (!lightingProperty || !lightingProperty->material)
+			return false;
+
+		const auto feature = lightingProperty->material->GetFeature();
+		if (feature == RE::BSShaderMaterial::Feature::kEye)
+			return true;
+
+		return feature == RE::BSShaderMaterial::Feature::kEnvironmentMap &&
+		       a_pass->geometry &&
+		       ContainsEye(a_pass->geometry->name.c_str());
+	}
+}
+
+void State::UpdateLightingShaderPermutation(RE::BSShader* a_shader, RE::BSRenderPass* a_pass)
 {
 	constexpr auto additiveLighting = static_cast<uint32_t>(ExtraShaderDescriptors::AdditiveLighting);
-	permutationData.ExtraShaderDescriptor &= ~additiveLighting;
+	constexpr auto isEye = static_cast<uint32_t>(ExtraShaderDescriptors::IsEye);
+	permutationData.ExtraShaderDescriptor &= ~(additiveLighting | isEye);
+
+	if (IsEyePass(a_shader, a_pass))
+		permutationData.ExtraShaderDescriptor |= isEye;
 
 	if (!a_pass || !a_pass->geometry)
 		return;
