@@ -95,7 +95,6 @@ public:
 		bool Enabled = true;
 		bool EnableGI = true;
 		bool EnableVanillaSSAO = false;
-		bool EnableSH = true;
 		// performance/quality
 		uint NumSteps = 8u;
 		uint SliceCount = 1u;
@@ -203,11 +202,8 @@ public:
 	// REBLUR diffuse radiance in/out (RGBA16F, full-res)
 	eastl::unique_ptr<Texture2D> texNRDInput = nullptr;
 	eastl::unique_ptr<Texture2D> texNRDOutput = nullptr;
-	eastl::unique_ptr<Texture2D> texNRDInputSH1 = nullptr;
-	eastl::unique_ptr<Texture2D> texNRDOutputSH1 = nullptr;
 
 	ID3D11ShaderResourceView* GetDiffuseOutputTexture();
-	ID3D11ShaderResourceView* GetDiffuseSH1Texture();
 
 	winrt::com_ptr<ID3D11SamplerState> linearClampSampler = nullptr;
 	winrt::com_ptr<ID3D11SamplerState> pointClampSampler = nullptr;
@@ -221,7 +217,6 @@ public:
 	NRDReblurIntegration nrdReblur;
 	nrd::ReblurSettings reblurSettings{};
 	bool resetReblurHistory = true;
-	bool nrdReblurUsesSH = false;
 	bool reblurInitAttempted = false;
 	// Prevent downstream passes from sampling stale GI when this frame could not
 	// produce a complete SSGI output (disabled feature, shader failure, etc.).

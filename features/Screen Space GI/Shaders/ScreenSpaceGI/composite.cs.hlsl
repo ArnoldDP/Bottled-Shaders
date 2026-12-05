@@ -12,25 +12,15 @@ Texture2D<SCENE_DEPTH_FORMAT> DepthTexture : register(t2);
 #endif
 
 Texture2D<float4> SsgiTexture : register(t3);
-#if defined(SSGI_SH)
-Texture2D<float4> SsgiSH1Texture : register(t4);
-#endif
 Texture2D<float3> MasksTexture : register(t5);
 
 RWTexture2D<float4> MainRW : register(u0);
 
 float3 SampleSSGIIL(uint2 pixCoord)
 {
-#if defined(SSGI_SH)
-	NRD_SG sg = REBLUR_BackEnd_UnpackSh(SsgiTexture[pixCoord], SsgiSH1Texture[pixCoord]);
-	// The tracer stores cosine-convolved diffuse illumination in SH0. SH1 is a
-	// directional moment for denoising, not an incident lobe to shade again.
-	float3 radiance = _NRD_YCoCgToLinear(float3(sg.c0, sg.chroma));
-#else
 	float normHitDist;
 	float3 radiance;
 	REBLUR_BackEnd_UnpackRadianceAndNormHitDist(SsgiTexture[pixCoord], radiance, normHitDist);
-#endif
 	return max(0, radiance);
 }
 

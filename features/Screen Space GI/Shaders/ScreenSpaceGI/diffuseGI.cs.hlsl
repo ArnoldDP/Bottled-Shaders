@@ -79,14 +79,12 @@ TextureCube<float3> ReflectionCubemap : register(t5);
 Texture2D<float2> srcNormal : register(t8);
 
 RWTexture2D<float4> outRadianceHitDist : register(u0);
-#ifdef SSGI_SH
-RWTexture2D<float4> outSH1 : register(u2);
-#endif
 
 static const float DenoiserMaxExposedLuminance = 16.0;
 
 float3 ClampDenoiserRadiance(float3 radiance)
 {
+	radiance = min(max(radiance, 0.0), 65504.0);
 	const float maxLuminance = DenoiserMaxExposedLuminance * PreExposure::InverseScale;
 	const float luminance = Color::RGBToLuminance(radiance);
 	return luminance > maxLuminance ? radiance * (maxLuminance / luminance) : radiance;
@@ -210,9 +208,7 @@ float3 SampleDiffuseFallbackCubemap(float3 worldPos, float3 worldNormal, float3 
 	[branch] if (SharedData::InInterior)
 		return ColorManagement::SceneToLinear(Color::Ambient(max(0, SharedData::GetAmbient(worldDir))));
 
-	float3 envSampleRaw = EnvTexture.SampleLevel(samplerLinearClamp, worldDir, SSGI_FALLBACK_MIP);
-
-	float3 envColor = envSampleRaw;
+	float3 envColor = 0;
 
 #	if defined(SKYLIGHTING)
 	float fadeOutFactor = Skylighting::GetFadeOutFactor(worldPos);
@@ -223,7 +219,9 @@ float3 SampleDiffuseFallbackCubemap(float3 worldPos, float3 worldNormal, float3 
 #	endif
 
 #	if defined(IBL)
-	if (SharedData::iblSettings.EnableIBL) {
+	[branch] if (SharedData::iblSettings.EnableIBL)
+	{
+		float3 envSampleRaw = EnvTexture.SampleLevel(samplerLinearClamp, worldDir, SSGI_FALLBACK_MIP);
 		uint dalcMode = SharedData::iblSettings.DALCMode;
 
 		if (dalcMode >= 2) {
@@ -260,12 +258,7 @@ float3 SampleDiffuseFallbackCubemap(float3 worldPos, float3 worldNormal, float3 
 
 void CalculateGI(
 	uint2 dtid, float2 uv, float viewspaceZ, float3 viewspaceNormal,
-	out float o_ao, out float3 o_radiance
-#ifdef SSGI_SH
-	,
-	out float3 o_direction
-#endif
-)
+	out float o_ao, out float3 o_radiance)
 {
 	const float2 frameScale = FrameDim * RcpTexDim;
 
@@ -285,10 +278,6 @@ void CalculateGI(
 	float normHitDist = 0;
 	float3 totalRadiance = 0;
 	float3 fallbackRadiance = 0;
-#ifdef SSGI_SH
-	float3 totalDirection = 0;
-	float3 fallbackDirection = 0;
-#endif
 
 	[loop] for (uint rotation = 0; rotation < SSGI_ROTATION_COUNT; rotation++)
 	{
@@ -374,14 +363,7 @@ void CalculateGI(
 					float3 sampleRadiance = max(
 						srcRadiance.SampleLevel(samplerLinearClamp, sampleUV * OUT_FRAME_SCALE, radianceMip).rgb,
 						0);
-					float sampleLuminance = _NRD_LinearToYCoCg(sampleRadiance).x;
-					if (scalarWeight > 0.0) {
-						float3 diffuseRadiance = sampleRadiance * scalarWeight * GIStrength;
-						totalRadiance += diffuseRadiance;
-#	ifdef SSGI_SH
-						totalDirection += directionWeight * sampleLuminance * GIStrength;
-#	endif
-					}
+					totalRadiance += sampleRadiance * scalarWeight * GIStrength;
 				}
 #endif  // GI
 			}
@@ -412,9 +394,6 @@ void CalculateGI(
 				float3 worldDir = ViewToWorldVector(rayDir, FrameBuffer::CameraViewInverse);
 				float3 fallbackSample = SampleDiffuseFallbackCubemap(worldPos, worldNormal, worldDir, iblRatio);
 				fallbackRadiance += fallbackSample * openWeight;
-#	ifdef SSGI_SH
-				fallbackDirection += openDirectionWeight * _NRD_LinearToYCoCg(fallbackSample).x;
-#	endif
 			}
 		}
 #endif
@@ -423,18 +402,11 @@ void CalculateGI(
 	normHitDist /= SSGI_ROTATION_COUNT;
 	totalRadiance /= SSGI_ROTATION_COUNT;
 	fallbackRadiance /= SSGI_ROTATION_COUNT;
-#ifdef SSGI_SH
-	totalDirection /= SSGI_ROTATION_COUNT;
-	fallbackDirection /= SSGI_ROTATION_COUNT;
-#endif
 
 	normHitDist = saturate(normHitDist);
 	// REBLUR defines normalized hit distance as diffuse AO/visibility: nearby occlusion tends to 0,
 	// while open or distant geometry tends to 1. Exact 0 is reserved for an invalid/skipped lobe.
 	normHitDist = max(saturate(1 - normHitDist), NRD_EPS);
-#ifdef SSGI_SH
-	float fallbackLuminance = _NRD_LinearToYCoCg(fallbackRadiance).x;
-#endif
 	fallbackRadiance = pow(abs(fallbackRadiance), SSGI_FALLBACK_POWER) * DiffuseCubemapMult;
 	// The open-bit integration supplies directional visibility, while the final
 	// GTAO visibility also represents unresolved local occlusion. Apply both to
@@ -444,17 +416,6 @@ void CalculateGI(
 
 	o_ao = normHitDist;
 	o_radiance = totalRadiance + fallbackRadiance;
-#ifdef SSGI_SH
-	// NRD SH stores the first directional moment. Keep its magnitude (directionality) and use
-	// world space so temporal history and the world-space resolve guides share one basis.
-	float fallbackLuminanceScale = _NRD_LinearToYCoCg(fallbackRadiance).x / max(fallbackLuminance, EPSILON_DIVISION);
-	float3 directionalMoment = totalDirection + fallbackDirection * fallbackLuminanceScale;
-	float radianceLuminance = _NRD_LinearToYCoCg(o_radiance).x;
-	float3 averageDirectionVS = directionalMoment / max(radianceLuminance, EPSILON_DIVISION);
-	// Preserve the first-moment magnitude; normalizing here would falsely turn
-	// diffuse or opposing illumination into a fully directional lobe.
-	o_direction = ViewToWorldVector(averageDirectionVS, FrameBuffer::CameraViewInverse);
-#endif
 }
 
 [numthreads(8, 8, 1)] void main(const uint2 dtid : SV_DispatchThreadID) {
@@ -481,13 +442,7 @@ void CalculateGI(
 
 	float viewspaceZ = READ_DEPTH(srcWorkingDepth, pxCoord);
 	if (viewspaceZ <= FP_Z) {
-#ifdef SSGI_SH
-		float4 sh1;
-		outRadianceHitDist[outCoord] = REBLUR_FrontEnd_PackSh(float3(0, 0, 0), 0, float3(0, 0, 0), sh1, true);
-		outSH1[outCoord] = sh1;
-#else
 		outRadianceHitDist[outCoord] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(float3(0, 0, 0), 0, true);
-#endif
 		return;
 	}
 
@@ -496,18 +451,10 @@ void CalculateGI(
 
 	float normHitDist = 0;
 	float3 radiance = 0;
-#ifdef SSGI_SH
-	float3 direction = 0;
-#endif
 
-	CalculateGI(pxCoord, uv, viewspaceZ, viewspaceNormal, normHitDist, radiance
-#ifdef SSGI_SH
-		,
-		direction
-#endif
-	);
+	CalculateGI(pxCoord, uv, viewspaceZ, viewspaceNormal, normHitDist, radiance);
 
-	radiance = ClampDenoiserRadiance(filterNaN(radiance));
+	radiance = ClampDenoiserRadiance(radiance);
 
 #ifdef SSGI_QUARTER
 	// One out of four pixels carries a sample. Compensate its energy so the
@@ -515,11 +462,5 @@ void CalculateGI(
 	radiance *= 4.0;
 #endif
 
-#ifdef SSGI_SH
-	float4 sh1;
-	outRadianceHitDist[outCoord] = REBLUR_FrontEnd_PackSh(radiance, normHitDist, direction, sh1, true);
-	outSH1[outCoord] = sh1;
-#else
 	outRadianceHitDist[outCoord] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(radiance, normHitDist, true);
-#endif
 }

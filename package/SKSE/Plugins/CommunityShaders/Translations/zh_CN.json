@@ -3676,8 +3676,6 @@
   "feature.screen_space_gi.quarter_resolution_tooltip": "使用轮换采样模式，每个 2x2 像素块仅追踪一个像素。REBLUR 会重建缺失的像素。",
   "feature.screen_space_gi.reblur_denoiser": "REBLUR 降噪器",
   "feature.screen_space_gi.reference": "参考",
-  "feature.screen_space_gi.sh_mode": "SH 模式",
-  "feature.screen_space_gi.sh_mode_tooltip": "使用球谐函数实现定向 GI。质量更高，但性能开销更大。",
   "feature.screen_space_gi.show_advanced_options": "显示高级选项",
   "feature.screen_space_gi.standard": "标准",
   "feature.screen_space_gi.steps_per_slice": "每切片步数",

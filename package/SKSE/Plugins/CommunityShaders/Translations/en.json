@@ -4510,8 +4510,6 @@
     "feature.screen_space_gi.quarter_resolution_tooltip": "Trace one pixel per 2x2 block with a rotating pattern. REBLUR reconstructs the missing pixels.",
     "feature.screen_space_gi.reblur_denoiser": "REBLUR Denoiser",
     "feature.screen_space_gi.reference": "Reference",
-    "feature.screen_space_gi.sh_mode": "SH Mode",
-    "feature.screen_space_gi.sh_mode_tooltip": "Use Spherical Harmonics for directional GI. Higher quality but more expensive.",
     "feature.screen_space_gi.show_advanced_options": "Show Advanced Options",
     "feature.screen_space_gi.slices_per_pixel": "Slices Per Pixel",
     "feature.screen_space_gi.slices_per_pixel_tooltip": "Directions traced per pixel each frame. 2 roughly halves the noise in indirect light and ambient occlusion at about twice the trace cost.",

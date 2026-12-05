@@ -42,6 +42,7 @@ static const float HitFootprintScale = 4.0 / 3.0;
 
 float3 ClampDenoiserRadiance(float3 radiance)
 {
+	radiance = min(max(radiance, 0.0), 65504.0);
 	const float maxLuminance = DenoiserMaxExposedLuminance * PreExposure::InverseScale;
 	const float luminance = Color::RGBToLuminance(radiance);
 	return luminance > maxLuminance ? radiance * (maxLuminance / luminance) : radiance;

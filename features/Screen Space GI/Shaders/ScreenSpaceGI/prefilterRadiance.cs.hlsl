@@ -40,6 +40,11 @@ float3 RadianceMIPFilter(float3 radiance0, float3 radiance1, float3 radiance2, f
 	return (radiance0 + radiance1 + radiance2 + radiance3) * 0.25;
 }
 
+float3 DecodeSourceRadiance(float3 sceneColor)
+{
+	return min(max(ColorManagement::SceneToLinear(PreExposure::Decode(sceneColor)), 0.0), 65504.0);
+}
+
 #ifdef GI
 float3 LoadSsgiMultiBounce(uint2 pixCoord)
 {
@@ -75,8 +80,6 @@ float3 LoadSsgiMultiBounce(uint2 pixCoord)
 		return 0;
 
 	float4 packed = srcPrevSsgi.SampleLevel(samplerPointClamp, previousTextureUV, 0);
-	// Both REBLUR diffuse formats store total illumination as YCoCg in SH0/base.
-	// SH1 contains only the directional moment and is unnecessary for feedback.
 	float3 illumination = _NRD_YCoCgToLinear(packed.xyz);
 
 	// History becomes a light source only after reflection by the source surface.
@@ -98,10 +101,10 @@ groupshared float3 g_scratchRadiance[8][8];
 	float4 rad1 = srcRadiance.GatherGreen(samplerPointClamp, uv * frameScale);
 	float4 rad2 = srcRadiance.GatherBlue(samplerPointClamp, uv * frameScale);
 
-	float3 radiance0 = ColorManagement::SceneToLinear(PreExposure::Decode(float3(rad0.w, rad1.w, rad2.w)));
-	float3 radiance1 = ColorManagement::SceneToLinear(PreExposure::Decode(float3(rad0.z, rad1.z, rad2.z)));
-	float3 radiance2 = ColorManagement::SceneToLinear(PreExposure::Decode(float3(rad0.x, rad1.x, rad2.x)));
-	float3 radiance3 = ColorManagement::SceneToLinear(PreExposure::Decode(float3(rad0.y, rad1.y, rad2.y)));
+	float3 radiance0 = DecodeSourceRadiance(float3(rad0.w, rad1.w, rad2.w));
+	float3 radiance1 = DecodeSourceRadiance(float3(rad0.z, rad1.z, rad2.z));
+	float3 radiance2 = DecodeSourceRadiance(float3(rad0.x, rad1.x, rad2.x));
+	float3 radiance3 = DecodeSourceRadiance(float3(rad0.y, rad1.y, rad2.y));
 
 #ifdef GI
 	[branch] if (MultiBounceMode >= 2)

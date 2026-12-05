@@ -25,7 +25,6 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	Enabled,
 	EnableGI,
 	EnableVanillaSSAO,
-	EnableSH,
 	NumSteps,
 	SliceCount,
 	HalfRes,
@@ -91,7 +90,7 @@ void ScreenSpaceGI::DrawSettings()
 	if (e11Managed)
 		Util::Text::WrappedInfo("%s", T(TKEY("e11_managed"), "The active Effects 11 preset drives SSGI: its Ambient Occlusion and Indirect Lighting settings set Enabled, Indirect Lighting, AO Power and IL Brightness. Hand SSGI back on its scene page to use your own values."));
 
-	if (ImGui::BeginTable("Toggles", 4)) {
+	if (ImGui::BeginTable("Toggles", 3)) {
 		ImGui::TableNextColumn();
 		{
 			auto enabledGuard = Util::DisableGuard(e11Managed);
@@ -109,18 +108,8 @@ void ScreenSpaceGI::DrawSettings()
 			auto ilToggleGuard = Util::DisableGuard(!settings.Enabled || e11Managed);
 			if (ImGui::Checkbox(T(TKEY("indirect_lighting"), "Indirect Lighting (IL)"), &settings.EnableGI)) {
 				recompileFlag = true;
-				SetupNRDResources();
-			}
-		}
-		ImGui::TableNextColumn();
-		{
-			auto shGuard = Util::DisableGuard(!settings.Enabled || !settings.EnableGI);
-			if (ImGui::Checkbox(T(TKEY("sh_mode"), "SH Mode"), &settings.EnableSH)) {
-				recompileFlag = true;
-				SetupNRDResources();
-			}
-			if (auto _tt = Util::HoverTooltipWrapper()) {
-				ImGui::Text("%s", T(TKEY("sh_mode_tooltip"), "Use Spherical Harmonics for directional GI. Higher quality but more expensive."));
+				resetReblurHistory = true;
+				hasMultiBounceHistory = false;
 			}
 		}
 		ImGui::TableNextColumn();
@@ -316,10 +305,6 @@ void ScreenSpaceGI::DrawDebugSection()
 	BUFFER_VIEWER_NODE(texRadiance, debugRescale)
 	BUFFER_VIEWER_NODE(texNRDInput, debugRescale)
 	BUFFER_VIEWER_NODE(texNRDOutput, debugRescale)
-	if (texNRDInputSH1)
-		BUFFER_VIEWER_NODE(texNRDInputSH1, debugRescale)
-	if (texNRDOutputSH1)
-		BUFFER_VIEWER_NODE(texNRDOutputSH1, debugRescale)
 	if (auto validation = settings.Reblur.EnableValidation ? nrdReblur.GetValidationSRV() : nullptr) {
 		if (ImGui::TreeNode(T(TKEY("nrd_validation"), "NRD Validation"))) {
 			ImGui::Image(validation, { nrdReblur.GetWidth() * debugRescale, nrdReblur.GetHeight() * debugRescale });
@@ -397,8 +382,7 @@ void ScreenSpaceGI::LoadSettings(json& o_json)
 	                settings.HalfRes != previous.HalfRes ||
 	                settings.QuarterRes != previous.QuarterRes ||
 	                settings.SliceCount != previous.SliceCount ||
-	                settings.EnableGI != previous.EnableGI ||
-	                settings.EnableSH != previous.EnableSH;
+	                settings.EnableGI != previous.EnableGI;
 	const bool historyInvalidated = recompileFlag ||
 	                                settings.Enabled != previous.Enabled ||
 	                                settings.NumSteps != previous.NumSteps ||
@@ -644,10 +628,6 @@ void ScreenSpaceGI::SetupNRDResources()
 	hasMultiBounceHistory = false;
 	hasFullResolutionMultiBounceHistory = false;
 	multiBounceHistoryUsesNRDOutput = false;
-	const bool useSH = settings.EnableGI && settings.EnableSH;
-	const bool modeChanged = nrdReblurUsesSH != useSH || !texNRDInput;
-	if (nrdReblurUsesSH != useSH)
-		recompileFlag = true;
 
 	uint32_t fullW = 0;
 	uint32_t fullH = 0;
@@ -684,30 +664,9 @@ void ScreenSpaceGI::SetupNRDResources()
 	texNRDOutput->CreateSRV(srvDesc);
 	texNRDOutput->CreateUAV(uavDesc);
 
-	if (useSH) {
-		texNRDInputSH1 = eastl::make_unique<Texture2D>(texDesc, "SSGI::NRDInputSH1");
-		texNRDInputSH1->CreateSRV(srvDesc);
-		texNRDInputSH1->CreateUAV(uavDesc);
-
-		texNRDOutputSH1 = eastl::make_unique<Texture2D>(texDesc, "SSGI::NRDOutputSH1");
-		texNRDOutputSH1->CreateSRV(srvDesc);
-		texNRDOutputSH1->CreateUAV(uavDesc);
-
-		const float clearColor[4] = {};
-		globals::d3d::context->ClearUnorderedAccessViewFloat(texNRDInputSH1->uav.get(), clearColor);
-		globals::d3d::context->ClearUnorderedAccessViewFloat(texNRDOutputSH1->uav.get(), clearColor);
-	} else {
-		texNRDInputSH1.reset();
-		texNRDOutputSH1.reset();
-	}
-
 	reblurInitAttempted = settings.Enabled && settings.EnableREBLUR;
 	if (reblurInitAttempted)
-		nrdReblur.Init(fullW, fullH, useSH ? nrd::Denoiser::REBLUR_DIFFUSE_SH : nrd::Denoiser::REBLUR_DIFFUSE, 0);
-	nrdReblurUsesSH = useSH;
-
-	if (modeChanged)
-		globals::deferred->ClearShaderCache();
+		nrdReblur.Init(fullW, fullH, nrd::Denoiser::REBLUR_DIFFUSE, 0);
 }
 
 void ScreenSpaceGI::GetNRDResourceSize(uint32_t& a_width, uint32_t& a_height) const
@@ -768,8 +727,6 @@ void ScreenSpaceGI::CompileComputeShaders()
 
 	for (auto& info : shaderInfos) {
 		if (info.programPtr == &compositeCompute) {
-			if (settings.EnableSH && settings.EnableGI)
-				info.defines.push_back({ "SSGI_SH", "" });
 			if (globals::features::terrainBlending.loaded)
 				info.defines.push_back({ "TERRAIN_BLENDING", "" });
 			continue;
@@ -779,8 +736,6 @@ void ScreenSpaceGI::CompileComputeShaders()
 			info.defines.push_back({ "GI", "" });
 		if (info.programPtr == &giCompute)
 			info.defines.push_back({ "SSGI_SLICES", sliceDefine.c_str() });
-		if (settings.EnableSH && settings.EnableGI)
-			info.defines.push_back({ "SSGI_SH", "" });
 		if (tracedQuarterRes)
 			info.defines.push_back({ "SSGI_QUARTER", "" });
 		else if (tracedHalfRes)
@@ -809,10 +764,9 @@ bool ScreenSpaceGI::CanDenoise() const
 
 bool ScreenSpaceGI::ShadersOK()
 {
-	const bool useSH = settings.EnableGI && settings.EnableSH;
 	return texNoise && texWorkingDepth && texRadiance && texNormal && texNRDInput &&
 	       prefilterDepthsCompute && prefilterRadianceCompute && prefilterNormalCompute && giCompute &&
-	       (!settings.EnableGI || compositeCompute) && (!useSH || texNRDInputSH1);
+	       (!settings.EnableGI || compositeCompute);
 }
 
 void ScreenSpaceGI::UpdateSB()
@@ -865,12 +819,11 @@ void ScreenSpaceGI::DrawSSGI()
 	if (BSImagespaceShaderISSAOBlurH)
 		BSImagespaceShaderISSAOBlurH->enableSAO = settings.EnableVanillaSSAO;
 
-	const bool useSH = settings.EnableGI && settings.EnableSH;
 	const bool trackMultiBounce = settings.EnableGI && settings.EnableMultiBounce;
 	uint32_t nrdWidth = 0;
 	uint32_t nrdHeight = 0;
 	GetNRDResourceSize(nrdWidth, nrdHeight);
-	if (nrdReblurUsesSH != useSH || !texNRDInput || texNRDInput->desc.Width != nrdWidth || texNRDInput->desc.Height != nrdHeight)
+	if (!texNRDInput || texNRDInput->desc.Width != nrdWidth || texNRDInput->desc.Height != nrdHeight)
 		SetupNRDResources();
 
 	if (!settings.Enabled || !settings.EnableREBLUR) {
@@ -997,7 +950,7 @@ void ScreenSpaceGI::DrawSSGI()
 
 	// Prefilter source radiance. Multi-bounce history is reprojected, converted
 	// from illumination to post-albedo outgoing radiance, and injected here once.
-	{
+	if (settings.EnableGI) {
 		TracyD3D11Zone(globals::state->tracyCtx, "SSGI - Prefilter Radiance");
 
 		resetViews();
@@ -1047,16 +1000,12 @@ void ScreenSpaceGI::DrawSSGI()
 		ID3D11ShaderResourceView* envIBLSrv = ibl.loaded && ibl.envIBLTexture ? ibl.envIBLTexture->srv.get() : nullptr;
 
 		uavs.at(0) = texNRDInput->uav.get();
-		if (useSH && texNRDInputSH1)
-			uavs.at(2) = texNRDInputSH1->uav.get();
 
 		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
 		context->CSSetShaderResources(76, 1, &envIBLSrv);
 		if (tracedQuarterRes) {
 			const float clearColor[4] = {};
 			context->ClearUnorderedAccessViewFloat(texNRDInput->uav.get(), clearColor);
-			if (useSH && texNRDInputSH1)
-				context->ClearUnorderedAccessViewFloat(texNRDInputSH1->uav.get(), clearColor);
 		}
 		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
 		context->CSSetShader(giCompute.get(), nullptr, 0);
@@ -1104,18 +1053,9 @@ void ScreenSpaceGI::DrawSSGI()
 		nrdReblur.SetNamedSRV(nrd::ResourceType::IN_NORMAL_ROUGHNESS, nrdSvc.GetNormalRoughnessSRV());
 		nrdReblur.SetNamedSRV(nrd::ResourceType::IN_VIEWZ, nrdSvc.GetViewZSRV());
 
-		if (useSH && texNRDInputSH1) {
-			nrdReblur.SetNamedSRV(nrd::ResourceType::IN_DIFF_SH0, texNRDInput->srv.get());
-			nrdReblur.SetNamedSRV(nrd::ResourceType::IN_DIFF_SH1, texNRDInputSH1->srv.get());
-			nrdReblur.SetNamedSRV(nrd::ResourceType::OUT_DIFF_SH0, texNRDOutput->srv.get());
-			nrdReblur.SetNamedUAV(nrd::ResourceType::OUT_DIFF_SH0, texNRDOutput->uav.get());
-			nrdReblur.SetNamedSRV(nrd::ResourceType::OUT_DIFF_SH1, texNRDOutputSH1->srv.get());
-			nrdReblur.SetNamedUAV(nrd::ResourceType::OUT_DIFF_SH1, texNRDOutputSH1->uav.get());
-		} else {
-			nrdReblur.SetNamedSRV(nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST, texNRDInput->srv.get());
-			nrdReblur.SetNamedSRV(nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, texNRDOutput->srv.get());
-			nrdReblur.SetNamedUAV(nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, texNRDOutput->uav.get());
-		}
+		nrdReblur.SetNamedSRV(nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST, texNRDInput->srv.get());
+		nrdReblur.SetNamedSRV(nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, texNRDOutput->srv.get());
+		nrdReblur.SetNamedUAV(nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, texNRDOutput->uav.get());
 
 		globals::profiler->BeginPass("ScreenSpaceGI::Reblur");
 		nrdReblur.Dispatch();
@@ -1167,7 +1107,7 @@ void ScreenSpaceGI::Composite()
 		rts[NORMALROUGHNESS].SRV,
 		Util::GetCurrentSceneDepthSRV(false),
 		GetDiffuseOutputTexture(),
-		GetDiffuseSH1Texture(),
+		nullptr,
 		rts[MASKS].SRV
 	};
 
@@ -1205,20 +1145,9 @@ ID3D11ShaderResourceView* ScreenSpaceGI::GetDiffuseOutputTexture()
 	return nullptr;
 }
 
-ID3D11ShaderResourceView* ScreenSpaceGI::GetDiffuseSH1Texture()
-{
-	if (!outputReady || !loaded || !settings.Enabled || !settings.EnableGI || !settings.EnableSH)
-		return nullptr;
-	if (settings.EnableREBLUR && nrdReblur.IsValid() && globals::features::nrd.loaded && globals::features::nrd.AreGuidesReady() && texNRDOutputSH1)
-		return texNRDOutputSH1->srv.get();
-	else if (texNRDInputSH1)
-		return texNRDInputSH1->srv.get();
-	return nullptr;
-}
-
 bool ScreenSpaceGI::UsesCubemapFallback() const
 {
-	if (!settings.UseDynamicCubemapsAsFallback || settings.DiffuseCubemapMult <= 0.0f || !globals::features::dynamicCubemaps.loaded)
+	if (!settings.EnableGI || !settings.UseDynamicCubemapsAsFallback || settings.DiffuseCubemapMult <= 0.0f || !globals::features::dynamicCubemaps.loaded)
 		return false;
 	const auto& effects11 = globals::features::effects11;
 	return !(effects11.IsActive() && !effects11.IsHandedOff(E11Handoff::Feature::IBL));
