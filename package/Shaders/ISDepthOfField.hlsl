@@ -6,6 +6,11 @@
 #	include "Common/HorizonFix.hlsli"
 #endif
 
+#if defined(WATER_EFFECTS) && defined(FOGGED) && defined(PSHADER)
+#	include "Common/Color.hlsli"
+#	include "WaterEffects/Underwater.hlsli"
+#endif
+
 namespace DepthOfField
 {
 	// Scene depth above this is sky, which the blur and the fogged variant leave untouched
@@ -150,8 +155,19 @@ PS_OUTPUT main(PS_INPUT input)
 
 	float3 finalColor = lerp(imageColor, blurColor, blurFactor);
 #	if defined(FOGGED)
-	float fogFactor = (params4.w * saturate((finalDepth - params5.y) / (params5.x - params5.y))) * mask;
-	finalColor = lerp(finalColor, params4.xyz, fogFactor);
+#		if defined(WATER_EFFECTS)
+	[branch] if (SharedData::waterEffectsSettings.Underwater)
+	{
+		const float sceneDepth = DepthTex.Sample(DepthSampler, adjustedTexCoord);
+		const float3 underwater = Underwater::Apply(finalColor, input.TexCoord, sceneDepth, depthCC > DepthOfField::SkyDepth, params4.xyz, params5.x);
+		finalColor = lerp(finalColor, underwater, mask);
+	}
+	else
+#		endif
+	{
+		float fogFactor = (params4.w * saturate((finalDepth - params5.y) / (params5.x - params5.y))) * mask;
+		finalColor = lerp(finalColor, params4.xyz, fogFactor);
+	}
 #	endif
 
 	psout.Color = float4(finalColor, 1);

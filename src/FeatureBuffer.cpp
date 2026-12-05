@@ -32,6 +32,7 @@
 #include "Features/ViewAtmosphere.h"
 #include "Features/VolumetricLighting.h"
 #include "Features/WaterCustomization.h"
+#include "Features/WaterEffects.h"
 #include "Features/EyeShading.h"
 #include "Features/WetnessEffects.h"
 #include "State.h"
@@ -93,5 +94,6 @@ std::pair<unsigned char*, size_t> GetFeatureBufferData(bool a_inWorld)
 		globals::features::viewAtmosphere.settings,
 		globals::features::waterCustomization.GetCommonBufferData(),
 		globals::features::eyeShading.GetCommonBufferData(),
-		globals::features::snowCover.ice.GetCommonBufferData());
+		globals::features::snowCover.ice.GetCommonBufferData(),
+		globals::features::waterEffects.GetCommonBufferData());
 }

@@ -2031,7 +2031,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		if defined(TREE_ANIM) && !defined(TRUE_PBR)
 #			if defined(SNOW_COVER)
 #				define TREE_SNOW_COVERAGE_NORMAL
-	float3 treeSnowCoverageNormal = worldNormal;
+	float3 treeSnowCoverageNormal = frontFace ? worldNormal : -worldNormal;
 #			endif
 	float3 viewNormal = normalize(FrameBuffer::WorldToView(worldNormal, false));
 	viewNormal = float3(viewNormal.xy, -abs(viewNormal.z));

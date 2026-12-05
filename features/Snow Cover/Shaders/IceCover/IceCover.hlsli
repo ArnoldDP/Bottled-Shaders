@@ -76,9 +76,16 @@ namespace IceCover
 	static const float3 SubmergedColor = float3(0.03, 0.06, 0.07);
 
 	static const float IceTileSize = 768.0;
-	static const float3 OldCrackTileSizes = float3(1400.0, 1050.0, 820.0);
-	static const float OldCrackWidth = 0.2;
-	static const float OldCrackTurn = 2.4;
+	static const float3 OldCrackCells = float3(160.0, 96.0, 52.0);
+	static const float3 OldCrackWidths = float3(0.35, 0.25, 0.16);
+	static const float3 OldCrackKeep = float3(0.75, 0.55, 0.4);
+	static const uint3 OldCrackSalts = uint3(0x2C1B, 0x7E43, 0x5D09);
+	static const float OldCrackJitter = 0.7;
+	static const float OldCrackBend = 40.0;
+	static const float OldCrackBendTile = 9600.0;
+	static const float OldCrackKink = 1.2;
+	static const float OldCrackKinkTile = 1200.0;
+	static const float OldCrackMinPixels = 6.0;
 	static const float2 WindDirection = float2(0.6, 0.8);
 
 	static const float IceF0 = 0.018;
@@ -105,12 +112,14 @@ namespace IceCover
 	static const float3 DeepFractureColor = float3(0.35, 0.58, 0.70);
 	static const float BubbleDepth = 2.5;
 	static const float BubbleCell = 2.5;
-	static const float BubbleChance = 0.05;
+	static const float BubbleChance = 0.12;
 	static const float BubbleStrength = 0.55;
+	static const float BubbleClusterTile = 6000.0;
+	static const float2 BubbleCluster = float2(0.55, 0.7);
 	static const float DeepBubbleDepth = 5.0;
 	static const float DeepBubbleCell = 4.0;
 	static const uint DeepBubbleSalt = 0x3C91;
-	static const float DeepBubbleChance = 0.05;
+	static const float DeepBubbleChance = 0.1;
 	static const float DeepBubbleStrength = 0.3;
 	static const float StreakDepth = 4.0;
 	static const float2 StreakScale = float2(1.0 / 700.0, 1.0 / 220.0);
@@ -457,19 +466,69 @@ namespace IceCover
 		float depth;
 	};
 
-	FractureHit GetFracture(float2 position, float2 parallax, float span, float tileSize, float footprint, SamplerState wrapSampler)
+	float2 CrackPoint(int2 cell, uint salt)
 	{
-		const float4 trace = DetailMap.Sample(wrapSampler, float3(position / tileSize, 3.0));
-		const float scale = tileSize / ShardTileSize;
-		const float distance = trace.x * scale;
-		const float width = OldCrackWidth * scale;
+		return 0.5 + OldCrackJitter * (float2(Random::pcg2d(asuint(cell) ^ salt)) / 4294967295.0 - 0.5);
+	}
+
+	FractureHit GetFracture(float2 position, float2 parallax, float span, float cellSize, float width, float keep, uint salt, float footprint)
+	{
+		FractureHit hit = (FractureHit)0;
+		const float2 p = position / cellSize;
+		const int2 base = int2(floor(p));
+		const float2 f = p - float2(base);
+		int2 nearestCell = 0;
+		float2 nearestOffset = 0.0;
+		float best = 1e9;
+		[unroll] for (int y = -1; y <= 1; y++)
+		{
+			[unroll] for (int x = -1; x <= 1; x++)
+			{
+				const int2 cell = int2(x, y);
+				const float2 offset = float2(cell) + CrackPoint(base + cell, salt) - f;
+				const float distanceSq = dot(offset, offset);
+				if (distanceSq < best) {
+					best = distanceSq;
+					nearestCell = cell;
+					nearestOffset = offset;
+				}
+			}
+		}
+		float edge = 1e9;
+		float2 toEdge = 0.0;
+		float strength = 0.0;
+		[unroll] for (int j = -1; j <= 1; j++)
+		{
+			[unroll] for (int i = -1; i <= 1; i++)
+			{
+				const int2 cell = nearestCell + int2(i, j);
+				const float2 offset = float2(cell) + CrackPoint(base + cell, salt) - f;
+				const float2 across = offset - nearestOffset;
+				const float lengthSq = dot(across, across);
+				if (lengthSq < 1e-6)
+					continue;
+				const float2 normal = across * rsqrt(lengthSq);
+				const float distance = dot(0.5 * (nearestOffset + offset), normal);
+				if (distance >= edge)
+					continue;
+				const int2 a = base + nearestCell;
+				const int2 b = base + cell;
+				const float2 roll = float2(Random::pcg3d(uint3(asuint(a + b), uint(dot(abs(a - b), int2(3, 1))) ^ salt)).xy) / 4294967295.0;
+				if (roll.x > keep)
+					continue;
+				edge = distance;
+				toEdge = normal;
+				strength = lerp(0.35, 1.0, roll.y);
+			}
+		}
+		[branch] if (strength <= 0.0) return hit;
+		const float distance = edge * cellSize;
 		const float aa = max(footprint, 1e-3);
-		const float toward = dot(LimitParallax(parallax), trace.zw) / max(length(trace.zw), 1e-4);
+		const float toward = dot(LimitParallax(parallax), toEdge);
 		const float reach = span * max(toward, 0.0);
 		const float closest = max(distance - reach, 0.0);
-		FractureHit hit;
 		hit.depth = saturate(max(distance - width, 0.0) / max(reach, 1e-4));
-		hit.amount = smoothstep(0.6, 0.95, trace.y) * (1.0 - smoothstep(width - aa, width + aa, closest)) * saturate(2.0 * width / aa) * lerp(1.0, FractureSheet, smoothstep(width, width + aa, distance));
+		hit.amount = strength * (1.0 - smoothstep(width - aa, width + aa, closest)) * saturate(2.0 * width / aa) * lerp(1.0, FractureSheet, smoothstep(width, width + aa, distance));
 		return hit;
 	}
 
@@ -486,21 +545,27 @@ namespace IceCover
 		const float pathScale = sqrt(1.0 + dot(parallax, parallax));
 		float inner = 0.0;
 		float depthSum = 0.0;
+		const float2 warp = (DetailMap.Sample(wrapSampler, float3(position / OldCrackBendTile, 1.0)).xy - 0.5) * OldCrackBend + (DetailMap.Sample(wrapSampler, float3(position / OldCrackKinkTile, 1.0)).yx - 0.5) * OldCrackKink;
 		[unroll] for (int i = 0; i < 3; i++)
 		{
-			float s, c;
-			sincos(i * OldCrackTurn, s, c);
-			const float2x2 turn = float2x2(c, -s, s, c);
-			const float top = OldCrackSpans[i].x;
-			const float span = OldCrackSpans[i].y - top;
-			const FractureHit hit = GetFracture(mul(turn, position + parallax * top), mul(turn, parallax), span, OldCrackTileSizes[i], footprint, wrapSampler);
-			AddInner(inner, depthSum, hit.amount * OldCrackStrengths[i], top + hit.depth * span, pathScale);
+			const float fade = saturate(OldCrackCells[i] / (max(footprint, 1e-3) * OldCrackMinPixels) - 1.0);
+			[branch] if (fade > 0.0)
+			{
+				const float top = OldCrackSpans[i].x;
+				const float span = OldCrackSpans[i].y - top;
+				const FractureHit hit = GetFracture(position + warp + parallax * top, parallax, span, OldCrackCells[i], OldCrackWidths[i], OldCrackKeep[i], OldCrackSalts[i], footprint);
+				AddInner(inner, depthSum, hit.amount * OldCrackStrengths[i] * fade, top + hit.depth * span, pathScale);
+			}
 		}
 		const float2 deep = position + parallax * StreakDepth;
 		const float haze = DetailMap.Sample(wrapSampler, float3(float2(dot(deep, WindDirection), dot(deep, across)) * StreakScale, 2.0)).x - DetailMap.SampleLevel(wrapSampler, float3(0.0, 0.0, 2.0), MeanLevel).x;
 		AddInner(inner, depthSum, smoothstep(StreakLimit, StreakLimit + StreakSoftness, haze) * StreakStrength, StreakDepth, pathScale);
-		AddInner(inner, depthSum, Speck((position + parallax * BubbleDepth) / BubbleCell, 0, BubbleChance, 0.06, 0.2, max(footprint / BubbleCell, 1e-4)) * BubbleStrength, BubbleDepth, pathScale);
-		AddInner(inner, depthSum, Speck((position + parallax * DeepBubbleDepth) / DeepBubbleCell, DeepBubbleSalt, DeepBubbleChance, 0.05, 0.16, max(footprint / DeepBubbleCell, 1e-4)) * DeepBubbleStrength, DeepBubbleDepth, pathScale);
+		const float cluster = smoothstep(BubbleCluster.x, BubbleCluster.y, DetailMap.Sample(wrapSampler, float3(position / BubbleClusterTile, 1.0)).x);
+		[branch] if (cluster > 0.0)
+		{
+			AddInner(inner, depthSum, Speck((position + parallax * BubbleDepth) / BubbleCell, 0, BubbleChance, 0.06, 0.2, max(footprint / BubbleCell, 1e-4)) * BubbleStrength * cluster, BubbleDepth, pathScale);
+			AddInner(inner, depthSum, Speck((position + parallax * DeepBubbleDepth) / DeepBubbleCell, DeepBubbleSalt, DeepBubbleChance, 0.05, 0.16, max(footprint / DeepBubbleCell, 1e-4)) * DeepBubbleStrength * cluster, DeepBubbleDepth, pathScale);
+		}
 		surface.inner = saturate(inner);
 		surface.innerDepth = saturate(depthSum / (max(inner, 1e-4) * Thickness));
 		surface.alpha = lerp(SharedData::iceCoverSettings.Opacity, 1.0, surface.inner) * lerp(1.0, ThinOpacity, thin);
@@ -646,12 +711,27 @@ namespace IceCover
 		return surface.cover * surface.shore;
 	}
 
+	float4 SampleDetail(Surface surface, SamplerState wrapSampler)
+	{
+		return DetailMap.Sample(wrapSampler, float3(surface.position / IceTileSize, 2.0));
+	}
+
+	float3 GetNormal(Surface surface, float4 iceDetail)
+	{
+		return normalize(float3((iceDetail.zw * 2.0 - 1.0) * NormalStrength * (1.0 - surface.skin) + surface.tilt, 1.0));
+	}
+
+	float3 GetNormal(Surface surface, SamplerState wrapSampler)
+	{
+		return GetNormal(surface, SampleDetail(surface, wrapSampler));
+	}
+
 	void Apply(Surface surface, float3 positionMS, float3 viewDirection, float3 reflection, float dirShadow, SamplerState wrapSampler, inout float3 color, inout float opacity)
 	{
 		const float alpha = GetAlpha(surface);
 		[branch] if (alpha <= 0.0) return;
 
-		const float4 iceDetail = DetailMap.Sample(wrapSampler, float3(surface.position / IceTileSize, 2.0));
+		const float4 iceDetail = SampleDetail(surface, wrapSampler);
 		const float haze = iceDetail.x;
 		const float3 fracture = ColorManagement::SRGBToWorking(FractureColor);
 
@@ -665,8 +745,7 @@ namespace IceCover
 		albedo = lerp(albedo, wall, saturate(surface.wall * 4.0));
 
 		const float roughness = lerp(IceRoughness, 0.2, haze * 0.3 + surface.crack * 0.5);
-		const float2 normalTS = iceDetail.zw * 2.0 - 1.0;
-		const float3 normal = normalize(float3(normalTS * NormalStrength * (1.0 - surface.skin) + surface.tilt, 1.0));
+		const float3 normal = GetNormal(surface, iceDetail);
 		const float3 lightDirection = SharedData::DirLightDirection.xyz;
 		const float3 halfVector = normalize(lightDirection - viewDirection);
 		const float3 sun = ShadowSampling::GetDirectionalLighting() * dirShadow;

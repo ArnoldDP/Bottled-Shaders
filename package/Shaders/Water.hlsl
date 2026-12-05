@@ -978,7 +978,19 @@ float GetScreenDepthWater(float2 screenPosition)
 #			endif
 }
 
-float3 GetWaterSpecularColor(PS_INPUT input, float3 normal, float3 viewDirection, float distanceFactor, float skylightingSpecular)
+#			if !defined(LOD) && NUM_SPECULAR_LIGHTS == 0
+static const float3 IceSSRTaps[6] = { float3(0.0, 2.0, 0.16), float3(0.0, -2.0, 0.16), float3(0.0, 5.0, 0.08), float3(0.0, -5.0, 0.08), float3(2.0, 0.0, 0.08), float3(-2.0, 0.0, 0.08) };
+
+float4 GetIceSSR(float2 uv, float4 center)
+{
+	float4 sum = center * 0.36;
+	[unroll] for (int i = 0; i < 6; i++)
+		sum += RawSSRReflectionTex.Sample(RawSSRReflectionSampler, FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(uv + IceSSRTaps[i].xy * SSRParams.zw)) * IceSSRTaps[i].z;
+	return sum;
+}
+#			endif
+
+float3 GetWaterSpecularColor(PS_INPUT input, float3 normal, float3 viewDirection, float distanceFactor, float skylightingSpecular, float iceGloss)
 {
 #			if !defined(DYNAMIC_CUBEMAPS)
 	if (!(Permutation::PixelShaderDescriptor & Permutation::WaterFlags::Reflections))
@@ -1030,6 +1042,8 @@ float3 GetWaterSpecularColor(PS_INPUT input, float3 normal, float3 viewDirection
 	float2 ssrReflectionUvDR = FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(ssrReflectionUv);
 	float4 ssrReflectionColorBlurred = SSRReflectionTex.Sample(SSRReflectionSampler, ssrReflectionUvDR);
 	float4 ssrReflectionColorRaw = RawSSRReflectionTex.Sample(RawSSRReflectionSampler, ssrReflectionUvDR);
+	[branch] if (iceGloss > 0.0)
+		ssrReflectionColorRaw = lerp(ssrReflectionColorRaw, GetIceSSR(ssrReflectionUv, ssrReflectionColorRaw), iceGloss);
 	float4 ssrReflectionColor = lerp(ssrReflectionColorBlurred, ssrReflectionColorRaw, ssrAmount * 0.7);
 	float3 finalSsrReflectionColor = max(0, PreExposure::Decode(ssrReflectionColor.xyz));
 	float ssrFraction = saturate(ssrReflectionColor.w * distanceFactor * ssrAmount);
@@ -1324,7 +1338,9 @@ PS_OUTPUT main(PS_INPUT input)
 #				else
 	const IceCover::Surface ice = IceCover::GetSurface(input.WPosition.xyz, viewDirection, GetIceFlow(input), Normals01Sampler);
 #				endif
-	normal = normalize(lerp(normal, float3(0.0, 0.0, 1.0), IceCover::GetCoverage(ice)));
+	const float iceCoverage = IceCover::GetCoverage(ice);
+	[branch] if (iceCoverage > 0.0)
+		normal = normalize(lerp(normal, IceCover::GetNormal(ice, Normals01Sampler), iceCoverage));
 #			endif
 
 #			if defined(SKYLIGHTING)
@@ -1365,10 +1381,15 @@ PS_OUTPUT main(PS_INPUT input)
 	isSpecular = true;
 #			else
 
-#				if defined(SKYLIGHTING)
-	float3 specularColor = GetWaterSpecularColor(input, normal, viewDirection, distanceBlendFactor, skylightingSpecular);
+#				if defined(ICE_SURFACE)
+	const float iceGloss = iceCoverage;
 #				else
-	float3 specularColor = GetWaterSpecularColor(input, normal, viewDirection, distanceBlendFactor, 1.0);
+	const float iceGloss = 0.0;
+#				endif
+#				if defined(SKYLIGHTING)
+	float3 specularColor = GetWaterSpecularColor(input, normal, viewDirection, distanceBlendFactor, skylightingSpecular, iceGloss);
+#				else
+	float3 specularColor = GetWaterSpecularColor(input, normal, viewDirection, distanceBlendFactor, 1.0, iceGloss);
 #				endif
 
 	DiffuseOutput diffuseOutput = GetWaterDiffuseColor(input, normal, viewDirection, distanceMul, depthControl.y, fresnel, viewPosition, depth);

@@ -15,6 +15,10 @@ namespace SnowCover
 	Texture2D<float4> IceRmaos : register(t43);
 	Texture2D<float> SnowMap : register(t44);
 
+	static const float2 TreeClump = float2(0.15, 0.45);
+	static const float TreeClumpSize = 40.0;
+	static const float TreeClumpNoise = 0.35;
+
 	// https://blog.selfshadow.com/publications/blending-in-detail/
 	// for when s = (0,0,1)
 	float3 MyReorientNormal(float3 n1, float3 n2)
@@ -188,7 +192,11 @@ namespace SnowCover
 #		else
 		float distMult = 1;
 #		endif
-		float mult = distMult * skylight * env_mult * smoothstep(SharedData::snowCoverSettings.minAngle, SharedData::snowCoverSettings.maxAngle, worldNormal.z);
+		float coverage = env_mult * smoothstep(SharedData::snowCoverSettings.minAngle, SharedData::snowCoverSettings.maxAngle, worldNormal.z);
+#		if defined(TREE_ANIM)
+		coverage = smoothstep(TreeClump.x, TreeClump.y, coverage + Random::perlinNoise(p / TreeClumpSize) * TreeClumpNoise);
+#		endif
+		float mult = distMult * skylight * coverage;
 		mult = max(mult, cover);
 		[branch] if (mult > 0)
 			mult *= 1 - GetFireMelt(p);

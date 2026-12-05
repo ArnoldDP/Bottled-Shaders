@@ -13,7 +13,6 @@ public:
 	virtual inline std::string GetShortName() override { return "WaterEffects"; }
 	virtual inline std::string_view GetShaderDefineName() override { return "WATER_EFFECTS"; }
 	virtual std::string_view GetCategory() const override { return FeatureCategories::kWater; }
-	virtual bool HasSettings() const override { return false; }
 
 	/** @brief Returns a summary description and list of key features for the UI. */
 	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
@@ -26,6 +25,35 @@ public:
 				T("feature.water_effects.key_feature_5", "Atmospheric underwater effects") } };
 	};
 
+	struct Settings
+	{
+		bool Underwater = true;
+		float Clarity = 1.0f;
+		float ColorShift = 0.8f;
+		float DepthDarkening = 0.5f;
+		float ShaftIntensity = 1.0f;
+		float ShaftLength = 3000.0f;
+		uint32_t ShaftSteps = 12;
+	};
+
+	struct alignas(16) PerFrame
+	{
+		uint32_t Underwater = 0;
+		float Clarity = 1.0f;
+		float ColorShift = 0.0f;
+		float DepthDarkening = 0.0f;
+		float ShaftIntensity = 0.0f;
+		float ShaftLength = 0.0f;
+		uint32_t ShaftSteps = 0;
+		float SurfaceHeight = -FLT_MAX;
+	};
+	static_assert(sizeof(PerFrame) == 32);
+
+	Settings settings;
+
+	/** @brief Packs the underwater settings for the shared feature constant buffer. */
+	PerFrame GetCommonBufferData() const;
+
 	bool HasShaderDefine(RE::BSShader::Type shaderType) override;
 
 	/** @brief Loads the water caustics DDS texture from disk. */
@@ -33,6 +61,11 @@ public:
 
 	/** @brief Binds the caustics texture SRV to the pixel shader for the current frame. */
 	virtual void Prepass() override;
+
+	virtual void DrawSettings() override;
+	virtual void LoadSettings(json& o_json) override;
+	virtual void SaveSettings(json& o_json) override;
+	virtual void RestoreDefaultSettings() override;
 
 	virtual bool IsCore() const override { return true; };
 };

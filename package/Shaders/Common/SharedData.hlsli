@@ -843,6 +843,18 @@ namespace SharedData
 		float4 LakeLevels[4];
 	};
 
+	struct WaterEffectsSettings
+	{
+		uint Underwater;
+		float Clarity;
+		float ColorShift;
+		float DepthDarkening;
+		float ShaftIntensity;
+		float ShaftLength;
+		uint ShaftSteps;
+		float SurfaceHeight;
+	};
+
 	cbuffer FeatureData : register(b6)
 	{
 		GrassLightingSettings grassLightingSettings;
@@ -880,6 +892,7 @@ namespace SharedData
 		WaterCustomizationSettings waterCustomizationSettings;
 		EyeShadingSettings eyeShadingSettings;
 		IceCoverSettings iceCoverSettings;
+		WaterEffectsSettings waterEffectsSettings;
 	};
 
 	Texture2D<float4> DepthTexture : register(t17);
