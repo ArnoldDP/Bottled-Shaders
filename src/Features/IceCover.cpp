@@ -25,6 +25,7 @@ namespace
 	constexpr float MinShoreDepth = 16.0f;
 	constexpr float MaxShoreDepth = 512.0f;
 	constexpr float FastShelf = 0.35f;
+	constexpr float IceHeightSlack = 4.0f;
 	constexpr float NoLand = -1.0e6f;
 	constexpr float LandSpacing = 128.0f;
 	constexpr uint32_t WaterScale = 4;
@@ -778,7 +779,7 @@ void IceCover::UpdateFrame()
 	const bool outside = calendar && waterSystem && player && !Util::IsInterior();
 	const bool active = (settings.Enabled || settings.Rivers) && outside;
 	peakWinter = globals::features::snowCover.IsPeakWinter();
-	perFrame.FarIce = active && settings.Enabled && globals::features::snowCover.SeasonalSnowAt(player->GetPosition()).has_value();
+	perFrame.FarIce = active && globals::features::snowCover.SeasonalSnowAt(player->GetPosition()).has_value() ? (settings.Enabled ? FarLakes : 0u) | (settings.Rivers ? FarRivers : 0u) : 0u;
 	perFrame.SeaHeight = active && waterSystem->worldSpace ? waterSystem->worldSpace->GetDefaultWaterHeight() : -RE::NI_INFINITY;
 	perFrame.Opacity = settings.Opacity;
 	if (active) {
@@ -1242,6 +1243,15 @@ void IceCover::AddLake(const WaterBox& a_box, const RE::NiPoint3& a_eye, bool a_
 	const auto summer = globals::features::snowCover.SummerSnowAt(RE::NiPoint3((a_box.bounds.x + a_box.bounds.z) * 0.5f, (a_box.bounds.y + a_box.bounds.w) * 0.5f, a_box.height));
 	const bool permanent = summer && *summer >= FreezeSnowAmount;
 	lakes.push_back({ a_box.bounds, a_box.height, BoundDistanceSq(a_box.bounds.x, a_box.bounds.y, a_box.bounds.z, a_box.bounds.w, a_eye), shelf, a_box.level, permanent });
+}
+
+std::optional<float> IceCover::GetIceHeight(float a_x, float a_y, float a_z) const
+{
+	const auto* lake = FindLake(a_x, a_y, a_z);
+	if (!lake || std::abs(a_z - lake->height) > lake->level + IceHeightSlack || !IsOnIce(*lake, a_x, a_y, FastShelf)) {
+		return std::nullopt;
+	}
+	return lake->height;
 }
 
 const IceCover::Lake* IceCover::FindLake(float a_x, float a_y, float a_z) const

@@ -198,6 +198,10 @@ namespace
 	constexpr uint32_t kMaxDriftPerFrame = 6;
 	constexpr float kDriftNear = 60.0f;
 	constexpr float kDriftFar = 1200.0f;
+	constexpr float kDriftBankStep = 64.0f;
+	constexpr float kDriftBankReach = 768.0f;
+	constexpr float kDriftBankFalloff = 450.0f;
+	constexpr float kDriftOpenIce = 0.25f;
 
 	enum class HitBody
 	{
@@ -1534,10 +1538,28 @@ void ParticleSim::BuildDriftEvents(const RE::NiPoint3& a_cameraPosition, float a
 			continue;
 		point.z = landZ;
 		float waterHeight = 0.0f;
-		if (cell->GetWaterHeight(point, waterHeight) && std::isfinite(waterHeight) && waterHeight > landZ)
-			continue;
-
-		const float snow = std::max(GetLeafCover(cell, point, nullptr).snow, snowing ? 0.7f : 0.0f);
+		float snow = 0.0f;
+		bool onIce = false;
+		if (cell->GetWaterHeight(point, waterHeight) && std::isfinite(waterHeight) && waterHeight > landZ) {
+			auto& snowCover = globals::features::snowCover;
+			const auto iceZ = snowCover.loaded ? snowCover.ice.GetIceHeight(point.x, point.y, waterHeight) : std::nullopt;
+			if (!iceZ)
+				continue;
+			point.z = *iceZ;
+			onIce = true;
+			float bankDistance = kDriftBankReach;
+			for (float step = kDriftBankStep; step <= kDriftBankReach; step += kDriftBankStep) {
+				const RE::NiPoint3 upwind = point - windDirection * step;
+				float upwindLand = 0.0f;
+				if (!tes->GetLandHeight(upwind, upwindLand) || !std::isfinite(upwindLand) || upwindLand >= *iceZ || !snowCover.ice.GetIceHeight(upwind.x, upwind.y, *iceZ)) {
+					bankDistance = step;
+					break;
+				}
+			}
+			snow = std::max(std::exp(-bankDistance / kDriftBankFalloff), snowing ? 0.7f : kDriftOpenIce);
+		} else {
+			snow = std::max(GetLeafCover(cell, point, nullptr).snow, snowing ? 0.7f : 0.0f);
+		}
 		const auto count = std::min(kDriftSlots, static_cast<uint32_t>(std::lround(static_cast<float>(kDriftSlots) * snow * windFactor * (0.6f + 0.6f * random()))));
 		if (count < 3)
 			continue;
@@ -1553,7 +1575,7 @@ void ParticleSim::BuildDriftEvents(const RE::NiPoint3& a_cameraPosition, float a
 		driftEvent.Flags = kEventFlagDrift;
 		driftEvent.SlotCount = count;
 		float2 slope{ 0.0f, 0.0f };
-		if (GetLandSlope(tes, point, slope)) {
+		if (onIce || GetLandSlope(tes, point, slope)) {
 			driftEvent.LandSlope = slope;
 			driftEvent.LeafEventFlags = kLeafEventLandSlope;
 		}
@@ -2748,7 +2770,7 @@ void ParticleSim::DrawSettings()
 
 		ImGui::SliderFloat(T(TKEY("snow_drift_intensity"), "Blowing Snow"), &settings.SnowDriftIntensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::TextWrapped("%s", T(TKEY("snow_drift_intensity_tooltip"), "Faint wisps of snow carried low over snowy ground by the wind, and over any ground while it snows. Calm weather has none. 0 turns it off."));
+			ImGui::TextWrapped("%s", T(TKEY("snow_drift_intensity_tooltip"), "Faint wisps of snow carried low by the wind over snowy ground, across frozen lakes from their banks, and over any ground while it snows. Calm weather has none. 0 turns it off."));
 
 		ImGui::BeginDisabled(!globals::features::snowCover.loaded);
 		ImGui::Checkbox(T(TKEY("use_snow_cover"), "Snow Cover Kicks Up Snow"), &settings.UseSnowCover);

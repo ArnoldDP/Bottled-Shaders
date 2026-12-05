@@ -71,7 +71,6 @@ namespace IceCover
 
 	static const float3 BodyColor = float3(0.02, 0.035, 0.045);
 	static const float3 SkinColor = float3(0.012, 0.02, 0.026);
-	static const float3 SnowColor = float3(0.90, 0.94, 0.98);
 	static const float3 FractureColor = float3(0.88, 0.94, 0.98);
 	static const float3 WallColor = float3(0.10, 0.16, 0.18);
 	static const float3 SubmergedColor = float3(0.03, 0.06, 0.07);
@@ -81,39 +80,28 @@ namespace IceCover
 	static const float OldCrackWidth = 0.2;
 	static const float OldCrackTurn = 2.4;
 	static const float2 WindDirection = float2(0.6, 0.8);
-	static const float2 DriftScale = float2(1.0 / 1100.0, 1.0 / 260.0);
-	static const float DriftCells = 32.0;
-	static const float DriftLimit = 0.57;
-	static const float DriftContrast = 6.0;
-	static const float DriftGrain = 3.0;
-	static const float DriftEdge = 0.3;
-	static const float DustLimit = 0.47;
-	static const float DustGrain = 0.05;
-	static const float DustAmount = 0.3;
-	static const float2 SnowGrainSize = float2(10.0, 3.0);
-	static const float SnowGrainDetail = 0.5;
-	static const float SnowGrainScale = 0.168;
-	static const uint2 SnowGrainSalt = uint2(0x5A1, 0x1D3);
-	static const float SnowMean = 0.498;
-	static const float3 SnowTint = float3(0.902, 1.015, 1.142);
 
 	static const float IceF0 = 0.018;
 	static const float IceRoughness = 0.04;
-	static const float SnowRoughness = 0.7;
 	static const float NormalStrength = 0.2;
-	static const float SparkleStrength = 3.0;
-	static const float GlintCell = 1.5;
+	static const float GlintCell = 1.2;
 	static const uint GlintSalt = 0x61A7;
-	static const float GlintChance = 0.06;
-	static const float MinGlint = 0.05;
-	static const float MaxGlint = 0.12;
+	static const float GlintChance = 0.3;
+	static const float MinGlint = 0.03;
+	static const float MaxGlint = 0.08;
+	static const float GlintTilt = 0.4;
+	static const float GlintSharpness = 1200.0;
+	static const float GlintStrength = 24.0;
+	static const float GlintFadeFootprint = 2.5;
 
 	static const float Thickness = 6.0;
 	static const float Freeboard = 0.6;
 	static const float SubmergedWall = 0.25;
-	static const float3 OldCrackDepths = float3(1.5, 3.5, 5.5);
-	static const float3 OldCrackStrengths = float3(0.2, 0.15, 0.12);
+	static const float2 OldCrackSpans[3] = { float2(0.3, 3.0), float2(1.2, 4.6), float2(2.8, 5.8) };
+	static const float3 OldCrackStrengths = float3(0.3, 0.24, 0.2);
+	static const float FractureSheet = 0.45;
 	static const float IceAbsorption = 0.08;
+	static const float3 IceExtinction = float3(0.055, 0.022, 0.016);
 	static const float3 DeepFractureColor = float3(0.35, 0.58, 0.70);
 	static const float BubbleDepth = 2.5;
 	static const float BubbleCell = 2.5;
@@ -164,19 +152,18 @@ namespace IceCover
 	{
 		float alpha;
 		float cover;
-		float snow;
-		float sparkle;
 		float inner;
 		float innerDepth;
 		float crack;
+		float crackDepth;
 		float wall;
 		float wallDepth;
 		float shore;
 		float floe;
 		float skin;
-		float grain;
 		float2 tilt;
 		float2 position;
+		float footprint;
 	};
 
 	struct Shard
@@ -362,6 +349,26 @@ namespace IceCover
 	}
 
 #	if !defined(ICE_COVER_PROBE)
+	float Glint(float2 position, float footprint, float3 halfVector)
+	{
+		const float fade = saturate(1.0 - footprint / GlintFadeFootprint);
+		[branch] if (fade <= 0.0) return 0.0;
+		const float2 p = position / GlintCell;
+		const float2 cell = floor(p);
+		const float3 roll = float3(Random::pcg3d(uint3(asuint(int2(cell)), GlintSalt))) / 4294967295.0;
+		if (roll.x > GlintChance)
+			return 0.0;
+		const float2 shape = float2(Random::pcg2d(asuint(int2(cell)) ^ GlintSalt)) / 4294967295.0;
+		const float2 center = 0.25 + 0.5 * roll.yz;
+		const float radius = lerp(MinGlint, MaxGlint, roll.x / GlintChance);
+		const float aa = max(footprint / GlintCell, 1e-4);
+		const float disc = (1.0 - smoothstep(radius - aa, radius + aa, length(p - cell - center))) * saturate(radius / aa);
+		float2 tilt;
+		sincos(shape.x * 6.2831853, tilt.y, tilt.x);
+		const float3 facet = normalize(float3(tilt * (GlintTilt * sqrt(shape.y)), 1.0));
+		return disc * exp(-(1.0 - saturate(dot(facet, halfVector))) * GlintSharpness) * fade;
+	}
+
 	float Speck(float2 p, uint salt, float chance, float minRadius, float maxRadius, float aa)
 	{
 		const float2 cell = floor(p);
@@ -426,57 +433,44 @@ namespace IceCover
 		surface.wallDepth = depth / Thickness;
 	}
 
-	float GetCrack(float2 position, float2 parallax, float reach, float aa, SamplerState wrapSampler)
+	float2 LimitParallax(float2 parallax)
+	{
+		return parallax * min(1.0, MaxCrackParallax * rsqrt(max(dot(parallax, parallax), 1e-8)));
+	}
+
+	float2 GetCrack(float2 position, float2 parallax, float reach, float aa, SamplerState wrapSampler)
 	{
 		const float4 trace = DetailMap.Sample(wrapSampler, float3(position / ShardTileSize, 3.0));
-		const float2 view = parallax * min(1.0, MaxCrackParallax * rsqrt(max(dot(parallax, parallax), 1e-8)));
-		const float toward = dot(view, trace.zw) / max(length(trace.zw), 1e-4);
+		const float toward = dot(LimitParallax(parallax), trace.zw) / max(length(trace.zw), 1e-4);
 		const float sink = Thickness * max(toward, 0.0);
 		const float width = lerp(MinCrackWidth, MaxCrackWidth, trace.y);
 		const float left = max(trace.x - sink, 0.0);
 		const float depth = saturate(max(trace.x - width, 0.0) / max(sink, 1e-4));
 		const float shown = saturate((trace.y - (1.0 - reach)) / CrackFade);
-		return (1.0 - smoothstep(width, width + aa, left)) * saturate(2.0 * width / aa) * shown * (1.0 - depth * CrackDepthFade);
+		const float face = lerp(1.0, FractureSheet, smoothstep(width, width + aa, trace.x));
+		return float2((1.0 - smoothstep(width, width + aa, left)) * saturate(2.0 * width / aa) * shown * face * (1.0 - depth * CrackDepthFade), depth);
 	}
 
-	float LatticeValue(int2 cell, uint salt)
+	struct FractureHit
 	{
-		return float(Random::iqint3(asuint(cell) ^ salt)) / 4294967295.0;
-	}
+		float amount;
+		float depth;
+	};
 
-	float ValueNoise(float2 p, uint salt)
-	{
-		const float2 cell = floor(p);
-		const float2 f = p - cell;
-		const float2 u = f * f * (3.0 - 2.0 * f);
-		const int2 c = int2(cell);
-		const float a = LatticeValue(c, salt);
-		const float b = LatticeValue(c + int2(1, 0), salt);
-		const float d = LatticeValue(c + int2(0, 1), salt);
-		const float e = LatticeValue(c + int2(1, 1), salt);
-		return lerp(lerp(a, b, u.x), lerp(d, e, u.x), u.y);
-	}
-
-	float GetSnowGrain(float2 position, float footprint)
-	{
-		const float2 fade = saturate(2.0 - 2.0 * footprint / SnowGrainSize);
-		float grain = 0.0;
-		[branch] if (fade.x > 0.0)
-		{
-			grain = (ValueNoise(position / SnowGrainSize.x, SnowGrainSalt.x) - 0.5) * fade.x;
-			[branch] if (fade.y > 0.0)
-			{
-				grain += (ValueNoise(position / SnowGrainSize.y, SnowGrainSalt.y) - 0.5) * (SnowGrainDetail * fade.y);
-			}
-		}
-		return grain * SnowGrainScale;
-	}
-
-	float GetOldCrack(float2 position, float tileSize, float footprint, SamplerState wrapSampler)
+	FractureHit GetFracture(float2 position, float2 parallax, float span, float tileSize, float footprint, SamplerState wrapSampler)
 	{
 		const float4 trace = DetailMap.Sample(wrapSampler, float3(position / tileSize, 3.0));
-		const float aa = max(footprint * (ShardTileSize / tileSize), 1e-3);
-		return smoothstep(0.6, 0.95, trace.y) * (1.0 - smoothstep(OldCrackWidth - aa, OldCrackWidth + aa, trace.x)) * saturate(2.0 * OldCrackWidth / aa);
+		const float scale = tileSize / ShardTileSize;
+		const float distance = trace.x * scale;
+		const float width = OldCrackWidth * scale;
+		const float aa = max(footprint, 1e-3);
+		const float toward = dot(LimitParallax(parallax), trace.zw) / max(length(trace.zw), 1e-4);
+		const float reach = span * max(toward, 0.0);
+		const float closest = max(distance - reach, 0.0);
+		FractureHit hit;
+		hit.depth = saturate(max(distance - width, 0.0) / max(reach, 1e-4));
+		hit.amount = smoothstep(0.6, 0.95, trace.y) * (1.0 - smoothstep(width - aa, width + aa, closest)) * saturate(2.0 * width / aa) * lerp(1.0, FractureSheet, smoothstep(width, width + aa, distance));
+		return hit;
 	}
 
 	void AddInner(inout float inner, inout float depthSum, float amount, float depth, float pathScale)
@@ -489,17 +483,6 @@ namespace IceCover
 	void AddSheet(inout Surface surface, float2 position, float2 parallax, float footprint, float thin, SamplerState wrapSampler)
 	{
 		const float2 across = float2(-WindDirection.y, WindDirection.x);
-		surface.grain = GetSnowGrain(position, footprint);
-		const float2 wind = float2(dot(position, WindDirection), dot(position, across));
-		const float field = DetailMap.Sample(wrapSampler, float3(wind * DriftScale / DriftCells, 1.0)).x;
-		const float drift = saturate(((field - DriftLimit) * DriftContrast + surface.grain * DriftGrain) / DriftEdge + 0.5);
-		const float dust = smoothstep(DustGrain, DustGrain + 0.15, surface.grain) * smoothstep(DustLimit, DriftLimit, field) * DustAmount;
-		surface.snow = max(drift, dust) * (1.0 - thin);
-		[branch] if (surface.snow > 0.0)
-		{
-			surface.sparkle = Speck(position / GlintCell, GlintSalt, GlintChance, MinGlint, MaxGlint, max(footprint / GlintCell, 1e-4)) * saturate(1.0 - footprint / 2.5) * surface.snow;
-		}
-
 		const float pathScale = sqrt(1.0 + dot(parallax, parallax));
 		float inner = 0.0;
 		float depthSum = 0.0;
@@ -507,18 +490,20 @@ namespace IceCover
 		{
 			float s, c;
 			sincos(i * OldCrackTurn, s, c);
-			const float2 layer = position + parallax * OldCrackDepths[i];
-			const float oldCrack = GetOldCrack(float2(c * layer.x - s * layer.y, s * layer.x + c * layer.y), OldCrackTileSizes[i], footprint, wrapSampler);
-			AddInner(inner, depthSum, oldCrack * OldCrackStrengths[i], OldCrackDepths[i], pathScale);
+			const float2x2 turn = float2x2(c, -s, s, c);
+			const float top = OldCrackSpans[i].x;
+			const float span = OldCrackSpans[i].y - top;
+			const FractureHit hit = GetFracture(mul(turn, position + parallax * top), mul(turn, parallax), span, OldCrackTileSizes[i], footprint, wrapSampler);
+			AddInner(inner, depthSum, hit.amount * OldCrackStrengths[i], top + hit.depth * span, pathScale);
 		}
 		const float2 deep = position + parallax * StreakDepth;
 		const float haze = DetailMap.Sample(wrapSampler, float3(float2(dot(deep, WindDirection), dot(deep, across)) * StreakScale, 2.0)).x - DetailMap.SampleLevel(wrapSampler, float3(0.0, 0.0, 2.0), MeanLevel).x;
 		AddInner(inner, depthSum, smoothstep(StreakLimit, StreakLimit + StreakSoftness, haze) * StreakStrength, StreakDepth, pathScale);
 		AddInner(inner, depthSum, Speck((position + parallax * BubbleDepth) / BubbleCell, 0, BubbleChance, 0.06, 0.2, max(footprint / BubbleCell, 1e-4)) * BubbleStrength, BubbleDepth, pathScale);
 		AddInner(inner, depthSum, Speck((position + parallax * DeepBubbleDepth) / DeepBubbleCell, DeepBubbleSalt, DeepBubbleChance, 0.05, 0.16, max(footprint / DeepBubbleCell, 1e-4)) * DeepBubbleStrength, DeepBubbleDepth, pathScale);
-		surface.inner = saturate(inner) * (1.0 - surface.snow);
+		surface.inner = saturate(inner);
 		surface.innerDepth = saturate(depthSum / (max(inner, 1e-4) * Thickness));
-		surface.alpha = lerp(SharedData::iceCoverSettings.Opacity, 1.0, max(surface.snow, surface.inner)) * lerp(1.0, ThinOpacity, thin);
+		surface.alpha = lerp(SharedData::iceCoverSettings.Opacity, 1.0, surface.inner) * lerp(1.0, ThinOpacity, thin);
 		surface.cover = 1.0 - thin;
 	}
 
@@ -532,12 +517,20 @@ namespace IceCover
 
 	static const float FreezeSnowAmount = 0.5;
 	static const float SeaHeightTolerance = 1.0;
+	static const uint FarLakes = 1;
+	static const uint FarRivers = 2;
+	static const float FarFlowFeather = 0.15;
 
-	Surface GetFarSurface(float3 position, float2 parallax, float footprint, SamplerState wrapSampler)
+	Surface GetFarSurface(float3 position, float2 parallax, float footprint, float flow, SamplerState wrapSampler)
 	{
 		Surface surface = (Surface)0;
-		if (!SharedData::iceCoverSettings.FarIce)
+#		if defined(FLOWMAP)
+		if (!(SharedData::iceCoverSettings.FarIce & FarRivers))
 			return surface;
+#		else
+		if (!(SharedData::iceCoverSettings.FarIce & FarLakes))
+			return surface;
+#		endif
 		if (abs(position.z - SharedData::iceCoverSettings.SeaHeight) < SeaHeightTolerance)
 			return surface;
 		const float map = FarSnowMap.SampleLevel(wrapSampler, position.xy * SharedData::snowCoverSettings.mapScale + SharedData::snowCoverSettings.mapOffset, 0);
@@ -545,7 +538,15 @@ namespace IceCover
 		if (snow < FreezeSnowAmount)
 			return surface;
 		surface.position = position.xy;
+		surface.footprint = footprint;
+#		if defined(FLOWMAP)
+		const float season = saturate((snow - FreezeSnowAmount) / (1.0 - FreezeSnowAmount));
+		surface.shore = saturate((season - saturate(flow)) / FarFlowFeather);
+		if (surface.shore <= 0.0)
+			return surface;
+#		else
 		surface.shore = 1.0;
+#		endif
 		AddSheet(surface, position.xy, parallax, footprint, 0.0, wrapSampler);
 		return surface;
 	}
@@ -560,15 +561,14 @@ namespace IceCover
 		const float2 parallax = viewDirection.xy / max(-viewDirection.z, 0.05);
 		const int lake = FindLake(position);
 		if (lake < 0) {
-#		if !defined(FLOWMAP)
 			[branch] if (IsPastLand(position.xy))
 			{
-				return GetFarSurface(position, parallax, footprint, wrapSampler);
+				return GetFarSurface(position, parallax, footprint, flow, wrapSampler);
 			}
-#		endif
 			return surface;
 		}
 		surface.position = position.xy;
+		surface.footprint = footprint;
 		const float height = SharedData::iceCoverSettings.LakeHeights[lake >> 2][lake & 3];
 		surface.shore = GetShoreFade(position.xy, height, wrapSampler) * GetLevelFade(position.z, lake);
 
@@ -607,9 +607,7 @@ namespace IceCover
 			if (centerHit.strength > 0.0) {
 				surface.skin = saturate((centerHit.age - OpenFraction) / (1.0 - OpenFraction));
 			}
-			surface.snow = 0.0;
 			surface.inner = 0.0;
-			surface.sparkle = 0.0;
 			surface.cover = surface.skin;
 			float2 tilt;
 			surface.floe = Brash(position.xy, footprint, tilt);
@@ -630,7 +628,9 @@ namespace IceCover
 		}
 
 		const float reach = saturate(here.y * 2.0);
-		surface.crack = GetCrack(position.xy, parallax, reach, max(footprint, 1e-3), wrapSampler) * (1.0 - surface.snow * 0.7);
+		const float2 crack = GetCrack(position.xy, parallax, reach, max(footprint, 1e-3), wrapSampler);
+		surface.crack = crack.x;
+		surface.crackDepth = crack.y;
 		surface.tilt = (frac(shard.seed * float2(97.31, 61.73)) - 0.5) * (2.0 * HitTilt) * reach;
 		surface.alpha = max(surface.alpha, surface.crack * CrackOpacity);
 		return surface;
@@ -657,14 +657,14 @@ namespace IceCover
 
 		float3 albedo = ColorManagement::SRGBToWorking(BodyColor) * lerp(0.9, 1.1, haze);
 		albedo = lerp(albedo, ColorManagement::SRGBToWorking(SkinColor), surface.skin);
-		albedo = lerp(albedo, lerp(fracture, ColorManagement::SRGBToWorking(DeepFractureColor), surface.innerDepth), surface.inner);
-		albedo = lerp(albedo, fracture * CrackBrightness, surface.crack);
+		const float3 deepFracture = ColorManagement::SRGBToWorking(DeepFractureColor);
+		albedo = lerp(albedo, lerp(fracture, deepFracture, surface.innerDepth), surface.inner);
+		albedo = lerp(albedo, lerp(fracture, deepFracture, surface.crackDepth) * CrackBrightness, surface.crack);
 		albedo = lerp(albedo, fracture * 0.45, surface.floe * 0.5);
-		albedo = lerp(albedo, ColorManagement::SRGBToWorking(SnowColor) * SnowTint * lerp(0.85, 1.05, SnowMean + surface.grain), surface.snow);
 		const float3 wall = lerp(ColorManagement::SRGBToWorking(WallColor), ColorManagement::SRGBToWorking(SubmergedColor), saturate(surface.wallDepth * 4.0));
 		albedo = lerp(albedo, wall, saturate(surface.wall * 4.0));
 
-		const float roughness = lerp(lerp(IceRoughness, 0.2, haze * 0.3 + surface.crack * 0.5), SnowRoughness, surface.snow);
+		const float roughness = lerp(IceRoughness, 0.2, haze * 0.3 + surface.crack * 0.5);
 		const float2 normalTS = iceDetail.zw * 2.0 - 1.0;
 		const float3 normal = normalize(float3(normalTS * NormalStrength * (1.0 - surface.skin) + surface.tilt, 1.0));
 		const float3 lightDirection = SharedData::DirLightDirection.xyz;
@@ -679,10 +679,12 @@ namespace IceCover
 
 		const float3 diffuse = albedo * (sun * lerp(NdotL, 0.35, surface.wall) + ambient);
 		const float topSurface = 1.0 - saturate(surface.wall * 4.0);
-		const float3 specular = (reflection * fresnel * (1.0 - surface.snow * 0.85) + sun * step(1e-4, NdotL) * Math::PI * BRDF::D_GGX(roughness, NdotH) * sunFresnel / (4.0 * NdotV)) * topSurface;
-		const float3 sparkle = sun * NdotL * surface.sparkle * SparkleStrength;
-		const float3 ice = diffuse + specular + sparkle;
+		const float3 specular = (reflection * fresnel + sun * step(1e-4, NdotL) * Math::PI * BRDF::D_GGX(roughness, NdotH) * sunFresnel / (4.0 * NdotV)) * topSurface;
+		const float3 glint = sun * (step(1e-4, NdotL) * Glint(surface.position, surface.footprint, halfVector) * GlintStrength * surface.cover * (1.0 - surface.floe) * topSurface);
+		const float3 ice = diffuse + specular + glint;
 
+		const float3 transmittance = exp(-IceExtinction * (Thickness / max(-viewDirection.z, 0.2)));
+		color *= lerp(1.0, transmittance, GetCoverage(surface) * topSurface);
 		const float covered = opacity + alpha * (1.0 - opacity);
 		color = (color * (opacity * (1.0 - alpha)) + ice * alpha) / covered;
 		opacity = covered;

@@ -33,6 +33,8 @@ private:
 
 public:
 	static constexpr uint32_t LAND_SLOT = 49;
+	static constexpr uint32_t FarLakes = 1;
+	static constexpr uint32_t FarRivers = 2;
 
 	struct Settings
 	{
@@ -104,6 +106,10 @@ public:
 	void QueueFire(const RE::NiPoint3& a_position, const RE::NiPoint3& a_velocity, float a_radius);
 
 	ID3D11ShaderResourceView* GetLandView();
+
+	/** @brief Height of the walkable ice at a world point, or nothing when the point is not on frozen water this frame.
+	 *  @param a_z Height of the water surface the caller expects, used to pick between stacked lakes. */
+	std::optional<float> GetIceHeight(float a_x, float a_y, float a_z) const;
 
 	void SetupResources();
 	void Prepass();

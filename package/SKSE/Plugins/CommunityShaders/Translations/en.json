@@ -2452,7 +2452,7 @@
     "feature.particle_sim.seed_puff_intensity": "Seed Puffs",
     "feature.particle_sim.seed_puff_intensity_tooltip": "Seed puffs floating on the breeze over grassland, more in wind. Rain and snow stop them. 0 turns them off.",
     "feature.particle_sim.snow_drift_intensity": "Blowing Snow",
-    "feature.particle_sim.snow_drift_intensity_tooltip": "Faint wisps of snow carried low over snowy ground by the wind, and over any ground while it snows. Calm weather has none. 0 turns it off.",
+    "feature.particle_sim.snow_drift_intensity_tooltip": "Faint wisps of snow carried low by the wind over snowy ground, across frozen lakes from their banks, and over any ground while it snows. Calm weather has none. 0 turns it off.",
     "feature.particle_sim.snow_intensity": "Snow",
     "feature.particle_sim.splash_intensity": "Splashes",
     "feature.particle_sim.surface_override": "Surface Override",
