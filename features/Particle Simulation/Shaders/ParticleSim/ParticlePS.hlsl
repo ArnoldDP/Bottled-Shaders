@@ -68,6 +68,20 @@ float3 GetSkyAmbient(float3 positionWS, float3 normal)
 	return occluded;
 }
 
+float GetSunShadow(float3 positionWS, float2 screenUV)
+{
+	float shadow = 1.0;
+	if (ShadowSampling::HasDirectionalShadows()) {
+#if defined(VOLUMETRIC_SHADOWS)
+		float detailedShadow;
+		shadow = VolumetricShadows::GetVSMShadow2D(positionWS, detailedShadow);
+#else
+		shadow = ShadowMaskTexture.SampleLevel(LinearSampler, screenUV, 0).x;
+#endif
+	}
+	return shadow * ShadowSampling::GetWorldShadow(positionWS, FrameBuffer::CameraPosAdjust.xyz);
+}
+
 struct PS_INPUT
 {
 	float4 Position : SV_POSITION;
@@ -332,8 +346,7 @@ float4 ShadeLeaf(PS_INPUT input, float aaWidth)
 #endif
 
 	float2 screenUV = FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(input.Position.xy * FrameBuffer::DynamicResolutionParams2.xy * SharedData::BufferDim.zw);
-	float shadow = ShadowSampling::HasDirectionalShadows() ? ShadowMaskTexture.SampleLevel(LinearSampler, screenUV, 0).x : 1.0;
-	shadow *= ShadowSampling::GetWorldShadow(positionWS, FrameBuffer::CameraPosAdjust.xyz);
+	float shadow = GetSunShadow(positionWS, screenUV);
 
 #if defined(EXP_HEIGHT_FOG)
 	if (SharedData::exponentialHeightFogSettings.enabled)
@@ -425,8 +438,7 @@ float4 main(PS_INPUT input) : SV_Target
 #endif
 
 	float2 screenUV = FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(input.Position.xy * FrameBuffer::DynamicResolutionParams2.xy * SharedData::BufferDim.zw);
-	float shadow = ShadowSampling::HasDirectionalShadows() ? ShadowMaskTexture.SampleLevel(LinearSampler, screenUV, 0).x : 1.0;
-	shadow *= ShadowSampling::GetWorldShadow(positionWS, FrameBuffer::CameraPosAdjust.xyz);
+	float shadow = GetSunShadow(positionWS, screenUV);
 
 #if defined(EXP_HEIGHT_FOG)
 	if (SharedData::exponentialHeightFogSettings.enabled)
@@ -441,15 +453,20 @@ float4 main(PS_INPUT input) : SV_Target
 	float3 color;
 	float3 highlight = 0.0;
 
-	if (type == ParticleSim::TypeClod || type == ParticleSim::TypeDroplet) {
+	if (type == ParticleSim::TypeDroplet) {
+		float fresnel = 0.02 + 0.98 * pow(1.0 - saturate(dot(-viewDirection, sphereNormal)), 5.0);
+		float3 reflected = reflect(viewDirection, sphereNormal);
+		float glint = min(pow(saturate(dot(reflected, lightDirection)), 64.0) * 33.0, 6.0) * fresnel;
+		color = input.Color.rgb * (ambient * 0.6 + directional * shadow * 0.25 + pointLighting * 0.5) * (1.0 - fresnel);
+		highlight = (ambient + pointLighting) * fresnel + directional * shadow * glint;
+	} else if (type == ParticleSim::TypeClod) {
 		float wrap = saturate(dot(sphereNormal, lightDirection) * 0.6 + 0.4);
 		color = input.Color.rgb * (ambient + directional * shadow * wrap + pointLighting);
-		if (type == ParticleSim::TypeDroplet || snowy) {
+		if (snowy) {
 			float3 reflected = reflect(viewDirection, sphereNormal);
-			float specularPower = type == ParticleSim::TypeDroplet ? 48.0 : 96.0;
-			float specular = pow(saturate(dot(reflected, lightDirection)), specularPower);
+			float specular = pow(saturate(dot(reflected, lightDirection)), 96.0);
 			float fresnel = pow(1.0 - saturate(dot(-viewDirection, sphereNormal)), 3.0);
-			highlight = directional * shadow * specular * (type == ParticleSim::TypeDroplet ? 1.5 : 0.6) + ambient * fresnel * (type == ParticleSim::TypeDroplet ? 0.35 : 0.1);
+			highlight = directional * shadow * specular * 0.6 + ambient * fresnel * 0.1;
 		}
 	} else {
 		const float g = 0.3;

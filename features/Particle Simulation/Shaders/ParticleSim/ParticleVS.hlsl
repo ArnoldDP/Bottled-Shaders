@@ -178,6 +178,15 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	float3 right = FrameBuffer::ViewToWorld(float3(1.0, 0.0, 0.0), false);
 	float3 up = FrameBuffer::ViewToWorld(float3(0.0, 1.0, 0.0), false);
 
+	float footprint = 1.0;
+	if (type == ParticleSim::TypeDroplet) {
+		float centerDepth = max(mul(FrameBuffer::CameraViewProj, float4(center, 1.0)).w, 1.0);
+		float minHalfSize = centerDepth / max(abs(FrameBuffer::CameraProj[1][1]) * ParticleSim::RenderHeight, 1.0) * 1.2;
+		footprint = saturate(size / minHalfSize);
+		footprint *= footprint;
+		size = max(size, minHalfSize);
+	}
+
 	float3 offset = (right * corner.x + up * corner.y) * size;
 	float2 sphereCoord = corner;
 	if (type == ParticleSim::TypeDroplet || drift) {
@@ -205,7 +214,7 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	output.ViewDepth = output.Position.w;
 	output.TexCoord = corner;
 	output.SphereCoord = sphereCoord;
-	output.Color = float4(particle.Color, particle.Opacity * fade * smoothstep(drift ? 40.0 : 8.0, drift ? 160.0 : 48.0, output.Position.w));
+	output.Color = float4(particle.Color, particle.Opacity * fade * footprint * smoothstep(drift ? 16.0 : 8.0, drift ? 64.0 : 48.0, output.Position.w));
 	output.WorldPosition = positionWS;
 	output.Type = particle.Type;
 	output.Seed = seed;

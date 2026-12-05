@@ -309,6 +309,12 @@ void SimulateLeaf(inout ParticleSim::Particle particle, uint index, float3 force
 		particle.Velocity += force * 0.8;
 		particle.Velocity.xy = lerp(particle.Velocity.xy, target, 1.0 - exp(-1.5 * deltaTime));
 		float surface = particle.GroundZ + dot(particle.Extra.xy, particle.Position.xy);
+#if defined(SKYLIGHTING)
+		float roofZ;
+		float2 roofSlope;
+		if (SolidRoofAt(particle.Position, roofZ, roofSlope) && roofZ > surface)
+			surface = roofZ;
+#endif
 		float hover = particle.Extra.z * (0.8 + 0.4 * sin(time * 1.3 + phase * 4.0));
 		particle.Velocity.z = lerp(particle.Velocity.z, (surface + hover - particle.Position.z) * 2.0, 1.0 - exp(-2.0 * deltaTime));
 		particle.Position += particle.Velocity * deltaTime;

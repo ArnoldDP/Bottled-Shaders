@@ -15,6 +15,7 @@
 #include "Features/TerrainBlending.h"
 #include "Features/TerrainShadows.h"
 #include "Features/UnifiedWater.h"
+#include "Features/VolumetricShadows.h"
 #include "Features/WetnessEffects.h"
 #include "Globals.h"
 #include "ShaderCache.h"
@@ -192,10 +193,10 @@ namespace
 	constexpr uint32_t kEventFlagWade = 1u << 1;
 	constexpr uint32_t kEventFlagBreath = 1u << 2;
 	constexpr uint32_t kEventFlagDrift = 1u << 4;
-	constexpr float kDriftProbesPerSecond = 12.0f;
-	constexpr uint32_t kDriftSlots = 16;
-	constexpr uint32_t kMaxDriftPerFrame = 3;
-	constexpr float kDriftNear = 150.0f;
+	constexpr float kDriftProbesPerSecond = 36.0f;
+	constexpr uint32_t kDriftSlots = 40;
+	constexpr uint32_t kMaxDriftPerFrame = 6;
+	constexpr float kDriftNear = 60.0f;
 	constexpr float kDriftFar = 1200.0f;
 
 	enum class HitBody
@@ -1104,6 +1105,8 @@ ID3D11PixelShader* ParticleSim::GetParticlePS()
 			defines.push_back({ "CLOUD_SHADOWS", nullptr });
 		if (globals::features::physicalSky.loaded)
 			defines.push_back({ "PHYSICAL_SKY", nullptr });
+		if (globals::features::volumetricShadows.loaded)
+			defines.push_back({ "VOLUMETRIC_SHADOWS", nullptr });
 		particlePS.attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\ParticleSim\\ParticlePS.hlsl", defines, "ps_5_0")));
 		shaderCompileFailed = !particlePS;
 	}
@@ -1504,7 +1507,7 @@ void ParticleSim::BuildDriftEvents(const RE::NiPoint3& a_cameraPosition, float a
 
 	const float windStrength = std::clamp(sky->windSpeed, 0.0f, 1.0f);
 	debug.driftWind = windStrength;
-	const float windFactor = smoothstep(0.15f, 0.6f, windStrength);
+	const float windFactor = smoothstep(0.05f, 0.45f, windStrength);
 	if (windFactor <= 0.0f) {
 		driftBudget = 0.0f;
 		return;
@@ -1521,7 +1524,7 @@ void ParticleSim::BuildDriftEvents(const RE::NiPoint3& a_cameraPosition, float a
 	for (uint32_t emitted = 0; driftBudget >= 1.0f && emitted < kMaxDriftPerFrame && frameEvents.size() < kMaxEventsPerFrame;) {
 		driftBudget -= 1.0f;
 		const float angle = cameraYaw + (random() * 2.0f - 1.0f) * 1.1f;
-		const float distance = kDriftNear + (farDistance - kDriftNear) * std::sqrt(random());
+		const float distance = kDriftNear + (farDistance - kDriftNear) * random();
 		RE::NiPoint3 point{ a_cameraPosition.x + std::cos(angle) * distance, a_cameraPosition.y + std::sin(angle) * distance, a_cameraPosition.z };
 		point -= windDirection * std::min(distance * 0.4f, 350.0f);
 

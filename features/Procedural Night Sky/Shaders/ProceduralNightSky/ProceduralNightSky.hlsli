@@ -18,6 +18,30 @@ namespace ProceduralNightSky
 	static const float3 GalaxyCore = float3(-0.68886, 0.0409, 0.72374);
 	static const float3 GalaxyBinormal = float3(-0.05927, -0.99824, 0.0);
 	static const float GalaxyReach = 0.52;
+	static const uint GalaxySteps = 32;
+	static const float GalaxyDepth = 2.6;
+	static const float GalaxyLayerTop = 0.3;
+	static const float3 GalaxyObserver = float3(-1.0, 0.0, 0.003);
+	static const float GalaxyStarLength = 0.33;
+	static const float GalaxyStarHeight = 0.04;
+	static const float GalaxyDustLength = 0.5;
+	static const float GalaxyDustHeight = 0.014;
+	static const float GalaxyDustDensity = 3.0;
+	static const float GalaxyArmCount = 4.0;
+	static const float GalaxyArmWinding = 4.33;
+	static const float GalaxyArmPhase = 2.4;
+	static const float GalaxyArmSharpness = 3.0;
+	static const float GalaxyDustLead = -0.6;
+	static const float GalaxyBarAngle = 0.47;
+	static const float3 GalaxyBarSize = float3(0.16, 0.07, 0.055);
+	static const float GalaxyBulgeDensity = 15.0;
+	static const float GalaxyExposure = 0.35;
+	static const float GalaxyContrast = 0.6;
+	static const float3 GalaxyOldColor = float3(1.0, 0.86, 0.68) * 0.6;
+	static const float3 GalaxyYoungColor = float3(0.72, 0.82, 1.0);
+	static const float3 GalaxyHiiColor = float3(0.6, 0.19, 0.25);
+	static const float3 GalaxyBulgeColor = float3(1.0, 0.8, 0.58);
+	static const float3 GalaxyReddening = float3(0.6, 0.78, 1.0);
 	static const float3x3 GalaxyOctaveRotation = float3x3(0.0, 0.8, 0.6, -0.8, 0.36, -0.48, -0.6, -0.48, 0.64);
 
 	float Hash12(float2 p)
@@ -160,37 +184,63 @@ namespace ProceduralNightSky
 		float latitude = asin(clamp(s, -1.0, 1.0));
 		[branch] if (abs(latitude) < GalaxyReach)
 		{
-			float longitude = atan2(dot(direction, GalaxyBinormal), dot(direction, GalaxyCore));
-			float core = exp(-longitude * longitude / (0.55 * 0.55));
+			float3 ray = float3(dot(direction, GalaxyCore), dot(direction, GalaxyBinormal), s);
 			float3 p = direction + GalaxyNormal * s * 1.5;
 			float footprint = pixelAngle * 2.5;
 
-			float centre = latitude - 0.035 * GalaxyFbm(p * 3.0 + 71.0, 3, footprint * 3.0);
-			float width = (0.08 + 0.045 * core) * (0.85 + 0.35 * GradientNoise3(p * 2.2 + 23.0));
-			float envelope = exp(-0.5 * centre * centre / (width * width));
-
+			float3 warp = float3(GradientNoise3(p * 3.0 + 31.0), GradientNoise3(p * 3.0 + 57.0), GradientNoise3(p * 3.0 + 83.0));
+			float3 q = p * 3.0 + warp * 0.6;
+			float nearDust = saturate(0.55 + 1.8 * GalaxyFbm(q * 0.8, 4, footprint * 2.4));
+			float farDust = saturate(0.5 + 2.0 * GalaxyFbm(q * 3.0 + 3.1, 5, footprint * 9.0));
 			float clouds = GalaxyFbm(p * 7.0, 5, footprint * 7.0);
 			float knots = GalaxyFbm(p * 23.0 + 5.3, 3, footprint * 23.0);
 			float grain = 0.5 * GradientNoise3(p * 71.0 + 9.1) * saturate(1.5 - 2.0 * footprint * 71.0);
-			float cloud = pow(clamp(0.4 + 1.7 * clouds + 0.75 * knots, 0.0, 1.8), 1.8) * (1.0 + 0.8 * grain);
-			float glow = envelope * (0.12 + cloud) * (0.5 + 0.8 * core);
+			float starClouds = pow(clamp(0.45 + 1.6 * clouds + 0.6 * knots, 0.0, 1.8), 1.6) * (1.0 + 0.6 * grain);
+			float hii = smoothstep(0.18, 0.4, GalaxyFbm(q * 6.0 + 17.0, 3, footprint * 18.0));
+			float3 youngColor = GalaxyYoungColor + GalaxyHiiColor * hii;
 
-			float3 warp = float3(GradientNoise3(p * 3.0 + 31.0), GradientNoise3(p * 3.0 + 57.0), GradientNoise3(p * 3.0 + 83.0));
-			float3 q = p * 8.0 + warp * 0.9;
-			float patches = smoothstep(0.02, 0.3, GalaxyFbm(q, 5, footprint * 8.0));
-			float clumps = smoothstep(0.12, 0.32, GalaxyFbm(q * 2.7 + 3.1, 3, footprint * 21.6));
-			float dustOffset = (centre - 0.01) / (0.5 * width);
-			float laneOffset = centre - 0.006 - 0.012 * GradientNoise3(p * 4.0 + 47.0);
-			float laneWidth = 0.016 + 0.012 * core;
-			float lane = exp(-0.5 * laneOffset * laneOffset / (laneWidth * laneWidth)) * (0.6 + 0.4 * core) * smoothstep(-0.25, 0.1, GradientNoise3(p * 5.0 + 91.0));
-			float mass = (exp(-0.5 * dustOffset * dustOffset) * (patches * 0.9 + clumps * 0.6) + lane * 1.3) * dustAmount;
+			float tMax = min(GalaxyDepth, GalaxyLayerTop / max(abs(s), 0.02));
+			float2 barAxis = float2(cos(GalaxyBarAngle), sin(GalaxyBarAngle));
+			float3 transmittance = 1.0;
+			float3 light = 0.0;
+			for (uint i = 0; i < GalaxySteps; i++) {
+				float u = (float(i) + 0.5) / float(GalaxySteps);
+				float t = tMax * u * u;
+				float dt = 2.0 * tMax * u / float(GalaxySteps);
+				float3 x = GalaxyObserver + ray * t;
+
+				float radius = max(length(x.xy), 1e-3);
+				float spiral = atan2(x.y, x.x) - log(radius) * GalaxyArmWinding;
+				float crest = pow(0.5 + 0.5 * cos(GalaxyArmCount * spiral + GalaxyArmPhase), GalaxyArmSharpness) * smoothstep(0.25, 0.55, radius);
+				float dustCrest = pow(0.5 + 0.5 * cos(GalaxyArmCount * spiral + GalaxyArmPhase + GalaxyDustLead), GalaxyArmSharpness);
+
+				float scaleHeight = GalaxyStarHeight * (1.0 + 0.5 * max(radius - 1.0, 0.0));
+				float starSech = 1.0 / cosh(x.z / scaleHeight);
+				float dustSech = 1.0 / cosh(x.z / GalaxyDustHeight);
+				float disk = exp((1.0 - radius) / GalaxyStarLength) * starSech * starSech * smoothstep(0.12, 0.4, radius) * smoothstep(2.0, 1.5, radius);
+
+				float2 barPlane = float2(dot(x.xy, barAxis), dot(x.xy, float2(-barAxis.y, barAxis.x)));
+				float bulge = GalaxyBulgeDensity * exp(-length(float3(barPlane / GalaxyBarSize.xy, x.z / GalaxyBarSize.z)));
+
+				float clump = lerp(nearDust, farDust, saturate(t * 3.0));
+				float dust = GalaxyDustDensity * dustAmount * exp((1.0 - radius) / GalaxyDustLength) * dustSech * dustSech * (0.55 + 0.9 * dustCrest) * smoothstep(0.08, 0.3, radius) * clump * clump * 2.2;
+
+				float unresolved = saturate(t * 4.0);
+				unresolved *= unresolved;
+				float3 emission = (GalaxyOldColor * disk + youngColor * disk * crest * 1.2) * lerp(1.0, starClouds, saturate(t * 2.0)) + GalaxyBulgeColor * bulge;
+
+				float3 depth = dust * dt * GalaxyReddening;
+				light += transmittance * exp(-0.5 * depth) * emission * unresolved * dt;
+				transmittance *= exp(-depth);
+			}
 
 			float fade = smoothstep(GalaxyReach, GalaxyReach - 0.07, abs(latitude));
-			galaxy.transmittance = lerp(1.0, exp(-mass * 2.0 * float3(0.72, 0.87, 1.0)), fade);
+			float luminance = max(dot(light, float3(0.2126, 0.7152, 0.0722)), 1e-6);
+			float shaped = pow(luminance * GalaxyExposure, GalaxyContrast);
+			float3 denseStars = StarLayer(ToOctahedron(direction) + float2(3.3, 7.1), 520.0, 0.75, 0.05, pixelAngle, 0.0, 0.0) * saturate(shaped * 1.5) * min(starClouds, 1.2) * 0.8;
 
-			float3 color = lerp(float3(0.62, 0.74, 1.0), float3(1.0, 0.91, 0.8), core * sqrt(core));
-			float3 denseStars = StarLayer(ToOctahedron(direction) + float2(3.3, 7.1), 520.0, 0.75, 0.05, pixelAngle, 0.0, 0.0) * envelope * min(cloud, 1.2) * 0.8;
-			galaxy.light = (color * glow * 0.42 + denseStars) * galaxy.transmittance * fade;
+			galaxy.transmittance = lerp(1.0, sqrt(transmittance), fade);
+			galaxy.light = (light / luminance * shaped + denseStars) * fade;
 		}
 		return galaxy;
 	}

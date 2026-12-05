@@ -676,10 +676,10 @@ uint ResolveType(uint localIndex, out bool alive)
 		position.xy = footstep.Position.xy + windDirection * lerp(-90.0, 90.0, r1) + across * lerp(-140.0, 140.0, r3);
 		position.z = plane + dot(slope, position.xy) + hover;
 		velocity = float3(windDirection * (100.0 + 260.0 * windStrength) * lerp(0.6, 1.0, r4), 0.0);
-		size = lerp(5.0, 11.0, r5);
+		size = lerp(7.0, 15.0, r5);
 		growth = lerp(1.3, 1.8, r6);
 		lifetime = min(lerp(1.4, 2.2, r7), 420.0 / max(length(velocity.xy), 1.0));
-		opacity = lerp(0.045, 0.1, r0) * clamp(footstep.Strength, 0.0, 3.0);
+		opacity = lerp(0.1, 0.22, r0) * clamp(footstep.Strength, 0.0, 3.0);
 		color = gsSnowColor * lerp(0.94, 1.0, r1);
 		flags = ParticleSim::FlagDrift;
 		groundZ = plane;
