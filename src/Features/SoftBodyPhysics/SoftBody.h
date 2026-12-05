@@ -16,6 +16,18 @@ namespace SoftBody
 	bool Swapped();
 	// how many bodies are held now, for the readout
 	int BodyCount();
+	/// The bone springs (XPBD mode) as last stepped, for the Debug section.
+	struct SpringStats
+	{
+		int   uploads{ 0 };     ///< shapes whose bones were uploaded last frame
+		int   wanted{ 0 };      ///< of them, with the XPBD solver picked
+		int   ran{ 0 };         ///< of them, whose XPBD solve ran the frame before (the springs step only then)
+		int   bones{ 0 };       ///< breast, butt and belly bones on a spring
+		float offset{ 0.0f };   ///< the largest offset of one now (game units)
+		float peak{ 0.0f };     ///< and the largest seen, decaying over a few seconds
+		float boneSpeed{ 0.0f };  ///< the fastest such bone now (units/s): what drives them
+	};
+	SpringStats LastSpringStats();
 	// once a frame, at Present: menu requests, and keeping hold of the actor's shapes as they're rebuilt or unloaded
 	void OnPresent();
 	// the shader hooks (installed at data loaded): a swapped shape's copy is brought up to date just before its

@@ -7,6 +7,7 @@
 #include <ShlObj.h>
 #include "SoftBodyPhysics/Config.h"
 #include "SoftBodyPhysics/SoftBody.h"
+#include "SoftBodyPhysics/Xpbd.h"
 #include "Utils/DebugSection.h"
 #include "Utils/UI.h"
 
@@ -14,6 +15,10 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	SoftBodyPhysics::Settings,
 	Enabled,
 	Contact,
+	Solver,
+	Travel,
+	Firmness,
+	Grip,
 	MaxBodies,
 	Range,
 	BreastWeight,
@@ -136,6 +141,10 @@ void SoftBodyPhysics::Apply()
 {
 	const auto finite = [](float a_value, float a_fallback) { return std::isfinite(a_value) ? a_value : a_fallback; };
 	settings.MaxBodies = std::clamp(settings.MaxBodies, 1, 8);
+	settings.Solver = std::clamp(settings.Solver, 0, 1);
+	settings.Travel = std::clamp(finite(settings.Travel, 8.0f), 2.0f, 20.0f);
+	settings.Firmness = std::clamp(finite(settings.Firmness, 15.0f), 0.0f, 60.0f);
+	settings.Grip = std::clamp(finite(settings.Grip, 0.1f), 0.0f, 1.0f);
 	settings.Range = std::clamp(finite(settings.Range, 1500.0f), 300.0f, 5000.0f);
 	settings.BreastWeight = std::clamp(finite(settings.BreastWeight, 1.0f), 0.25f, 4.0f);
 	settings.BreastDamping = std::clamp(finite(settings.BreastDamping, 1.4f), 0.25f, 4.0f);
@@ -151,6 +160,10 @@ void SoftBodyPhysics::Apply()
 	config.nearby = settings.Enabled && !standalone;
 	config.contact = config.contactModes = settings.Contact;
 	config.maxBodies = static_cast<float>(settings.MaxBodies);
+	config.xpbd = settings.Solver == 1;
+	config.travel = settings.Travel * 0.01f;
+	config.firmness = settings.Firmness;
+	config.grip = settings.Grip;
 	config.range = settings.Range;
 	config.breastWeight = settings.BreastWeight;
 	config.breastDamping = settings.BreastDamping;
@@ -208,6 +221,7 @@ void SoftBodyPhysics::GameReset()
 void SoftBodyPhysics::Reset()
 {
 	if (installed) {
+		SOMBody::Xpbd::NewFrame();
 		SoftBody::OnPresent();
 		SOMBody::Perf::EndFrame();
 	}
@@ -269,6 +283,26 @@ void SoftBodyPhysics::DrawSettings()
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("contact_tooltip"), "Hands, limbs and nearby actors push and dent the soft parts. Unfinished: it can jitter where something rests against the body."));
 		}
+		const char* solvers[] = { T(TKEY("solver_modal"), "Modal"), T(TKEY("solver_xpbd"), "XPBD") };
+		changed |= ImGui::Combo(T(TKEY("solver"), "Solver"), &settings.Solver, solvers, IM_ARRAYSIZE(solvers));
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("solver_tooltip"), "Modal moves each soft part by its lowest natural modes, solved once per body shape. XPBD solves the flesh's tetrahedra directly every frame, in small substeps: more GPU time, and contact is part of the solve. Switch between them to compare on the same body."));
+		}
+		{
+			auto xpbdOnly = Util::DisableGuard(settings.Solver != 1);
+			changed |= ImGui::SliderFloat(T(TKEY("travel"), "Travel"), &settings.Travel, 2.0f, 20.0f, "%.0f cm", ImGuiSliderFlags_AlwaysClamp);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("travel_tooltip"), "XPBD only: how far the flesh can swing from its pose. It moves freely up to half of this, then ever more stiffly; flesh near the bone moves a third as far."));
+			}
+			changed |= ImGui::SliderFloat(T(TKEY("firmness"), "Firmness"), &settings.Firmness, 0.0f, 60.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("firmness_tooltip"), "XPBD only: how much each part keeps its own shape as a whole. Higher: a hand pushes the whole breast or cheek aside, and it jiggles less; lower: it dents and ripples more. 0 turns it off."));
+			}
+			changed |= ImGui::SliderFloat(T(TKEY("grip"), "Grip"), &settings.Grip, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("grip_tooltip"), "XPBD only: how much the flesh is carried along by a hand sliding over it. 0 slides freely; higher drags the skin with the hand."));
+			}
+		}
 	}
 	if (changed)
 		Apply();
@@ -284,6 +318,24 @@ void SoftBodyPhysics::DrawDebugSection()
 		return;
 	}
 	ImGui::Text(T(TKEY("debug_bodies"), "Bodies held: %d"), SoftBody::BodyCount());
+	{
+		const auto sp = SoftBody::LastSpringStats();
+		ImGui::Text(T(TKEY("debug_springs"), "Bone springs: %d shapes uploaded, %d with XPBD picked, %d with XPBD running; %d bones sprung"), sp.uploads, sp.wanted, sp.ran, sp.bones);
+		ImGui::Text(T(TKEY("debug_springs_move"), "  largest offset now %.2f, peak %.2f (units); fastest sprung bone %.0f units/s"), sp.offset, sp.peak, sp.boneSpeed);
+	}
+	if (const auto xs = SOMBody::Xpbd::LastStats(); xs.shaderFailed) {
+		ImGui::Text("%s", T(TKEY("debug_xpbd_failed"), "XPBD shaders failed to compile: the modal solver is used."));
+	} else if (xs.bodies > 0) {
+		ImGui::Text(T(TKEY("debug_xpbd"), "XPBD: %u shapes, %u coarse points, %u tetrahedra, %u colours, %u substeps"), xs.bodies, xs.coarsePoints, xs.tets, xs.colours, xs.substeps);
+	}
+	{
+		auto& dc = SOMBody::Config::Get();
+		ImGui::Checkbox(T(TKEY("debug_cores"), "XPBD: deep press pushes breast springs"), &dc.dbgCores);
+		ImGui::SliderFloat(T(TKEY("debug_substeps"), "XPBD: substeps per second"), &dc.dbgSubstepRate, 120.0f, 960.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderFloat(T(TKEY("debug_lattice"), "XPBD: lattice points per part (not breasts)"), &dc.dbgLattice, 200.0f, 1400.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderFloat(T(TKEY("debug_lattice_breast"), "XPBD: lattice points per breast"), &dc.dbgLatticeBreast, 200.0f, 1400.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+		if (Util::Button(T(TKEY("debug_rebuild"), "Rebuild bodies (applies lattice points)"))) SoftBody::Forget();
+	}
 	{
 		using Zone = SOMBody::Perf::Zone;
 		const float total = SOMBody::Perf::FrameMs(Zone::SoftDraw), capsules = SOMBody::Perf::FrameMs(Zone::Capsules), bones = SOMBody::Perf::FrameMs(Zone::Bones);

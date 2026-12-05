@@ -11,6 +11,7 @@
 #include "Modal.h"
 #include "Config.h"
 #include "Perf.h"
+#include "Xpbd.h"
 
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -113,8 +114,9 @@ namespace SoftBody
 		// the shapes drawn from our copy (the body and its vagina): each partition's buffer slot, the game's buffer,
 		// and ours, with the bones its vertices are skinned to
 		// SOMBody (taken as "3BA": one shape, its genitals and canal in it, on 3BA's bones), or a body that's its skin. 3BA's separate
-		// genital shapes (3BA_Vagina, 3BA_Anus) are left alone: drawn as the game draws them, no soft body run on them
-		constexpr const char* kShapes[] = { "3BA", "HIMBO - Body HP" };
+		// genital shapes (3BA_Vagina, 3BA_Anus) are drawn from our copy too, riding the body's cage (ShareCage): the opening (openOf) moves their skin by
+		// the same rule as the body's, a function of where a vertex is, so the three shapes stay joined along their seams
+		constexpr const char* kShapes[] = { "3BA", "HIMBO - Body HP", "3BA_Vagina", "3BA_Anus" };
 
 		struct Shape
 		{
@@ -199,6 +201,14 @@ namespace SoftBody
 			ID3D11ShaderResourceView*  modalQView{ nullptr };
 			std::vector<Modal::Part>   modal;
 			std::vector<Modal::State>  modalState;
+			std::vector<std::string>   partName;  // per cage part: its name
+			SOMBody::Xpbd::Body        xpbd;      // the XPBD solver's state (Xpbd.h), used when the setting picks it
+			bool                       xpbdWas{ false };  // it ran last frame (a switch starts it from rest)
+			// the bone springs (XPBD only: the modes carry the swing otherwise), per palette bone: its flesh's offset from the bone and speed,
+			// the bone as last seen and its speed then, and the offset with its parents' (what its matrix is moved by)
+			struct Jig { RE::NiPoint3 off, vel, last, lastV, tot; bool on{ false }; };
+			mutable std::vector<Jig>   jig;
+			mutable RE::NiPoint3       swingL, swingR;  // where the springs have each breast's bulk: the solver tests contact there
 			struct ModalFrame
 			{
 				bool         fresh{ true };
@@ -363,17 +373,83 @@ namespace SoftBody
 			// The thighs (no cage, no modes: a limb is simple enough without). A vertex's share of each thigh's bones is how much of
 			// it is thigh; the actor's own calves and feet are the first capsules of the list and press only that (gSelf: a calf's
 			// capsule would push the calf's own skin out of itself), and each thigh's flesh lags its bone by a spring's offset
-			"static float gSelf = 1; static float gThighL = 0; static float gThighR = 0;\n"
+			"static float gSelf = 1; static float gThighL = 0; static float gThighR = 0; static float3 gJig = 0;\n"
 			"uint selfN() { return (nc.w >> 21) & 7; }\n"
 			// The actor's own arms come next in the list, and press only what is breast (a vertex's or cage point's share of the
 			// breasts' bones, gArmW: set by skin() each time). Pressing everything, an upper arm pushed the armpit and the chest's
 			// side out of itself, and the forearms at the hips held the belly and butt in a bulge
 			"static float gArmW = 0;\n"
+			// The genitals keep the shape their own bones give them: the butt's and the belly's cages reach the skin round them,
+			// and that flesh sagging under a raised leg pressed the lips shut. A vertex's share of the genitals' bones (gGen, set by
+			// skin()) takes it out of the flesh's motion; only the opening moves it
+			"static float gGen = 0;\n"
+			"float genW(uint v) { float g = gGen; if (nc.w & 0x80000000) { float cw = cagePts[v].w; g = max(g, saturate(cw >= 1 ? cw - 1 : -cw)); } return g; } float genKeep(uint v) { return 1 - smoothstep(0.0, 0.6, genW(v)); }\n"
+			// The opening (see Opening in Update, which fits it to a shaft each frame). Rows of the parts' table past the cage's
+			// parts carry it, in world space: 18 the mouth's middle and the ring's radius (0: nothing in), 19 the way across the
+			// slit (as long as the actor's scale) and how far the shaft's middle is from the mouth's that way, 20 the way along it (toward the hood) and the
+			// shaft's tip's depth, 21 the way in (the shaft's own way) and how far the skin is carried along the shaft, 22 the hood and the
+			// shaft's middle along the slit.
+			//  - At the skin the lips part sideways and nothing else: each point is held at least as far from the slit's line as
+			//    the opening is wide there (the shaft's circle at the mouth, a line from its width to nothing at the hood in front
+			//    of it: the teardrop). A lip never crosses the line, the outer lips barely move until the shaft is wider than the
+			//    gap between them, and the skin on the line itself (the floor between the lips, the fourchette) goes to the ring's
+			//    nearest edge. Moving every point straight out from the mouth's middle instead sent the two lips' front ends to
+			//    the same place on the ring, a bridge of skin across it.
+			//    Behind the mouth there is no slit to part: the lips meet at the fourchette, and that skin goes straight out from
+			//    the ring's middle, keeping its area (the perineum shifts back a little). Parted sideways like the front, the
+			//    opening came to a point at the back and its edge tore into a zigzag.
+			//    (Tried and dropped: the map that opens a cut to a circle, z -> (z + sqrt(z^2 - a^2)) / 2. 3BA's lips touch on the
+			//    middle line, so which side of the cut a vertex there is on cannot be told from where it is, and the skin ahead of
+			//    the ring was crushed into a narrow band: spikes in the canal, a crumpled hood.)
+			//  - "Out" is no further than it has to be: 3BA's mouth is an oval some three units long and one wide at rest and its
+			//    canal a tube a unit in radius, so most of the shaft's room is there already. A point r from the middle goes to
+			//    (r^6 + R^6)^(1/6): onto the shaft if it was inside it, hardly moved if it was clear of it. Keeping the skin's
+			//    area instead (sqrt(r^2 + R^2)) opened the mouth half a unit past the shaft at each end and left the canal loose.
+			//  - All of that is worked out round the mesh's own mouth, and then carried over to where the shaft is, less with
+			//    distance. Worked out round the shaft instead, a shaft a little behind the mouth threw the skin between the two
+			//    forward over the ring, and one a little to the side put the slit's line through a lip and folded it in.
+			//  - In the canal each point goes straight out from the canal's own middle, keeping the wall's area, as far up as the
+			//    shaft's tip (the shaft's capsules pressing each wall vertex out its own nearest way tore the walls up).
+			//  - The hood is drawn down a little as the lips are, and fans out to the sides; the skin on the shaft is carried along it, most at the back.
+			// Only near the mouth: the canal further in is kept off the shaft by the shaft's own capsules
+			"float3 openAt(float2 z, float h, float3 w) {\n"
+			"	float Re = swayR[18].w;\n"
+			"	float3 O = swayR[18].xyz, X = swayR[19].xyz, L = swayR[20].xyz, N = swayR[21].xyz; float tip = swayR[20].w, sc = max(length(X), 1e-4); X /= sc; float2 ctr = float2(swayR[22].w, swayR[19].w);\n"
+			"	float rho = length(z), fr_ = max(3 * sc, 2 * Re);\n"
+			"	if (rho > 2 * fr_ || h > tip + 2 * sc || h < -4 * sc) return 0;\n"
+			"	float fade = (1 - smoothstep(1.5 * sc, 4.0 * sc, -h)) * (1 - smoothstep(fr_, 2 * fr_, rho));\n"
+			"	float Rh = Re * (1 - smoothstep(tip, tip + 0.6 * Re, max(h, 0)));\n"
+			"	float2 qd = rho > 1e-4 ? z * (pow(pow(rho, 6) + pow(Rh, 6), 1.0 / 6) / rho) : float2(Rh, 0);\n"
+			"	float bC = dot(swayR[22].xyz - O, L); float2 p = z;\n"
+			"	float W = sqrt(max(Re * Re - p.x * p.x, 0));\n"
+			"	if (p.x > 0 && bC > 0.5 * sc) W = max(W, 0.85 * Re * saturate((bC - z.x) / bC) * smoothstep(0, 0.7 * Re, p.x));\n"
+			"	float e = 0.04 * sc, w4 = W * W; w4 *= w4; float a4 = p.y * p.y; a4 *= a4;\n"
+			"	float2 ps = float2(p.x, p.y * sqrt(sqrt(1 + w4 / (a4 + e * e * e * e)))); float lp = length(ps);\n"
+			"	{ float l0 = length(p); float2 pr = l0 > 1e-4 ? p * (pow(pow(l0, 6) + pow(Re, 6), 1.0 / 6) / l0) : float2(-Re, 0); ps = lerp(pr, ps, smoothstep(-0.5 * Re, 0.5 * Re, p.x)); lp = length(ps); }\n"
+			"	if (lp < Re) ps = lp > 1e-4 ? ps * (Re / lp) : float2(Re, 0);\n"
+			"	float sIn = smoothstep(0, 1.2 * sc, h); float2 pq = lerp(ps, qd, sIn), q = pq + ctr * ((1 - sIn) * exp(-max(length(ps) - Re, 0) / max(2 * sc, 2.5 * length(ctr))));\n"
+			"	float lq = length(pq), out_ = max(lq - Rh, 0); float2 dir = lq > 1e-4 ? pq / lq : float2(1, 0);\n"
+			"	float3 d = L * (q.x - z.x) + X * (q.y - z.y);\n"
+			"	float3 hd = w - swayR[22].xyz; d -= L * (0.12 * Re * exp(-dot(hd, hd) / (0.8 * 0.8 * sc * sc)));\n"
+			"	d += X * (0.1 * Re * (1 - sIn) * z.y / sqrt(z.y * z.y + 0.49 * sc * sc) * exp(-dot(hd, hd) / (1.2 * 1.2 * sc * sc)));\n"
+			"	float o1 = out_ / (1.2 * sc); d += N * (swayR[21].w * exp(-o1 * o1) * lerp(1.6, 0.5, saturate(0.5 + 0.5 * dir.x)));\n"
+			"	return d * fade;\n"
+			"}\n"
+			// a vertex of the body's: where it is against the mouth now
+			"float3 openW(float3 w, bool skinOnly) { if (swayR[18].w <= 1e-3) return 0; float3 X = swayR[19].xyz, r = w - swayR[18].xyz; X /= max(length(X), 1e-4); float h = dot(r, swayR[21].xyz); if (skinOnly) h = min(h, 0); return openAt(float2(dot(r, swayR[20].xyz), dot(r, X)), h, w); }\n"
+			"float3 openOf(float3 w) { return openW(w, !(nc.w & 0x80000000)); }\n"
+			// a vertex of the vagina's own shape: where it lies round the canal's own middle line, measured off the mesh at rest
+			// (see ShareCage). The canal bends and lies off the straight way in, so going by where a wall vertex is now put both
+			// walls on one side of the middle further up and they crossed; by its own place round the canal each parts its own way
+			"float3 openV(uint v, float3 w) { if (swayR[18].w <= 1e-3) return 0; if (nc.w & 0x80000000) { float4 c = cagePts[v]; if (c.w >= 1) { float sc = length(swayR[19].xyz); float3 a = openAt(c.xy * sc, c.z * sc, w); if (c.w < 1.999) a = lerp(openW(w, true), a, smoothstep(0, 1, c.w - 1)); return a; } } return openOf(w); }\n"
+			// Round the mouth the skin is the opening's to move: a shaft's capsules pressed the body's skin there in along the part's own way
+			// (up into the body, under the shaft) before the opening could part it. How much of a point is the opening's
+			"float openZone(float3 x) { float Re = swayR[18].w; if (Re <= 1e-3) return 0; float3 N = swayR[21].xyz, r = x - swayR[18].xyz; float sc = max(length(swayR[19].xyz), 1e-4), h = dot(r, N), rho = length(r - N * h), fr_ = max(3 * sc, 2 * Re); return (1 - smoothstep(0.75 * fr_, 1.5 * fr_, rho)) * (1 - smoothstep(1.5 * sc, 4.0 * sc, -h)); }\n"
 			"uint armN() { return (uint)sway[13].x; }\n"
 			"float selfW(uint c) { uint ln = selfN(); return c < ln ? gSelf : c < ln + armN() ? gArmW : 1; }\n"
 			"void skin(uint4 i, float4 w, out float4 r0, out float4 r1, out float4 r2, out float arm) {\n"
-			"	r0 = 0; r1 = 0; r2 = 0; arm = 0; float dqsW = 0; gThighL = 0; gThighR = 0; gArmW = 0;\n"
-			"	[unroll] for (uint k = 0; k < 4; ++k) { r0 += w[k] * bones[i[k]]; r1 += w[k] * bones[i[k] + 1]; r2 += w[k] * bones[i[k] + 2]; { float f = bones[i[k] + 3].x, br = floor(f * 0.5); arm += w[k] * (f - 2 * br); gArmW += w[k] * br; } dqsW += w[k] * bones[i[k] + 3].y; gThighL += w[k] * bones[i[k] + 3].z; gThighR += w[k] * bones[i[k] + 3].w; }\n"
+			"	r0 = 0; r1 = 0; r2 = 0; arm = 0; float dqsW = 0; gThighL = 0; gThighR = 0; gArmW = 0; gGen = 0; gJig = 0; uint nb_, sb_; bones.GetDimensions(nb_, sb_); nb_ = nb_ / 5 * 4;\n"
+			"	[unroll] for (uint k = 0; k < 4; ++k) { r0 += w[k] * bones[i[k]]; r1 += w[k] * bones[i[k] + 1]; r2 += w[k] * bones[i[k] + 2]; { float f = bones[i[k] + 3].x, gn = floor(f * 0.25); f -= 4 * gn; float br = floor(f * 0.5); arm += w[k] * (f - 2 * br); gArmW += w[k] * br; gGen += w[k] * gn; } dqsW += w[k] * bones[i[k] + 3].y; gThighL += w[k] * bones[i[k] + 3].z; gThighR += w[k] * bones[i[k] + 3].w; gJig += w[k] * bones[nb_ + i[k] / 4].xyz; }\n"
 			"	float3x4 dm; if (saturate(dqsW) > 0 && dqs(i, w, dm)) { float a = saturate(dqsW); r0 = lerp(r0, dm[0], a); r1 = lerp(r1, dm[1], a); r2 = lerp(r2, dm[2], a); }\n"
 			"}\n"
 			// milestone 3: the cage points skinned to the world each frame (the solver will start from here)
@@ -396,7 +472,23 @@ namespace SoftBody
 			"	float edge = saturate((r + k - side) / (2 * k)); edge = edge * edge * (3 - 2 * edge);\n"
 			"	return -gN * min(amt, 2.0) * fade * edge * (1 - saturate((h - r - 1) / 2));\n"
 			"}\n"
-			"float3 pushE(float3 x, float e) { float3 d = 0; bool down = dot(gN, gN) > 0.5; [loop] for (uint c = 0; c < nc.x; ++c) { float sw = selfW(c); if (sw <= 0) continue; bool thin = c >= thinAt(), tight = c >= tightAt(); d += sw * (down && thin ? under(x + d, ca[c], cb[c], e, tight) : outOf(x + d, ca[c], cb[c], e, tight)); } return d; }\n"
+			// A shaft that is in the body is under the skin, whatever the animation does with its tip: the skin over it only ever goes
+			// outward, to the shaft's outer side (a bulge), and skin the tip has gone through is brought out over it. Pressed in like a
+			// finger's, the belly's skin ended up behind a tip that stuck out of it, as a pit
+			"float3 over(float3 x, float4 a, float4 b, float e, float reach) {\n"
+			"	float3 ab = b.xyz - a.xyz; float t = saturate(dot(x - a.xyz, ab) / max(dot(ab, ab), 1e-6));\n"
+			"	float3 v = x - (a.xyz + ab * t); float h = dot(v, gN), side = length(v - h * gN), r = lerp(abs(a.w), abs(b.w), t) + e, k = max(0.35 * r, 1.2);\n"
+			"	if (side >= r + k) return 0;\n"
+			"	float need = sqrt(max(r * r - side * side, 0)) - h; if (need <= 0) return 0;\n"
+			"	float edge = saturate((r + k - side) / (2 * k)); edge = edge * edge * (3 - 2 * edge);\n"
+			"	return gN * (need * edge * (1 - saturate((-h - reach) / (0.5 * reach + 1.5))));\n"
+			"}\n"
+			"float offAxis(float3 x) { float Re = swayR[18].w; if (Re <= 1e-3) return 0; float3 O = swayR[18].xyz, N = swayR[21].xyz; float Rr = max(Re, 0.5 * length(swayR[19].xyz)), bd = 1e9, f = 0;\n"
+			"	[loop] for (uint c = tightAt(); c < nc.x; ++c) { if (selfW(c) <= 0) continue; float3 ab = cb[c].xyz - ca[c].xyz; float3 q = ca[c].xyz + ab * saturate(dot(x - ca[c].xyz, ab) / max(dot(ab, ab), 1e-6)); float dq = length(x - q); if (dq >= bd) continue; bd = dq; float hq = dot(q - O, N); f = hq > 0 ? smoothstep(Rr, 2.5 * Rr, length(q - O - N * hq) - 0.35 * hq) : 0; } return f; }\n"
+			"float3 overAll(float3 x, float3 o, float e, float zone) { float fw = smoothstep(-0.3, 0.2, dot(o, swayR[20].xyz)); if (fw <= 0) return 0; float3 keep = gN, d = 0; gN = o; float oz = 1 - openZone(x) * zone; [loop] for (uint c = tightAt(); c < nc.x; ++c) { float sw = selfW(c) * oz; if (sw <= 0 || max(dot(ca[c].xyz - swayR[18].xyz, swayR[21].xyz), dot(cb[c].xyz - swayR[18].xyz, swayR[21].xyz)) <= 0) continue; d += sw * over(x + d, ca[c], cb[c], e, 6); } gN = keep; return d * fw; }\n"
+			"float3 pushE(float3 x, float e) { float3 d = 0; bool down = dot(gN, gN) > 0.5; float oz = tightAt() < nc.x ? 1 - openZone(x) : 1; [loop] for (uint c = 0; c < nc.x; ++c) { float sw = selfW(c); bool thin = c >= thinAt(), tight = c >= tightAt(); if (tight) sw *= oz; if (sw <= 0) continue; if (tight && swayR[18].w > 1e-3 && max(dot(ca[c].xyz - swayR[18].xyz, swayR[21].xyz), dot(cb[c].xyz - swayR[18].xyz, swayR[21].xyz)) > 0) { if (down) d += sw * over(x + d, ca[c], cb[c], e, 1);\n"
+			"		else { float3 ax = x + d - swayR[18].xyz, o = ax - swayR[21].xyz * clamp(dot(ax, swayR[21].xyz), 0, max(swayR[20].w, 1e-3)); float lo = length(o); if (lo > 1e-3) { o /= lo; float fw = smoothstep(-0.3, 0.2, dot(o, swayR[20].xyz)); if (fw > 0) { float3 p = outOf(x + d, ca[c], cb[c], e, true); d += sw * (p - o * (fw * min(dot(p, o), 0))); } else d += sw * outOf(x + d, ca[c], cb[c], e, true); } else d += sw * outOf(x + d, ca[c], cb[c], e, true); } }\n"
+			"	else d += sw * (down && thin ? under(x + d, ca[c], cb[c], e, tight) : outOf(x + d, ca[c], cb[c], e, tight)); } return d; }\n"
 			"float3 push(float3 x) { return pushE(x, 0); }\n"
 			"float3 pushN(float3 x, float e) { float3 d = 0; bool down = dot(gN, gN) > 0.5; uint n = min(nc.x, tightAt()); [loop] for (uint c = 0; c < n; ++c) { float sw = selfW(c); if (sw <= 0) continue; bool thin = c >= thinAt(); d += sw * (down && thin ? under(x + d, ca[c], cb[c], e, false) : outOf(x + d, ca[c], cb[c], e, false)); } return d; }\n"  // the hands' only: not the shafts
 			// the push blurred over a small neighbourhood: a coarse mesh's vertices just inside a capsule no longer jump out while
@@ -499,9 +591,12 @@ namespace SoftBody
 			"	float2 si = shaftIn(k0, ke); if (si.y <= 0) continue; uint4 G = cageGrid[(uint)si.x]; if (G.y < 2) continue; float3 e0 = lumenP(G.x), e1 = lumenP(G.x + G.y - 1); bool fwd = distance(e0, ca[k0].xyz) < distance(e1, ca[k0].xyz); float3 eD = fwd ? e1 : e0, eP = fwd ? lumenP(G.x + G.y - 2) : lumenP(G.x + 1); float3 dD = eD - eP; float lD = length(dD); if (lD < 1e-4) continue;\n"
 			"	float gate = smoothstep(0.5, 2.5, dot(q - eD, dD / lD)) * si.y * smoothstep(R + 1.5, R + 3.5, l) * (1 - smoothstep(R + 6, R + 12, l)); g += dv / l * (min(sqrt(l * l + R * R) - l, 2.5) * gate); } return g; }\n"
 			"float3 tentTo(float3 x, float3 rest) { if (nc.w & 2048) return 0; float3 g = tentOf(rest); float lg = length(g); if (lg < 1e-4) return 0; float3 nn = g / lg; float need = dot(rest + g - x, nn); return need > 0 ? nn * need : 0; }\n"
-			"float3 handsC(float3 x, float depth, float3 anchor) { if (depth > 0.85) return 0; float3 d = 0; [loop] for (uint c = 0; c < min(nc.x, tightAt()); ++c) d += outOf(x + d, ca[c], cb[c], 1.0, false); d += expandTo(x + d, anchor, 1.0); return d + tentTo(x + d, anchor); }\n"
+			"float3 handsC(float3 x, float depth, float3 anchor) { if (depth > 0.85) return 0; float3 d = 0; [loop] for (uint c = 0; c < min(nc.x, tightAt()); ++c) d += outOf(x + d, ca[c], cb[c], 1.0, false); float3 g = expandTo(x + d, anchor, 1.0); g += tentTo(x + d + g, anchor);\n"
+			"	if (swayR[18].w > 1e-3) { float3 cO = swayR[18].xyz, cN = swayR[21].xyz; float sc = max(length(swayR[19].xyz), 1e-4), hN = dot(anchor - cO, cN), offA = offAxis(anchor), far_ = max(smoothstep(2 * sc, 4 * sc, hN), offA);\n"
+			"		if (far_ > 0) { float3 o = anchor - (cO + cN * hN); float lo = length(o); if (lo > 1e-3) { o /= lo; float3 go = o * max(dot(g, o), 0); go += overAll(x + d + go, o, 1.0, 1 - offA); g = lerp(g, go, far_); } } }\n"
+			"	return d + g; }\n"
 			// a contact keeps flesh on the body side of the hand: a push away from the part's base means the point has been passed (a finger is thinner than a cell), and pushing it on would flip it over the top of the hand; it goes back through instead
-			"float3 sided(float3 x, float depth, float3 anchor, uint i) { if (depth > 0.85 || (nc.w & 8)) return 0; uint bp = cageParts[cagePtPart[i]].w; if (canal(bp)) return handsC(x, depth, anchor); float3 n = anchor - cageState[bp * 4 + 2].xyz; float ln = length(n); if (ln < 1e-3) return hands(x, depth); n /= ln; if (!(nc.w & 64)) { gN = n; float3 pd = pushE(x, 1.0); gN = 0; return pd + tentTo(x + pd, anchor); } float3 d = 0; [loop] for (uint c = 0; c < nc.x; ++c) { float3 p = outOf(x + d, ca[c], cb[c], 1.0, c >= tightAt()); float out_ = dot(p, n); d += out_ > 0 && c >= thinAt() ? p - 2 * out_ * n : p; } return d; }\n"
+			"float3 sided(float3 x, float depth, float3 anchor, uint i) { if (depth > 0.85 || (nc.w & 8)) return 0; uint bp = cageParts[cagePtPart[i]].w; if (canal(bp)) return handsC(x, depth, anchor); float3 n = anchor - cageState[bp * 4 + 2].xyz; float ln = length(n); if (ln < 1e-3) return hands(x, depth); n /= ln; if (!(nc.w & 64)) { gN = n; float3 pd = pushE(x, 1.0); gN = 0; return pd + tentTo(x + pd, anchor); } float3 d = 0; float oz = tightAt() < nc.x ? 1 - openZone(x) : 1; [loop] for (uint c = 0; c < nc.x; ++c) { float3 p = outOf(x + d, ca[c], cb[c], 1.0, c >= tightAt()); if (c >= tightAt()) p *= oz; float out_ = dot(p, n); d += out_ > 0 && c >= thinAt() && !(c >= tightAt() && swayR[18].w > 1e-3 && max(dot(ca[c].xyz - swayR[18].xyz, swayR[21].xyz), dot(cb[c].xyz - swayR[18].xyz, swayR[21].xyz)) > 0) ? p - 2 * out_ * n : p; } return d; }\n"
 			"float3 swayOf(uint i, float depth, float3 x) { uint s = cagePtPart[i]; if (s >= 16) return 0; float w = saturate(1 - depth / 0.85); w = w * w * (3 - 2 * w); float4 a = swayR[s * 3], b = swayR[s * 3 + 1], c = swayR[s * 3 + 2]; float3 r = x - float3(a.w, b.w, c.w); return (sway[s].xyz + float3(dot(a.xyz, r), dot(b.xyz, r), dot(c.xyz, r)) - r) * w; }\n"
 			"StructuredBuffer<uint> cageNbr : register(t6);\n"  // 20 per point, ~0 padded
 			"[numthreads(64, 1, 1)]\n"
@@ -602,6 +697,7 @@ namespace SoftBody
 			// contacts have had their say and given back as a swelling of the flesh the hands aren't on, most of it near the press. It is added
 			// to what's drawn only (as the swing is): the solver never sees it, so the springs can't fight it and it can't feed itself.
 			// How much a unit of swelling gives back is measured too (each tetrahedron's growth along it), so wall, hands and shape all count
+			"StructuredBuffer<float4> modalQ : register(t15);\n"
 			"uint belly() { uint n, st; cageParts.GetDimensions(n, st); [loop] for (uint k = 0; k < n; ++k) if (canal(cageParts[k].w)) return cageParts[k].w & 0xFFFF; return 0xFFFF; }\n"
 			"float gapOf(float3 x) { float g = 1e9; [loop] for (uint c = 0; c < nc.x; ++c) { float3 ab = cb[c].xyz - ca[c].xyz; float t = saturate(dot(x - ca[c].xyz, ab) / max(dot(ab, ab), 1e-6)); g = min(g, length(x - ca[c].xyz - ab * t) - lerp(abs(ca[c].w), abs(cb[c].w), t)); } return g; }\n"
 			"[numthreads(64, 1, 1)]\n"
@@ -633,6 +729,17 @@ namespace SoftBody
 			"	float want = (nc.w & 512) || canal(cageParts[id.x].w) ? 0 : clamp(lost / max(grow, 1), -0.1, 0.8);\n"  // a canal's tissue doesn't swell: the vulva would grow round the shaft
 			"	cageGas[id.x * 4 + 1] = asint(was + (want - was) * (1 - exp(-misc.w / 0.04)));\n"
 			"	cageGas[id.x * 4] = 0; cageGas[id.x * 4 + 2] = 0;\n"
+			"	if (id.x < 16 && modalQ[id.x * 10 + 9].x > 0.5) { uint gb = n * 4 + id.x * 16, xb = n * 8 + id.x * 8; const float kDent = 1.0, kGive = 4.0;\n"
+			"		float3 S = float3(asfloat(cageGas[gb]), asfloat(cageGas[gb + 1]), asfloat(cageGas[gb + 2])), V = float3(asfloat(cageGas[gb + 3]), asfloat(cageGas[gb + 4]), asfloat(cageGas[gb + 5])), C = float3(asfloat(cageGas[gb + 6]), asfloat(cageGas[gb + 7]), asfloat(cageGas[gb + 8]));\n"
+			"		int hits = cageSums[id.x * 8 + 7]; float3 T = 0; float dt = clamp(misc.w, 1e-4, 0.05);\n"
+			"		if (hits > 0) { float3 mp = float3(cageSums[id.x * 8 + 4], cageSums[id.x * 8 + 5], cageSums[id.x * 8 + 6]) / float(hits); float lm = length(mp); if (lm > kDent) T = mp * (min(lm - kDent, kGive) / lm);\n"
+			"			float3 rc = float3(cageSums[xb], cageSums[xb + 1], cageSums[xb + 2]) * 4.0 / float(hits); int held = cageSums[xb + 7]; if (held > 0) rc -= float3(cageSums[xb + 4], cageSums[xb + 5], cageSums[xb + 6]) / (16.0 * held);\n"
+			"			C = dot(C, C) < 1e-6 ? rc : lerp(C, rc, 1 - exp(-dt / 0.15)); }\n"
+			"		float3 Tf = float3(asfloat(cageGas[gb + 9]), asfloat(cageGas[gb + 10]), asfloat(cageGas[gb + 11])); Tf = lerp(Tf, T, 1 - exp(-dt / 0.05)); if (any(isnan(Tf))) Tf = 0; T = Tf;\n"
+			"		const float w0 = 6.2832 * 3.5, zeta = 1.0; float h = dt / 4; [unroll] for (uint k2 = 0; k2 < 4; ++k2) { V += (w0 * w0 * (T - S) - 2 * zeta * w0 * V) * h; S += V * h; }\n"
+			"		if (hits <= 0 && dot(S, S) < 1e-6 && dot(V, V) < 1e-4 && dot(Tf, Tf) < 1e-6) { S = 0; V = 0; C = 0; Tf = 0; }\n"
+			"		if (any(isnan(S)) || any(isnan(V)) || any(isnan(C)) || dot(S, S) > 100) { S = 0; V = 0; C = 0; }\n"
+			"		cageGas[gb] = asint(S.x); cageGas[gb + 1] = asint(S.y); cageGas[gb + 2] = asint(S.z); cageGas[gb + 3] = asint(V.x); cageGas[gb + 4] = asint(V.y); cageGas[gb + 5] = asint(V.z); cageGas[gb + 6] = asint(C.x); cageGas[gb + 7] = asint(C.y); cageGas[gb + 8] = asint(C.z); cageGas[gb + 9] = asint(Tf.x); cageGas[gb + 10] = asint(Tf.y); cageGas[gb + 11] = asint(Tf.z); }\n"
 			"}\n"
 			"[numthreads(64, 1, 1)]\n"
 			"void pPt(uint3 id : SV_DispatchThreadID) {\n"
@@ -640,15 +747,25 @@ namespace SoftBody
 			"	uint part = cagePtPart[id.x]; float3 r = cageState[id.x * 4 + 2].xyz - cageState[cageParts[part].x * 4 + 2].xyz;\n"
 			"	InterlockedAdd(cageSums[part * 8 + 1], int(r.x * 16)); InterlockedAdd(cageSums[part * 8 + 2], int(r.y * 16)); InterlockedAdd(cageSums[part * 8 + 3], int(r.z * 16));\n"
 			// what the hands are pushing on this part, on average: the whole part gives way to it (the material alone only spreads a press a few cells)
-			"	float4 me = cageWorld[id.x]; float3 ph = sided(cageState[id.x * 4 + 2].xyz + me.xyz, me.w, cageState[id.x * 4 + 2].xyz, id.x); if (dot(ph, ph) > 1e-8) { InterlockedAdd(cageSums[part * 8 + 4], int(ph.x * 64)); InterlockedAdd(cageSums[part * 8 + 5], int(ph.y * 64)); InterlockedAdd(cageSums[part * 8 + 6], int(ph.z * 64)); InterlockedAdd(cageSums[part * 8 + 7], 1); }\n"
+			"	float4 me = cageWorld[id.x], sc = cageState[id.x * 4 + 3]; float3 ph = sc.w == 7 ? sc.xyz : sided(cageState[id.x * 4 + 2].xyz + me.xyz, me.w, cageState[id.x * 4 + 2].xyz, id.x); float lp = length(ph); if (lp > 1e-3) { InterlockedAdd(cageSums[part * 8 + 4], int(ph.x * lp * 256)); InterlockedAdd(cageSums[part * 8 + 5], int(ph.y * lp * 256)); InterlockedAdd(cageSums[part * 8 + 6], int(ph.z * lp * 256)); InterlockedAdd(cageSums[part * 8 + 7], int(lp * 256) + 1); }\n"
+			"	uint np_, st_; cageParts.GetDimensions(np_, st_); uint xb = np_ * 8 + part * 8;\n"
+			"	if (lp > 1e-3) { InterlockedAdd(cageSums[xb], int(r.x * lp * 64)); InterlockedAdd(cageSums[xb + 1], int(r.y * lp * 64)); InterlockedAdd(cageSums[xb + 2], int(r.z * lp * 64)); }\n"
+			"	if (me.w > 0.85) { InterlockedAdd(cageSums[xb + 4], int(r.x * 16)); InterlockedAdd(cageSums[xb + 5], int(r.y * 16)); InterlockedAdd(cageSums[xb + 6], int(r.z * 16)); InterlockedAdd(cageSums[xb + 7], 1); }\n"
 			"}\n"
 			"[numthreads(64, 1, 1)]\n"
 			"void pApply(uint3 id : SV_DispatchThreadID) {\n"
 			"	if (id.x >= asuint(misc.z)) return;\n"
 			"	float4 o = cageWorld[id.x]; if (o.w > 0.85) return;\n"
 			"	uint part = cagePtPart[id.x]; uint4 pt = cageParts[part];\n"
-			"	int hits = cageSums[part * 8 + 7]; if (hits > 0 && !(nc.w & 2) && (canal(pt.w) || !(nc.w & 128))) { float3 mp = 0.6 * float3(cageSums[part * 8 + 4], cageSums[part * 8 + 5], cageSums[part * 8 + 6]) / (64.0 * hits); float lm = length(mp); if (lm > 0.5) mp *= 0.5 / lm; o.xyz += (1 - o.w) * mp; }\n"
-			"	cageWorld[id.x] = o;\n"
+			"	uint np_, st_; cageParts.GetDimensions(np_, st_);\n"
+			"	if (part < 16 && modalQ[part * 10 + 9].x > 0.5 && !canal(pt.w)) { if (!(nc.w & 2)) { uint gb = np_ * 4 + part * 16, xb = np_ * 8 + part * 8;\n"
+			"		float3 S = float3(asfloat(cageGas[gb]), asfloat(cageGas[gb + 1]), asfloat(cageGas[gb + 2])), C = float3(asfloat(cageGas[gb + 6]), asfloat(cageGas[gb + 7]), asfloat(cageGas[gb + 8]));\n"
+			"		if (dot(S, S) > 1e-6) { float3 ri = cageState[id.x * 4 + 2].xyz - cageState[pt.x * 4 + 2].xyz; int held = cageSums[xb + 7]; if (held > 0) ri -= float3(cageSums[xb + 4], cageSums[xb + 5], cageSums[xb + 6]) / (16.0 * held);\n"
+			"			float lc2 = dot(C, C); float3 d = S;\n"
+			"			if (lc2 > 0.25) { float3 ch = C * rsqrt(lc2), Sax = ch * dot(S, ch), w = cross(C, S - Sax) / lc2; float a = length(w); if (a > 0.7) { w *= 0.7 / a; a = 0.7; }\n"
+			"				if (a > 1e-5) { float3 k = w / a; d = lerp(S, ri * (cos(a) - 1) + cross(k, ri) * sin(a) + k * (dot(k, ri) * (1 - cos(a))) + Sax, smoothstep(0.25, 9.0, lc2)); } }\n"
+			"			float4 sc = cageState[id.x * 4 + 3]; if (sc.w == 7) o.xyz -= sc.xyz; o.xyz += (1 - o.w) * d; } }\n"
+			"		cageWorld[id.x] = o; }\n"
 			"}\n"
 			"[numthreads(64, 1, 1)]\n"
 			"void volA(uint3 id : SV_DispatchThreadID) { if (id.x >= asuint(misc.z)) return; cageState[id.x * 4 + 3] = float4(wide(id.x, 0, 0, volume(id.x, 0)), cageWorld[id.x].w); }\n"
@@ -699,7 +816,6 @@ namespace SoftBody
 			// the soft parts by their modes: the shape is the modes summed plus the static correction, in the part's frame, on
 			// the anchor as skinned (no sway: the modes are the swing), then kept out of the hands as the springs' points are
 			"StructuredBuffer<float4> cageModal : register(t14);\n"
-			"StructuredBuffer<float4> modalQ : register(t15);\n"
 			"[numthreads(64, 1, 1)]\n"
 			"void modal(uint3 id : SV_DispatchThreadID) {\n"
 			"	if (id.x >= asuint(misc.z)) return;\n"
@@ -716,8 +832,8 @@ namespace SoftBody
 			"	float4 g4 = modalQ[s * 10 + 7]; float g5 = modalQ[s * 10 + 8].x;\n"
 			"	u += cageModal[b + 19].xyz * g4.x + cageModal[b + 20].xyz * g4.y + cageModal[b + 21].xyz * g4.z + cageModal[b + 22].xyz * g4.w + cageModal[b + 23].xyz * g5;\n"
 			"	float3 o = float3(dot(R0.xyz, u), dot(R1.xyz, u), dot(R2.xyz, u));\n"
-			"	o += sided(anchor + o, depth, anchor, id.x);\n"
-			"	cageState[id.x * 4] = float4(o, 1); cageState[id.x * 4 + 1] = 0; cageState[id.x * 4 + 2] = float4(anchor, 0);\n"
+			"	float3 dn = sided(anchor + o, depth, anchor, id.x); o += dn;\n"
+			"	cageState[id.x * 4] = float4(o, 1); cageState[id.x * 4 + 1] = 0; cageState[id.x * 4 + 2] = float4(anchor, 0); cageState[id.x * 4 + 3] = float4(dn, 7);\n"
 			"	cageWorld[id.x] = float4(o, depth);\n"
 			"}\n"
 			"[numthreads(64, 1, 1)]\n"
@@ -750,7 +866,7 @@ namespace SoftBody
 			"	uint ix = src.Load(o + skinAt + 8);\n"
 			"	uint4 i = (uint4(ix & 255, (ix >> 8) & 255, (ix >> 16) & 255, ix >> 24) + vbase[id.x]) * 4;\n"
 			"	float4 r0, r1, r2; float arm;\n"
-			"	skin(i, w, r0, r1, r2, arm);\n"
+			"	skin(i, w, r0, r1, r2, arm); float3 jig = gJig;\n"
 			"	gSelf = saturate(gThighL + gThighR);\n"
 			"	if (mode == 2 && arm > 0.05) return;\n"  // the arm the hand is on (the forearm into the wrist): pushing it opened the seam to the hand mesh
 
@@ -758,12 +874,13 @@ namespace SoftBody
 			"	float3 d;\n"
 			"	if (mode == 4) {\n"  // where the skinned cage puts it, against where its own skinning does
 			"		float3 lost = 0;\n"  // what the smoothing took off: the pressure gives it back next frame
-			"		if (nc.w & 0x100000) { float4 a = skinD[id.x * 3 + 1]; float3 r = skinD[id.x * 3].xyz - a.xyz; d = float3(dot(r0.xyz, a.xyz), dot(r1.xyz, a.xyz), dot(r2.xyz, a.xyz)); lost = float3(dot(r0.xyz, r), dot(r1.xyz, r), dot(r2.xyz, r)); }\n"
-			"		else d = cageOff(e);\n"
+			"		if (nc.w & 0x100000) { float4 a = skinD[id.x * 3 + 1]; float3 r = skinD[id.x * 3].xyz - a.xyz; d = float3(dot(r0.xyz, a.xyz), dot(r1.xyz, a.xyz), dot(r2.xyz, a.xyz)); lost = float3(dot(r0.xyz, r), dot(r1.xyz, r), dot(r2.xyz, r)); d += openV(id.x, world + d); }\n"
+			"		else { d = cageOff(e); d += sway[14].xyz * (gThighL * gThighL) + sway[15].xyz * (gThighR * gThighR); d *= genKeep(id.x); d += openV(id.x, world + d); }\n"
 			"		if (nc.w & 16) d = 0;\n"
 			"		else if (e.blend > 0 && canal(cageParts[cagePtPart[e.idx[0]]].w) && tightAt() < nc.x) { if (!(nc.w & 0x100000)) { float3 side = float3(r0.x, r1.x, r2.x); float ls = length(side); float ax = abs(p.x); float f = clamp(p.x / 0.8, -1, 1) * (1 - smoothstep(2.0, 3.5, ax)); if (ls > 1e-4 && abs(f) > 1e-3) { float3 x = world + d; float gs = 1e9; [loop] for (uint k = tightAt(); k < nc.x; ++k) { float3 ab = cb[k].xyz - ca[k].xyz; float t = saturate(dot(x - ca[k].xyz, ab) / max(dot(ab, ab), 1e-6)); gs = min(gs, length(x - ca[k].xyz - ab * t) - lerp(abs(ca[k].w), abs(cb[k].w), t)); } float near_ = 1 - smoothstep(0.5, 3.5, gs); d += side / ls * (0.45 * f * near_ * e.blend); } } }\n"  // (smoothed: the parting went in before the smoothing)
-			"		else if (arm <= 0.05 && !(nc.w & 4)) { if (e.blend > 0 && !(nc.w & 64)) { uint bp = cageParts[cagePtPart[e.idx[0]]].w; if (!canal(bp)) { float3 wn = world - cageState[bp * 4 + 2].xyz; float lwn = length(wn); if (lwn > 1e-3) gN = wn / lwn; } } float3 pd = pushS(world + d), px = push(world + d); float3 ad = lerp(pd + bulge(world + d, pd), px, 0.35 * saturate(cov)); float la = length(ad), ld = length(d); if (la > 1e-4 && ld > 1e-4) ad *= lerp(1, saturate(4 * dot(ad, d) / (la * ld) + 1), saturate((ld - 0.3) / 0.5)); d += ad; if (nc.z > 0 && e.blend > 0) { float dent = dot(gN, gN) > 0.5 ? max(-dot(ad, gN), 0) + dot(lost, gN) : length(ad); if (abs(dent) > 1e-4) { uint part = cagePtPart[e.idx[0]]; InterlockedAdd(cageGas[part * 4], int(dent * e.blend / cov * asfloat(cageParts[part].z) * 4096)); if (e.blend2 > 0) { part = cagePtPart[e.idx2[0]]; InterlockedAdd(cageGas[part * 4], int(dent * e.blend2 / cov * asfloat(cageParts[part].z) * 4096)); } } } }\n"  // the skin itself kept out of the hand (finer than the cage)
+			"		else if (arm <= 0.05 && !(nc.w & 4) && !(genW(id.x) > 0.5 && swayR[18].w > 1e-3)) { if (e.blend > 0 && !(nc.w & 64)) { uint bp = cageParts[cagePtPart[e.idx[0]]].w; if (!canal(bp)) { float3 wn = world - cageState[bp * 4 + 2].xyz; float lwn = length(wn); if (lwn > 1e-3) gN = wn / lwn; } } float3 pd = pushS(world + d), px = push(world + d); float3 ad = lerp(pd + bulge(world + d, pd), px, 0.35 * saturate(cov)); float la = length(ad), ld = length(d); if (la > 1e-4 && ld > 1e-4) ad *= lerp(1, saturate(4 * dot(ad, d) / (la * ld) + 1), saturate((ld - 0.3) / 0.5)); d += ad; if (nc.z > 0 && e.blend > 0) { float dent = dot(gN, gN) > 0.5 ? max(-dot(ad, gN), 0) + dot(lost, gN) : length(ad); if (abs(dent) > 1e-4) { uint part = cagePtPart[e.idx[0]]; InterlockedAdd(cageGas[part * 4], int(dent * e.blend / cov * asfloat(cageParts[part].z) * 4096)); if (e.blend2 > 0) { part = cagePtPart[e.idx2[0]]; InterlockedAdd(cageGas[part * 4], int(dent * e.blend2 / cov * asfloat(cageParts[part].z) * 4096)); } } } }\n"  // the skin itself kept out of the hand (finer than the cage)
 			"	} else d = push(world);\n"
+			"	d += jig;\n"
 			"	if (dot(d, d) < 1e-8) return;\n"
 			"	float3x3 m = float3x3(r0.xyz, r1.xyz, r2.xyz);\n"
 			"	float det = determinant(m);\n"
@@ -828,7 +945,8 @@ namespace SoftBody
 			"	if (e.blend > 0 && !(nc.w & 16)) d = cageOff(e);\n"
 			"	float4 r0, r1, r2; float arm; vskin(id.x, r0, r1, r2, arm);\n"
 			"	float thL = gThighL, thR = gThighR; gSelf = saturate(thL + thR);\n"
-			"	if (!(nc.w & 16)) d += sway[14].xyz * (thL * thL) + sway[15].xyz * (thR * thR);\n"  // squared: none at the knee and the hip, where the thigh's share runs out
+			"	if (!(nc.w & 16)) { d += sway[14].xyz * (thL * thL) + sway[15].xyz * (thR * thR); d *= genKeep(id.x); }\n"
+			"	float3 op = 0; if (!(nc.w & 16)) op = openV(id.x, world0(id.x, r0, r1, r2) + d);\n"  // squared: none at the knee and the hip, where the thigh's share runs out
 			"	float3x3 m = float3x3(r0.xyz, r1.xyz, r2.xyz); float det = determinant(m);\n"
 			"	float3 l = abs(det) < 1e-8 ? 0 : mul(d, float3x3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]))) / det;\n"
 			// the contacts' push goes into the smoothing too, as a floor each sweep keeps the skin above: the skin round a contact slopes down
@@ -839,14 +957,16 @@ namespace SoftBody
 			"	if (arm <= 0.05 && !(nc.w & 4) && nc.x > 0) {\n"
 			"		bool canalV = false; gN = 0;\n"
 			"		if (e.blend > 0) { uint bp = cageParts[cagePtPart[e.idx[0]]].w; canalV = canal(bp); if (!canalV && !(nc.w & 64)) { float3 wn = world0(id.x, r0, r1, r2) - cageState[bp * 4 + 2].xyz; float lwn = length(wn); if (lwn > 1e-3) gN = wn / lwn; } }\n"
-			"		float3 x = world0(id.x, r0, r1, r2) + d; float3 pw = canalV ? pushN(x, 0) : 0;\n"  // a canal's skin: the hands as straight out of themselves
+			"		float3 x = world0(id.x, r0, r1, r2) + d + op; float3 pw = canalV ? pushN(x, 0) : 0;\n"  // a canal's skin: the hands as straight out of themselves
 			// a canal's skin: kept out of a shaft only where it faces the shaft (its normal toward the shaft's axis). The far face of a thin flap
 			// (an inner lip) inside the shaft is carried by the smoothing with the near one instead: the flap moves aside whole, keeping its
 			// thickness, not both faces pressed onto the shaft as one flat sheet
 			"		if (canalV) { float3 nr = ringN(id.x); float3 nw = float3(dot(r0.xyz, nr), dot(r1.xyz, nr), dot(r2.xyz, nr));\n"
-			"			{ float3 rest = world0(id.x, r0, r1, r2); float3 g = expandL(rest, 0); float lg = length(g); if (lg > 1e-4 && dot(nw, g) <= 0) { float3 nn = g / lg; float need = dot(rest + g - (x + pw), nn); if (need > 0) pw += nn * need; } }\n"
+			"			float vul = 1; if (swayR[18].w > 1e-3) { float3 cO = swayR[18].xyz, cN = swayR[21].xyz; float sc = max(length(swayR[19].xyz), 1e-4), hN = dot(x - cO, cN), offA = offAxis(x); vul = (1 - smoothstep(2 * sc, 4 * sc, hN)) * (1 - offA);\n"
+			"				float lnw = length(nw); if (vul < 1 && lnw > 1e-6) { float3 o = nw / lnw; if (dot(o, x - (cO + cN * clamp(hN, 0, max(swayR[20].w, 1e-3)))) < 0) o = -o; pw += overAll(x + pw, o, 0.5 * offA, 1 - offA) * (1 - vul); } }\n"
+			"			{ float3 rest = world0(id.x, r0, r1, r2); float3 g = expandL(rest, 0); float lg = length(g); if (vul > 0 && lg > 1e-4 && dot(nw, g) <= 0) { float3 nn = g / lg; float need = dot(rest + g - (x + pw), nn); if (need > 0) pw += nn * (need * vul); } }\n"
 			// the lips drawn in onto a shaft in the canal, before the smoothing (the floor above keeps them off it)
-			"			if (tightAt() < nc.x && e.blend > 0) { float3 hp = hugOf(x) * e.blend; if (abs(det) >= 1e-8) l += mul(hp, float3x3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]))) / det; }\n"
+			"			if (tightAt() < nc.x && e.blend > 0) { float3 hp = hugOf(x) * (e.blend * vul); if (abs(det) >= 1e-8) l += mul(hp, float3x3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]))) / det; }\n"
 			"		} else pw = pushE(x, 0);\n"
 			"		float gap = 1e9; [loop] for (uint k = 0; k < nc.x; ++k) { if (selfW(k) <= 0) continue; float3 ab = cb[k].xyz - ca[k].xyz; float t = saturate(dot(x - ca[k].xyz, ab) / max(dot(ab, ab), 1e-6)); gap = min(gap, length(x - ca[k].xyz - ab * t) - lerp(abs(ca[k].w), abs(cb[k].w), t)); }\n"
 			"		near_ = dot(pw, pw) > 0 || gap < 3.0;\n"
@@ -937,6 +1057,7 @@ namespace SoftBody
 		void Release(Shape& s, bool a_live)
 		{
 			Detach(s, a_live);
+			s.xpbd.Release(), s.xpbdWas = false;
 			Drop(s.cageModalView), Drop(s.cageModal), Drop(s.modalQView), Drop(s.modalQ), s.modal.clear(), s.modalState.clear(), s.modalFrame.clear();
 			if (s.buildStop) s.buildStop->store(true), s.buildStop.reset();  // a build still running for it is no use now
 			Drop(s.cagePtPartView), Drop(s.cagePtPart), Drop(s.cagePartsView), Drop(s.cageParts), Drop(s.cageSumsView), Drop(s.cageSums), Drop(s.cageGasView), Drop(s.cageGas), Drop(s.tetCorrView), Drop(s.tetCorr), Drop(s.cageTetView), Drop(s.cageTet), Drop(s.cagePtTetView), Drop(s.cagePtTet), Drop(s.vbaseView), Drop(s.vbase), Drop(s.drawnView), Drop(s.skinDView), Drop(s.skinD), Drop(s.baseView), Drop(s.bonesView), Drop(s.ringView), Drop(s.staging), Drop(s.cagePtsView), Drop(s.cageEmbedView), Drop(s.cageGridView), Drop(s.cageGrid), Drop(s.cageGridPtsView), Drop(s.cageGridPts), Drop(s.cageSkinView), Drop(s.cageWorldView), Drop(s.cageSkin), Drop(s.cageWorld), Drop(s.cageStateView), Drop(s.cageState), Drop(s.cageNbrView), Drop(s.cageNbr), Drop(s.dbg), Drop(s.cagePts), Drop(s.cageEmbed), Drop(s.drawn), Drop(s.base), Drop(s.bones), Drop(s.ring), Drop(s.original);
@@ -1163,7 +1284,7 @@ namespace SoftBody
 			orig->AddRef();
 			D3D11_BUFFER_DESC bd{ od.ByteWidth, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
 			D3D11_BUFFER_DESC dd{ od.ByteWidth, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
-			const UINT        nb = std::max<UINT>(1, static_cast<UINT>(s.palette.size()) * 4);
+			const UINT        nb = std::max<UINT>(1, static_cast<UINT>(s.palette.size()) * 5);  // 4 rows a bone, then one offset a bone (the bone springs')
 			D3D11_BUFFER_DESC md{ nb * 16, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16 };
 			dev->CreateBuffer(&bd, nullptr, &s.base);
 			dev->CreateBuffer(&dd, nullptr, &s.drawn);
@@ -2180,6 +2301,7 @@ namespace SoftBody
 					o[r * 4 + 3] = f[r] * weight;
 				}
 				for (std::uint32_t md = 0; md < Modal::kModes; ++md) o[12 + md] = md < mp.modes ? s.modalState[k].q[md] : 0.0f;
+				o[36] = breast ? 1.0f : 0.0f;  // a pressed breast moves as a whole by a fitted rigid move (the shader's fitOf)
 				if (mp.nonlinear)
 					for (int i = 0; i < 5; ++i) o[28 + i] = sq[i];
 				a_on[mp.part] = true;
@@ -2311,14 +2433,18 @@ namespace SoftBody
 				for (std::uint32_t k = 0; k < np; ++k) s.popPart[k] = r.parts[ptPart[k]].name;
 				MakeStructured(table, s.cageParts, s.cagePartsView);
 				s.partBone.clear();
+				s.partName.clear();
+				for (const auto& pt : r.parts) s.partName.push_back(pt.name);
+				s.xpbd.Build(r, ptPart);  // the XPBD solver's coarse lattices, in the background: there if the setting picks it
 				for (const auto& pt : r.parts)
 					s.partBone.push_back(pt.name == "L breast" ? "L Breast01" : pt.name == "R breast" ? "R Breast01" : pt.name == "L butt" ? "NPC L Butt" : pt.name == "R butt" ? "NPC R Butt" : pt.name == "belly" ? "NPC Belly" : "");
 				if (!table.empty()) {
-					D3D11_BUFFER_DESC d{ static_cast<UINT>(table.size() * 32), D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4 };
+					// per part: 8 sums, then (after all the parts' 8) 8 more for the fit (see the shader's pPt)
+					D3D11_BUFFER_DESC d{ static_cast<UINT>(table.size() * 64), D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4 };
 					Device()->CreateBuffer(&d, nullptr, &s.cageSums);
 					if (s.cageSums) Device()->CreateUnorderedAccessView(s.cageSums, nullptr, &s.cageSumsView);
-					const std::vector<std::int32_t> gas(table.size() * 4, 0);
-					D3D11_BUFFER_DESC               gd{ static_cast<UINT>(table.size() * 16), D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4 };
+					const std::vector<std::int32_t> gas(table.size() * 20, 0);  // per part: 4 of the pressure's, then (after all the parts' 4) 16 of the fit's state
+					D3D11_BUFFER_DESC               gd{ static_cast<UINT>(table.size() * 80), D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4 };
 					D3D11_SUBRESOURCE_DATA          gi{ gas.data(), 0, 0 };
 					Device()->CreateBuffer(&gd, &gi, &s.cageGas);
 					if (s.cageGas) Device()->CreateUnorderedAccessView(s.cageGas, nullptr, &s.cageGasView);
@@ -2331,24 +2457,246 @@ namespace SoftBody
 			if (s.cageState) Device()->CreateUnorderedAccessView(s.cageState, nullptr, &s.cageStateView);
 		}
 
+		// Where the mouth is and which way the canal goes in, in the pelvis bone's space: read off the vagina shape itself when it
+		// is taken up (its vertices painted lightly to the canal's bone are the canal's first ring, those painted heavily are
+		// further up it). The slit's bones don't say: going by them the mouth was over two units from where shafts went in
+		struct Mouth
+		{
+			RE::NiPoint3 at, in, across, along;
+		};
+		std::unordered_map<RE::FormID, Mouth> g_mouths;
+
+		// a buffer's bytes, read back now (waits for the GPU: once per take-up, not per frame)
+		std::vector<std::uint8_t> ReadBack(ID3D11Buffer* a_buf)
+		{
+			std::vector<std::uint8_t> out;
+			if (!a_buf) return out;
+			D3D11_BUFFER_DESC bd{};
+			a_buf->GetDesc(&bd);
+			D3D11_BUFFER_DESC sd{ bd.ByteWidth, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+			ID3D11Buffer*     st = nullptr;
+			if (FAILED(Device()->CreateBuffer(&sd, nullptr, &st)) || !st) return out;
+			Context()->CopyResource(st, a_buf);
+			D3D11_MAPPED_SUBRESOURCE m{};
+			if (Context()->Map(st, 0, D3D11_MAP_READ, 0, &m) == S_OK) {
+				out.assign(static_cast<const std::uint8_t*>(m.pData), static_cast<const std::uint8_t*>(m.pData) + bd.ByteWidth);
+				Context()->Unmap(st, 0);
+			}
+			st->Release();
+			return out;
+		}
+
+		// The genital shapes are welded to the body: each of their vertices rides the body's cage exactly as the body's vertex
+		// nearest it does (that vertex's embedding, the body's solved offsets), so the seam's two sides move as one and the skin
+		// further in follows the skin it hangs from. Without it the body's flesh moved and theirs stayed on the bones: a gap
 		// a_cage: the actor's last cage build, reused (no readback, no rebuild) for a body of the same vertex count
-		// the genital shapes ride the body's pelvis cage: their own embedding, the body's solved offsets
 		void ShareCage(SwapState& a_sw, const Cage::Result& r)
 		{
+			constexpr float kWeldReach = 3.0f;  // units: further from any of the body's skin than this, a vertex stays on its bones
 			Shape* body = nullptr;
 			for (auto& s : a_sw.shapes)
-				if (s.cagePoints && s.cageWorldView) body = &s;
+				if (s.cagePoints && s.cageWorld && s.cageWorldView) body = &s;
+			std::vector<std::uint8_t> bodyVerts;
 			for (auto& s : a_sw.shapes) {
 				if (&s == body) continue;
 				Drop(s.staging);
-				if (!body || s.cageEmbed) continue;
-				for (auto& [name, em] : r.extraEmbed) {
-					if (name != s.name || em.size() != s.count) continue;
-					MakeStructured(em, s.cageEmbed, s.cageEmbedView);
-					s.cageWorldView = body->cageWorldView;
-					s.cageWorldView->AddRef();
-					logger::info("softbody: {} shares the body's pelvis cage", s.name);
+				if (!body || s.cageWorld || s.cagePoints || r.embed.size() != body->count) continue;
+				// what it had of an earlier cage of the body's
+				Drop(s.cageEmbedView), Drop(s.cageEmbed), Drop(s.cageWorldView), Drop(s.cageStateView), Drop(s.cagePtPartView), Drop(s.cagePartsView), Drop(s.cageGridView), Drop(s.cageGridPtsView), Drop(s.cagePtsView), Drop(s.cagePts);
+				if (bodyVerts.empty()) bodyVerts = ReadBack(body->base);
+				const auto mine = ReadBack(s.base);
+				std::string                       dumpHead;  // the mouth's frame as read, for the debug dump below
+				std::vector<std::array<float, 4>> coords(s.count, std::array<float, 4>{});  // each vertex round the canal (see the shader's openV), w its share of the genitals
+				bool                              hasCanal = false;
+				if (s.stride < 12 || body->stride < 12 || mine.size() < static_cast<std::size_t>(s.count) * s.stride || bodyVerts.size() < static_cast<std::size_t>(body->count) * body->stride) continue;
+				const auto at = [](const std::vector<std::uint8_t>& a_v, std::uint32_t a_stride, std::uint32_t i) {
+					std::array<float, 3> f;
+					std::memcpy(f.data(), a_v.data() + static_cast<std::size_t>(i) * a_stride, 12);
+					return f;
+				};
+				if (auto* sd = s.skin ? s.skin->skinData.get() : nullptr; sd && sd->GetBoneCount() && s.skin->bones && s.name.find("Vagina") != std::string::npos && s.skinAt + 12 <= s.stride) {
+					int deep = -1, pelv = -1;
+					for (std::size_t k = 0; k < s.palette.size(); ++k) {
+						const auto b = s.palette[k];
+						if (b >= sd->GetBoneCount() || !s.skin->bones[b]) continue;
+						const std::string_view bn = s.skin->bones[b]->name.c_str();
+						if (bn == "VaginaDeep1") deep = static_cast<int>(k);
+						else if (bn.find("Pelvis") != std::string_view::npos) pelv = static_cast<int>(k);
+					}
+					// Read off the shape's own geometry, in the skin's axes (x across, y forward, z up: the vulva faces down). Its outer
+					// skin (the lips, the floor between them) is the lowest of it at each place along; what stands a unit or more above
+					// that is the canal, a tube going up. The mouth is where the canal's line comes down to the outer skin. Going by the
+					// canal's bone's paint instead put the mouth two and a half units up the canal: the skin was all "outside" of a plane
+					// that cut through the perineum, and the perineum's skin was taken for the ring's front
+					RE::NiPoint3    rim{}, far_{};
+					std::uint32_t   nr = 0, nf = 0;
+					float           top = 0.0f, yLo = 1e30f, yHi = -1e30f;
+					double          mx = 0.0;
+					constexpr float kBin = 0.25f;
+					for (std::uint32_t i = 0; i < s.count; ++i) {
+						const auto q = at(mine, s.stride, i);
+						yLo = std::min(yLo, q[1]), yHi = std::max(yHi, q[1]), mx += q[0];
+					}
+					mx /= std::max(s.count, 1u);
+					const int          nb = std::clamp(static_cast<int>((yHi - yLo) / kBin) + 2, 2, 256);
+					std::vector<float> zlow(nb, 1e30f), zenv(nb);
+					for (std::uint32_t i = 0; i < s.count; ++i) {
+						const auto q = at(mine, s.stride, i);
+						auto&      z = zlow[std::clamp(static_cast<int>((q[1] - yLo) / kBin), 0, nb - 1)];
+						z = std::min(z, q[2]);
+					}
+					for (int b = 0; b < nb; ++b)  // a bin with nothing in it takes the nearest's
+						for (int d = 1; zlow[b] > 1e29f && d < nb; ++d) {
+							if (b - d >= 0 && zlow[b - d] < 1e29f) zlow[b] = zlow[b - d];
+							else if (b + d < nb && zlow[b + d] < 1e29f) zlow[b] = zlow[b + d];
+						}
+					for (int b = 0; b < nb; ++b) zenv[b] = std::min({ zlow[std::max(b - 1, 0)], zlow[b], zlow[std::min(b + 1, nb - 1)] });
+					const auto envAt = [&](float a_y) {
+						const float f = std::clamp((a_y - yLo) / kBin - 0.5f, 0.0f, float(nb) - 1.001f);
+						const int   b = static_cast<int>(f);
+						return std::lerp(zenv[b], zenv[b + 1], f - float(b));
+					};
+					std::vector<float> above(s.count);  // each vertex's height above the outer skin under it
+					for (std::uint32_t i = 0; i < s.count; ++i) {
+						const auto         q = at(mine, s.stride, i);
+						const RE::NiPoint3 p{ q[0], q[1], q[2] };
+						above[i] = q[2] - envAt(q[1]);
+						top = std::max(top, above[i]);
+						if (above[i] >= 1.0f && above[i] < 2.5f) rim += p, ++nr;
+						else if (above[i] >= 2.5f) far_ += p, ++nf;
+					}
+					if (pelv >= 0 && nr >= 6 && nf >= 6) {
+						rim /= float(nr), far_ /= float(nf);
+						rim.x = far_.x = float(mx);  // the slit's line is the mesh's own middle, side to side
+						RE::NiPoint3 n0 = far_ - rim;
+						n0.Unitize();
+						rim -= n0 * ((rim.z - envAt(rim.y)) / std::max(n0.z, 0.3f));  // down the canal's line to the outer skin
+						const auto&  T = sd->GetBoneDataSkinToBone(s.palette[pelv]);
+						RE::NiPoint3 x0 = RE::NiPoint3{ 1.0f, 0.0f, 0.0f } - n0 * n0.x;  // across: the skin's own side to side
+						x0.Unitize();
+						RE::NiPoint3 l0 = n0.Cross(x0);
+						if (l0.y < 0.0f) l0 = -l0;  // along: toward the front (the hood)
+						dumpHead = fmt::format("frame,{},{},{},{},{},{},{},{},{},{},{},{}\n", rim.x, rim.y, rim.z, n0.x, n0.y, n0.z, x0.x, x0.y, x0.z, l0.x, l0.y, l0.z);
+						// the canal's middle line: its vertices' middle in slices up it
+						constexpr int   kSlices = 40;
+						constexpr float kSlice = 0.4f;
+						float           cz[kSlices][2]{};
+						std::uint32_t   cn[kSlices]{};
+						for (std::uint32_t i = 0; i < s.count; ++i) {
+							if (above[i] < 1.0f) continue;
+							const auto         q = at(mine, s.stride, i);
+							const RE::NiPoint3 r = RE::NiPoint3{ q[0], q[1], q[2] } - rim;
+							const int          b = static_cast<int>(std::floor(r.Dot(n0) / kSlice + 0.5f));
+							if (b < 0 || b >= kSlices) continue;
+							cz[b][0] += r.Dot(l0), cz[b][1] += r.Dot(x0), ++cn[b];
+						}
+						int last = -1;
+						for (int b = 0; b < kSlices; ++b)
+							if (cn[b] >= 3) cz[b][0] /= float(cn[b]), cz[b][1] /= float(cn[b]), last = b;
+							else cn[b] = 0;
+						for (int b = 0; b < kSlices; ++b)  // an empty slice takes the last one's below it (or the first's above)
+							if (!cn[b]) {
+								int from = b;
+								while (from > 0 && !cn[from]) --from;
+								if (!cn[from])
+									for (from = b; from < kSlices - 1 && !cn[from];) ++from;
+								cz[b][0] = cz[from][0], cz[b][1] = cz[from][1];
+							}
+						for (int pass = 0; pass < 2; ++pass) {
+							float sm[kSlices][2];
+							for (int b = 0; b < kSlices; ++b)
+								for (int k = 0; k < 2; ++k) sm[b][k] = 0.25f * cz[std::max(b - 1, 0)][k] + 0.5f * cz[b][k] + 0.25f * cz[std::min(b + 1, kSlices - 1)][k];
+							std::memcpy(cz, sm, sizeof(cz));
+						}
+						for (auto& c : cz) c[1] = 0.0f;  // the middle line stays on the mesh's middle
+						const auto skinDepth = [&](std::uint32_t i, const RE::NiPoint3& a_r) {
+							const float rn = a_r.Dot(n0);
+							return std::lerp(std::min(rn, 0.0f), rn, std::clamp((above[i] - 0.5f) / 0.5f, 0.0f, 1.0f));
+						};
+						for (int b = 0; b < kSlices; ++b) dumpHead += fmt::format("mid,{},{},{}\n", float(b) * kSlice, cz[b][0], cn[b]);
+						const auto mid = [&](float a_h, int k) {
+							const float f = std::clamp(a_h / kSlice, 0.0f, float(kSlices - 1));
+							const int   b = std::min(static_cast<int>(f), kSlices - 2);
+							return std::lerp(cz[b][k], cz[b + 1][k], f - float(b));
+						};
+						for (std::uint32_t i = 0; i < s.count; ++i) {
+							const auto         q = at(mine, s.stride, i);
+							const RE::NiPoint3 r = RE::NiPoint3{ q[0], q[1], q[2] } - rim;
+							// the lips and the floor are skin, at no depth however the vulva curves; only what stands above the skin is in the canal
+							const float        hh = skinDepth(i, r);
+							coords[i] = { r.Dot(l0) - mid(hh, 0), r.Dot(x0) - mid(hh, 1), hh, 1.0f };
+						}
+						hasCanal = true;
+						if (auto a = a_sw.actor.get()) {
+							g_mouths[a->GetFormID()] = { T * (rim + l0 * cz[0][0] + x0 * cz[0][1]), T.rotate * n0, T.rotate * x0, T.rotate * l0 };
+							logger::info("opening: {:08X}: the mouth read off {}: {} vertices low in the canal, the mouth at ({:.2f}, {:.2f}, {:.2f}), {} further up, their middles {:.2f} units apart (the canal stands {:.2f} units above the skin); its middle line runs {:.1f} units, from {:.2f} along and {:.2f} across to {:.2f} and {:.2f}",
+								a->GetFormID(), s.name, nr, rim.x, rim.y, rim.z, nf, (far_ - rim).Length(), top, float(last + 1) * kSlice, cz[0][0], cz[0][1], cz[std::max(last, 0)][0], cz[std::max(last, 0)][1]);
+						}
+					} else
+						logger::info("opening: {} has no canal to read the mouth off ({} and {} vertices above its skin): the slit's bones are gone by", s.name, nr, nf);
 				}
+				// the body's vertices near the shape at all
+				std::array<float, 3> lo{ 1e30f, 1e30f, 1e30f }, hi{ -1e30f, -1e30f, -1e30f };
+				for (std::uint32_t i = 0; i < s.count; ++i) {
+					const auto q = at(mine, s.stride, i);
+					for (int k = 0; k < 3; ++k) lo[k] = std::min(lo[k], q[k] - kWeldReach), hi[k] = std::max(hi[k], q[k] + kWeldReach);
+				}
+				std::vector<std::pair<std::array<float, 3>, std::uint32_t>> cand;
+				for (std::uint32_t v = 0; v < body->count; ++v) {
+					const auto q = at(bodyVerts, body->stride, v);
+					if (q[0] >= lo[0] && q[1] >= lo[1] && q[2] >= lo[2] && q[0] <= hi[0] && q[1] <= hi[1] && q[2] <= hi[2]) cand.emplace_back(q, v);
+				}
+				std::vector<Cage::Embed> em(s.count, Cage::Embed{ { 0, 0, 0, 0 }, { 0, 0, 0 }, 0.0f });
+				std::uint32_t            seam = 0, riding = 0;
+				for (std::uint32_t i = 0; i < s.count; ++i) {
+					const auto    q = at(mine, s.stride, i);
+					float         best = kWeldReach * kWeldReach;
+					std::uint32_t bv = ~0u;
+					for (const auto& [b, v] : cand) {
+						const float dx = b[0] - q[0], dy = b[1] - q[1], dz = b[2] - q[2], d2 = dx * dx + dy * dy + dz * dz;
+						if (d2 < best) best = d2, bv = v;
+					}
+					// a vertex of the genitals' own shapes is wholly genital, whatever it is painted to (3BA's canal is the pelvis's
+					// by its paint), but for at the seam, where it does as the body's vertex beside it does
+					const float m = bv == ~0u ? 1.0f : std::clamp(std::sqrt(best) / 0.5f, 0.0f, 1.0f);
+					coords[i][3] = hasCanal ? 1.0f + m : -m;
+					if (bv == ~0u) continue;
+					em[i] = r.embed[bv];
+					seam += best < 1e-4f, riding += em[i].blend + em[i].blend2 > 0.0f;
+				}
+				MakeStructured(em, s.cageEmbed, s.cageEmbedView);
+				MakeStructured(coords, s.cagePts, s.cagePtsView);
+				// debug: what the opening goes by, for a look at it offline (only while C:/OCM/capture/dump_opening exists). Text:
+				// the mouth's frame (its first ring's middle, the way in, across, along), the canal's middle line by slice, each of
+				// the shape's bones' place at rest, its vertices (place, place round the canal, depth, w as the shader's), its
+				// triangles, and the body's vertices near it
+				if (std::error_code ec; std::filesystem::exists("C:/OCM/capture/dump_opening", ec)) {
+					if (std::ofstream f(fmt::format("C:/OCM/capture/opening_{}.csv", s.name)); f) {
+						f << dumpHead;
+						if (auto* sd = s.skin ? s.skin->skinData.get() : nullptr; sd && s.skin->bones)
+							for (const auto b : s.palette) {
+								if (b >= sd->GetBoneCount() || !s.skin->bones[b]) continue;
+								const auto&        T = sd->GetBoneDataSkinToBone(b);
+								const RE::NiPoint3 o = (T.rotate.Transpose() * (RE::NiPoint3{} - T.translate)) / std::max(T.scale, 1e-4f);
+								f << fmt::format("bone,{},{},{},{}\n", s.skin->bones[b]->name.c_str(), o.x, o.y, o.z);
+							}
+						for (std::uint32_t i = 0; i < s.count; ++i) {
+							const auto q = at(mine, s.stride, i);
+							f << fmt::format("v,{},{},{},{},{},{},{}\n", q[0], q[1], q[2], coords[i][0], coords[i][1], coords[i][2], coords[i][3]);
+						}
+						if (auto* sp = s.skin ? s.skin->skinPartition.get() : nullptr; sp && sp->numPartitions == 1 && sp->partitions[0].triList)
+							for (std::uint32_t k = 0; k < sp->partitions[0].triangles; ++k)
+								f << fmt::format("t,{},{},{}\n", sp->partitions[0].triList[k * 3], sp->partitions[0].triList[k * 3 + 1], sp->partitions[0].triList[k * 3 + 2]);
+						for (const auto& [b, v] : cand) f << fmt::format("b,{},{},{},{}\n", b[0], b[1], b[2], r.embed[v].blend + r.embed[v].blend2);
+						logger::info("opening: {} written to C:/OCM/capture", s.name);
+					}
+				}
+				const auto share = [](auto*& a_to, auto* a_from) {
+					if ((a_to = a_from)) a_to->AddRef();
+				};
+				share(s.cageWorldView, body->cageWorldView), share(s.cageStateView, body->cageStateView), share(s.cagePtPartView, body->cagePtPartView), share(s.cagePartsView, body->cagePartsView);
+				share(s.cageGridView, body->cageGridView), share(s.cageGridPtsView, body->cageGridPtsView);
+				logger::info("softbody: {} is welded to the body: {} of its {} vertices on the seam, {} riding the body's flesh ({} of the body's vertices near it)", s.name, seam, s.count, riding, cand.size());
 			}
 		}
 
@@ -2400,13 +2748,116 @@ namespace SoftBody
 
 		// this frame's skin-to-world bone matrices for the shape, as 3 rows each (the game's own skinning: the bone's
 		// world transform times its skin-to-bone)
-		void UploadBones(ID3D11DeviceContext* ctx, const Shape& s)
+		SoftBody::SpringStats g_springNow, g_springLast;  // gathered over a frame's uploads; the frame before's, as shown
+		// a breast's core, for what presses it: a ball at each of its bones past the base, this share of the bone's length in radius
+		constexpr float kCoreShare = 0.4f;
+		// a_ca, a_cb: what presses the body (capsules, w the radius), from a_from (those before are its own legs) to a_n
+		void UploadBones(ID3D11DeviceContext* ctx, const Shape& s, const float (*a_ca)[4], const float (*a_cb)[4], std::uint32_t a_from, std::uint32_t a_n)
 		{
 			D3D11_MAPPED_SUBRESOURCE m{};
 			if (FAILED(ctx->Map(s.bones, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
 			auto*       rows = static_cast<float*>(m.pData);
 			auto*       data = s.skin->skinData.get();
 			const auto  n = data ? data->GetBoneCount() : 0u;
+			// The bone springs, under XPBD (its lattice deforms and collides; the swing is these): each soft bone's flesh as a mass on
+			// a damped spring, in world space, and the bone's matrix moved by where the mass is, so the skin and the cage's points go
+			// by their own weights to it. A chain (3BA's Breast01-03) is springs in a row, each link driven by where its parent's mass
+			// is: Breast01 the base on the chest wall, stiff; Breast02 the bulk, the breast's mass (3.5 Hz, damped 0.4: bare-breast
+			// data, Scurr et al. 2010); Breast03 the front to the nipple, riding the mass with a small lag of its own
+			const auto& cfg = SOMBody::Config::Get();
+			const bool  springs = cfg.xpbd && s.xpbdWas && s.skin->bones && n > 0;
+			++g_springNow.uploads, g_springNow.wanted += cfg.xpbd, g_springNow.ran += s.xpbdWas;
+			s.swingL = s.swingR = {};
+			if (!springs) s.jig.clear();
+			else {
+				const auto np = s.palette.size();
+				if (s.jig.size() != np) s.jig.assign(np, {});
+				const float jdt = globals::game::deltaTime ? std::clamp(*globals::game::deltaTime, 0.0f, 0.05f) : 0.0f;  // paused: nothing moves
+				std::vector<int> link(np, 0), parentK(np, -1), kind(np, -1);  // kind: 0 breast, 1 butt, 2 belly
+				static constexpr const char* kKinds[3]{ "Breast", "Butt", "Belly" };
+				for (std::size_t k = 0; k < np; ++k) {
+					auto* bone = s.palette[k] < n ? s.skin->bones[s.palette[k]] : nullptr;
+					if (!bone) continue;
+					for (int q = 0; q < 3; ++q)
+						if (std::string_view(bone->name.c_str()).find(kKinds[q]) != std::string_view::npos) {
+							kind[k] = q;
+							for (std::size_t o = 0; o < np; ++o)
+								if (s.palette[o] < n && s.skin->bones[s.palette[o]] == bone->parent && bone->parent) parentK[k] = int(o);
+							break;
+						}
+				}
+				for (std::size_t k = 0; k < np; ++k)  // links counted in the skinned chain only
+					for (int q = parentK[k], g = 0; q >= 0 && g < 8; q = parentK[q], ++g) ++link[k];
+				for (int d = 0; d < 9 && jdt > 0.0f; ++d)
+					for (std::size_t k = 0; k < np; ++k) {
+						if (link[k] != d) continue;
+						auto* bone = s.palette[k] < n ? s.skin->bones[s.palette[k]] : nullptr;
+						auto& j = s.jig[k];
+						const RE::NiPoint3 up = parentK[k] >= 0 ? s.jig[parentK[k]].tot : RE::NiPoint3{};
+						if (!bone || kind[k] < 0) {
+							j.tot = up;
+							continue;
+						}
+						const RE::NiPoint3 bp = bone->world.translate + up;
+						const RE::NiPoint3 bv = (bp - j.last) * (1.0f / jdt);
+						if (!j.on || (bp - j.last).Length() > 30.0f) {
+							j = { {}, {}, bp, bv, up, true };
+							continue;
+						}
+						const float weight = std::max(kind[k] == 0 ? cfg.breastWeight : kind[k] == 1 ? cfg.buttWeight : cfg.bellyWeight, 0.05f);
+						const float damp = kind[k] == 0 ? cfg.breastDamping : kind[k] == 1 ? cfg.buttDamping : cfg.bellyDamping;
+						const float soft = kind[k] == 0 ? 1.0f : kind[k] == 1 ? 0.9f : 0.75f;
+						float       w = 6.2831853f * (8.0f - 4.5f * soft) * (1.0f + 1.0f * std::min(d, 2)), z = 0.7f - 0.3f * soft, reach = (1.0f + 5.0f * soft) / (1.0f + std::min(d, 2));
+						if (kind[k] == 0 && d == 0) w = 6.2831853f * 8.0f, z = 0.6f, reach = 0.6f;
+						else if (kind[k] == 0 && d == 1) w = 6.2831853f * 3.5f, z = 0.4f, reach = 3.0f;
+						else if (kind[k] == 0) w = 6.2831853f * 7.0f, z = 0.4f, reach = 0.5f;
+						w /= std::sqrt(weight), z = std::min(z * damp, 0.95f);  // heavier: slower and further
+						reach *= std::sqrt(weight);
+						j.vel -= bv - j.lastV;  // the driver's change of speed: the mass keeps going
+						const int   ns = 4;
+						const float h = jdt / ns;
+						for (int i = 0; i < ns; ++i) {
+							j.vel += (j.off * -(w * w) - j.vel * (2 * z * w)) * h;
+							j.off += j.vel * h;
+						}
+						// A breast's flesh gives to what presses it (the lattice's dent) as deep as its core: a ball at the spring's mass. What
+						// reaches the core moves the mass out of its way, and the breast with it; let go, the spring swings it back. The base
+						// (the first link, on the chest wall) has none. Only breasts: a cheek or a belly has a wide root and just dents
+						if (cfg.dbgCores && kind[k] == 0 && d >= 1 && a_ca && a_cb && bone->parent) {
+							const float core = std::clamp((bone->world.translate - bone->parent->world.translate).Length() * kCoreShare, 0.75f, 2.5f);
+							for (std::uint32_t c = a_from; c < a_n; ++c) {
+								const RE::NiPoint3 a{ a_ca[c][0], a_ca[c][1], a_ca[c][2] }, ab = RE::NiPoint3{ a_cb[c][0], a_cb[c][1], a_cb[c][2] } - a, mp = bp + j.off;
+								const float        t = std::clamp((mp - a).Dot(ab) / std::max(ab.Dot(ab), 1e-6f), 0.0f, 1.0f);
+								const RE::NiPoint3 dv = mp - (a + ab * t);
+								const float        l = dv.Length(), pen = std::abs(a_ca[c][3]) + (std::abs(a_cb[c][3]) - std::abs(a_ca[c][3])) * t + core - l;
+								if (!(pen > 0.0f) || l < 1e-4f) continue;
+								const RE::NiPoint3 nn = dv * (1.0f / l);
+								j.off += nn * pen;
+								if (const float vn = j.vel.Dot(nn); vn < 0.0f) j.vel -= nn * vn;  // it stops going in: no bounce off
+							}
+						}
+						// its reach: a soft limit (past half of it eased in, and the speed along it by the same slope), not a wall it bounces off
+						if (const float l = j.off.Length(), kk = 0.5f * reach; l > kk && l > 1e-6f) {
+							const RE::NiPoint3 o = j.off * (1.0f / l);
+							j.off = o * (kk + kk * std::tanh((l - kk) / kk));
+							const float ta = std::min((l - kk) / kk, 1.0f);
+							j.vel -= o * (j.vel.Dot(o) * ta * ta);
+						}
+						if (!std::isfinite(j.off.x + j.off.y + j.off.z + j.vel.x + j.vel.y + j.vel.z)) j.off = {}, j.vel = {};
+						j.last = bp, j.lastV = bv, j.tot = up + j.off;
+						if (kind[k] == 0 && d <= 1) (std::string_view(bone->name.c_str()).find("R Breast") != std::string_view::npos ? s.swingR : s.swingL) = j.tot;  // the bulk's (the base's if it is all there is)
+						++g_springNow.bones, g_springNow.offset = std::max(g_springNow.offset, j.tot.Length()), g_springNow.boneSpeed = std::max(g_springNow.boneSpeed, bv.Length());
+					}
+			}
+			// Where each bone's spring has its flesh, after the matrices: the place pass adds it to each vertex's move (by the vertex's
+			// own weights to the bone), over what the solver did. Not in the matrices: what the pass stores is the vertex in its bind
+			// pose, moved, which the game skins again with its own matrices, so a matrix moved here changes nothing drawn; and the
+			// lattice's anchors would move by it, which the solver (it holds the flesh to its rest shape) takes straight back out
+			for (std::size_t k = 0; k < s.palette.size(); ++k) {
+				auto* o = rows + s.palette.size() * 16 + k * 4;
+				const RE::NiPoint3 d = k < s.jig.size() && s.jig[k].on ? s.jig[k].tot : RE::NiPoint3{};
+				o[0] = d.x, o[1] = d.y, o[2] = d.z, o[3] = 0.0f;
+			}
 			for (std::size_t k = 0; k < s.palette.size(); ++k, rows += 16) {
 				const auto b = s.palette[k];
 				std::fill(rows, rows + 16, 0.0f);
@@ -2416,6 +2867,11 @@ namespace SoftBody
 					for (const char* a : { "UpperArm", "Forearm", "ForeTwist", "Hand", "Finger", "Clavicle" })
 						if (bn.find(a) != std::string_view::npos) rows[12] = 1.0f;
 					if (bn.find("Breast") != std::string_view::npos) rows[12] += 2.0f;  // a breast's bone (the shader takes the two apart)
+					for (const char* g : { "Pussy", "Clitoral", "Vagina", "Anus" })
+						if (bn.find(g) != std::string_view::npos) {
+							rows[12] += 4.0f;  // a bone of the genitals
+							break;
+						}
 					if (auto it = DqsStrengths().find(std::string(bn)); it != DqsStrengths().end()) rows[13] = it->second;
 					// a thigh's bones (the thigh itself and a body's own front and rear thigh bones), by side
 					if (bn.find("Thigh") != std::string_view::npos) {
@@ -2423,7 +2879,7 @@ namespace SoftBody
 						else if (bn.find(" R ") != std::string_view::npos) rows[15] = 1.0f;
 					}
 				}
-				const RE::NiTransform t = *s.skin->boneWorldTransforms[b] * data->GetBoneDataSkinToBone(b);
+				RE::NiTransform t = *s.skin->boneWorldTransforms[b] * data->GetBoneDataSkinToBone(b);
 				for (int r = 0; r < 3; ++r) {
 					rows[r * 4 + 0] = t.rotate.entry[r][0] * t.scale;
 					rows[r * 4 + 1] = t.rotate.entry[r][1] * t.scale;
@@ -3222,6 +3678,151 @@ namespace SoftBody
 			return it->d;
 		}
 
+		// The opening, fitted to the shaft in it (the shader's openOf has what is done with it). The slit's own four bones mark
+		// it (L and R Pussy02 across it, Clitoral1 in front, VaginaB1 behind): its plane, its two ways and the way in. A shaft is
+		// in when its middle line crosses that plane near the mouth, or its rounded tip has begun to; the ring takes the shaft's
+		// width where it crosses, so a tip going in opens it gradually. Width, place and the skin's carry each follow on a stiff
+		// damped spring, kept by actor: the opening keeps up with a stroke and doesn't snap from frame to frame
+		struct Opening
+		{
+			RE::FormID    actor{ 0 };
+			std::uint64_t at{ 0 };       // the frame it was last fitted in
+			float         re{ 0.0f }, reV{ 0.0f };      // the ring's radius (units), and its rate
+			float         off[2]{}, offV[2]{};          // the shaft's middle against the mouth's, across and along the slit
+			RE::NiPoint3  axis{};                       // the shaft's way in, eased
+			float         depth{ 0.0f }, carry{ 0.0f }; // the tip's depth last frame, and how far the skin is carried along the shaft
+			bool          in{ false };
+			float         rows[5][4]{};                 // as the shader takes it
+		};
+		std::vector<Opening> g_openings;
+		// where the mouth is from the back bone toward the front one; 
+		// how near the mouth a shaft must cross to be going in; the ring's and the place's springs (Hz); the share of a stroke
+		// that carries the skin, the most it is carried and how fast it eases back (s)
+		constexpr float kMouthAt = 0.35f, kMouthNear = 2.5f, kMouthHz = 12.0f;
+		constexpr float kCarryShare = 0.35f, kCarryMax = 0.45f, kCarryTau = 0.2f;
+
+		const Opening* FitOpening(RE::Actor* a_actor, RE::NiAVObject* a_root, const Capsules& a_caps, std::uint32_t a_tightAt, float a_dt)
+		{
+			if (!a_actor || !a_root) return nullptr;
+			Opening* o = nullptr;
+			for (auto& e : g_openings)
+				if (e.actor == a_actor->GetFormID()) o = &e;
+			if (!o) {
+				std::erase_if(g_openings, [](const Opening& e) { return g_frame - e.at > 600; });
+				o = &g_openings.emplace_back();
+				o->actor = a_actor->GetFormID();
+			}
+			if (o->at == g_frame && g_frame != 0) return o;  // the body's other shapes this frame
+			o->at = g_frame;
+			auto* bl = Bone(a_root, "NPC L Pussy02");
+			auto* br = Bone(a_root, "NPC R Pussy02");
+			auto* bc = Bone(a_root, "Clitoral1");
+			auto* bb = Bone(a_root, "VaginaB1");
+			auto* bd = Bone(a_root, "VaginaDeep1");
+			auto* pel = Bone(a_root, "NPC Pelvis [Pelv]");
+			if (!bl || !br || !bc || !bb || !pel) {
+				o->rows[0][3] = 0.0f;
+				return o;
+			}
+			const float        sc = std::max(pel->world.scale, 0.05f);
+			const RE::NiPoint3 L = bl->world.translate, R = br->world.translate, C = bc->world.translate, B = bb->world.translate;
+			RE::NiPoint3       X = L - R;
+			if (X.Unitize() < 1e-4f) return o;
+			RE::NiPoint3 along = C - B;
+			along -= X * along.Dot(X);
+			if (along.Unitize() < 1e-4f) return o;
+			RE::NiPoint3       N = X.Cross(along);
+			RE::NiPoint3       O = B + (C - B) * kMouthAt;
+			O += X * ((L + R) * 0.5f - O).Dot(X);
+			if (N.Dot((bd ? bd->world.translate : pel->world.translate) - O) < 0.0f) N = -N;
+			float moved = 0.0f;
+			if (auto it = g_mouths.find(a_actor->GetFormID()); it != g_mouths.end()) {
+				// the mesh's own mouth and frame, carried by the pelvis
+				const RE::NiPoint3 was = O;
+				N = pel->world.rotate * it->second.in, X = pel->world.rotate * it->second.across, along = pel->world.rotate * it->second.along;
+				N.Unitize(), X.Unitize(), along.Unitize();
+				O = pel->world * it->second.at;
+				moved = (O - was).Length();
+			}
+			// the shaft most in: where its middle line crosses the mouth's plane, and how wide it is there
+			float        bestR = 0.0f, tipDepth = 0.0f;
+			RE::NiPoint3 bestS = O, bestAxis = N;
+			bool         found = false;
+			const auto   pt = [&](const float* p) { return RE::NiPoint3{ p[0], p[1], p[2] }; };
+			for (std::uint32_t k0 = a_tightAt, ke; k0 < a_caps.n; k0 = ke) {
+				ke = k0 + 1;
+				while (ke < a_caps.n && (pt(a_caps.b[ke - 1]) - pt(a_caps.a[ke])).Length() < 1e-3f) ++ke;
+				// the tip: the end further in
+				const RE::NiPoint3 e0 = pt(a_caps.a[k0]), e1 = pt(a_caps.b[ke - 1]);
+				const float        d0 = (e0 - O).Dot(N), d1 = (e1 - O).Dot(N);
+				const bool         fwd = d1 >= d0;
+				const float        dTip = fwd ? d1 : d0, rTip = std::abs(fwd ? a_caps.b[ke - 1][3] : a_caps.a[k0][3]);
+				RE::NiPoint3       axis = fwd ? e1 - e0 : e0 - e1;
+				if (axis.Unitize() < 1e-4f || axis.Dot(N) < 0.35f) continue;  // lying along the vulva, or pointing out: not going in
+				float        r = 0.0f;
+				RE::NiPoint3 s{};
+				bool         crosses = false;
+				for (std::uint32_t k = k0; k < ke && !crosses; ++k) {
+					const RE::NiPoint3 a = pt(a_caps.a[k]), b = pt(a_caps.b[k]);
+					const float        ha = (a - O).Dot(N), hb = (b - O).Dot(N);
+					if ((ha <= 0.0f) == (hb <= 0.0f)) continue;
+					const float f = ha / (ha - hb);
+					s = a + (b - a) * f, r = std::lerp(std::abs(a_caps.a[k][3]), std::abs(a_caps.b[k][3]), f), crosses = true;
+				}
+				if (!crosses) {
+					if (dTip >= 0.0f || dTip <= -rTip) continue;  // wholly in (no end outside: not a shaft's way) or not there yet
+					const RE::NiPoint3 tip = fwd ? e1 : e0;
+					s = tip - N * dTip, r = std::sqrt(std::max(rTip * rTip - dTip * dTip, 0.0f));  // its rounded tip's cut by the plane
+				}
+				RE::NiPoint3 inPlane = s - O;
+				inPlane -= N * inPlane.Dot(N);
+				if (inPlane.Length() > kMouthNear * sc) continue;
+				if (!found || r > bestR) bestR = r, bestS = O + inPlane, tipDepth = dTip, bestAxis = axis, found = true;
+			}
+			// followed on springs (implicit: stable at any frame time)
+			const bool  was = o->in;
+			const float h = std::clamp(a_dt, 0.0f, 0.1f), w = 6.2831853f * kMouthHz;
+			const auto  follow = [&](float& x, float& v, float target) {
+				v = (v + h * w * w * (target - x)) / (1.0f + 2.0f * h * w + h * h * w * w);
+				x += h * v;
+			};
+			if (h > 0.0f) {
+				const float to[2]{ found ? (bestS - O).Dot(X) : o->off[0], found ? (bestS - O).Dot(along) : o->off[1] };
+				for (int i = 0; i < 2; ++i) {
+					if (found && !o->in && o->re < 0.02f * sc) o->off[i] = to[i], o->offV[i] = 0.0f;  // newly at the mouth: it starts where the shaft is
+					else follow(o->off[i], o->offV[i], to[i]);
+				}
+				follow(o->re, o->reV, found ? bestR : 0.0f);
+				o->re = std::max(o->re, 0.0f);
+				// the skin goes along with a stroke by a share of it, and eases back
+				if (found && o->in) o->carry += (tipDepth - o->depth) * kCarryShare;
+				o->carry *= std::exp(-h / kCarryTau);
+				o->carry = std::clamp(o->carry, -kCarryMax * sc, kCarryMax * sc);
+				if (!found) o->carry *= std::exp(-h / 0.05f);
+				o->depth = tipDepth, o->in = found;
+			}
+			// the ring is carried to the shaft from the mouth's middle by no more than its own radius: a tip that touches down
+			// beside the mouth doesn't drag the closed mouth to it
+			const float offLen = std::hypot(o->off[0], o->off[1]), offK = offLen > o->re ? o->re / std::max(offLen, 1e-6f) : 1.0f;
+			// the ring is square to the shaft: the frame handed on is turned to the shaft's own way in (eased)
+			if (found) {
+				if (!was || o->axis.SqrLength() < 0.5f) o->axis = bestAxis;
+				else o->axis += (bestAxis - o->axis) * (h / (0.08f + h));
+				o->axis.Unitize();
+			}
+			RE::NiPoint3 An = N, Ax = X - An * X.Dot(An);  // the canal's way in, not the shaft's: the vagina's own vertices are laid out round it
+			if (Ax.Unitize() < 1e-3f) An = N, Ax = X;
+			RE::NiPoint3 Al = An.Cross(Ax);
+			if (Al.Dot(along) < 0.0f) Al = -Al;
+			const RE::NiPoint3 sAt = X * (o->off[0] * offK) + along * (o->off[1] * offK);
+			const float        tipIn = std::max(o->depth, 0.0f) / std::max(An.Dot(N), 0.35f);
+			const float        rows[5][4]{ { O.x, O.y, O.z, o->re < 0.01f * sc ? 0.0f : o->re }, { Ax.x * sc, Ax.y * sc, Ax.z * sc, sAt.Dot(Ax) }, { Al.x, Al.y, Al.z, tipIn },
+				{ An.x, An.y, An.z, o->carry }, { C.x, C.y, C.z, sAt.Dot(Al) } };
+			std::memcpy(o->rows, rows, sizeof(rows));
+			if (found != was) logger::info("opening: {:08X}: a shaft {} ({:.2f} units wide at the mouth, {:.2f} across and {:.2f} along from its middle, tip {:.2f} in; the mouth {:.2f} from where its bones put it)", o->actor, found ? "goes in" : "is out", bestR, o->off[0], o->off[1], tipDepth, moved);
+			return o;
+		}
+
 		// the actor's own calf and foot as capsules (units, at scale 1): the calf a third of the way down, the ankle, the toes
 		constexpr float kCalfR = 3.8f, kAnkleR = 2.5f, kToeR = 1.6f;
 		// a thigh's flesh: its own frequency (Hz) and damping (of critical), and the most it lags its bone (units)
@@ -3412,7 +4013,7 @@ namespace SoftBody
 			const float dt = std::clamp(rawDt, 0.0f, 0.05f);  // the step the springs take (kept stable)
 			if (g_mode == 2 || g_mode == 4) {
 				SOMBody::Perf::Scope zb(SOMBody::Perf::Zone::Bones);
-				UploadBones(ctx, s);
+				UploadBones(ctx, s, a_caps.a, a_caps.b, std::min<std::uint32_t>(a_set.selfN, a_caps.n), std::min<std::uint32_t>(a_caps.n, 96));
 			}
 			D3D11_MAPPED_SUBRESOURCE m{};
 			if (SUCCEEDED(ctx->Map(g_params, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
@@ -3445,8 +4046,8 @@ namespace SoftBody
 					flags = next & 0x1FFFu;  // what the shaders get: the bits above carry the capsule groups and the smoothing
 					g_flags = next;
 				}
-				smooth = g_mode == 4 && s.skinDView && s.cageEmbedView && s.cageWorldView && s.ringView && !(flags & (1024 | 16));
-				p.caps.pad[2] = flags | (smooth ? 0x100000u : 0u) | (a_set.tightAt & 127u) << 13 | (a_set.selfN & 7u) << 21 | (a_set.thinAt & 127u) << 24;  // 13-19: where the shafts start, 24-30: where the thin capsules do  0x100000: the vertices read the smoothed displacement
+				smooth = g_mode == 4 && s.cagePoints && s.skinDView && s.cageEmbedView && s.cageWorldView && s.ringView && !(flags & (1024 | 16));
+				p.caps.pad[2] = flags | (!s.cagePoints && s.cagePtsView ? 0x80000000u : 0u) | (smooth ? 0x100000u : 0u) | (a_set.tightAt & 127u) << 13 | (a_set.selfN & 7u) << 21 | (a_set.thinAt & 127u) << 24;  // 13-19: where the shafts start, 24-30: where the thin capsules do  0x100000: the vertices read the smoothed displacement
 				flagsNow = flags;
 				for (int i = 0; i < 16; ++i)
 					for (int r = 0; r < 3; ++r) p.caps.swayR[i * 3 + r][r] = 1.0f;  // no roll
@@ -3455,6 +4056,11 @@ namespace SoftBody
 				// fast it moves (so a steady walk leaves it in place and only a change of speed sets it off); how far it trails is
 				// what the thigh's skin is moved by. The parts' table has room past the cage's parts: its last two rows carry it
 				p.caps.sway[13][0] = float(a_set.armN);
+				// the opening, as fitted this frame (after the table's rows were set to no roll, which these replace)
+				if (const auto* op = FitOpening(a_actor, root, a_caps, a_set.tightAt, rawDt))
+					for (int r = 0; r < 5; ++r) std::copy_n(op->rows[r], 4, p.caps.swayR[18 + r]);
+				else
+					for (int r = 0; r < 5; ++r) std::fill_n(p.caps.swayR[18 + r], 4, 0.0f);
 				const float thighWeight = SOMBody::Config::Get().thighWeight, thighZeta = std::min(kThighZeta * SOMBody::Config::Get().thighDamping, 0.95f);
 				for (int side = 0; side < 2; ++side) {
 					auto& T = s.thigh[side];
@@ -3539,7 +4145,60 @@ namespace SoftBody
 						ctx->CSSetShader(g_volB, nullptr, 0);
 						ctx->Dispatch(groups, 1, 1);
 					}
-				if (g_modal && SOMBody::Config::Get().modal && !s.modal.empty() && s.cageModalView && s.modalQView) {
+				const auto& cfgNow = SOMBody::Config::Get();
+				bool        xpbdRan = false;
+				if (cfgNow.xpbd && cfgNow.modal && s.xpbd.Ready()) {  // the soft parts by XPBD (Xpbd.h) in place of their modes, for comparison
+					if (!s.xpbdWas) s.xpbd.Reset();
+					std::vector<SOMBody::Xpbd::PartMaterial> mats(s.partName.size());
+					// The body's starts and stops reach the flesh through the bone springs (UploadBones), which move the lattice's anchors. The
+					// solver's own kick from a change of the anchors' speed would answer the springs' motion too, the other way, and cancel
+					// the swing: it is off (no acceleration is past this threshold, m/s^2)
+					constexpr float kNoJolt = 1.0e5f;
+					for (std::size_t k = 0; k < mats.size(); ++k) {
+						const auto& nm = s.partName[k];
+						const bool  butt = nm == "L butt" || nm == "R butt", belly = nm == "belly", breast = nm == "L breast" || nm == "R breast";
+						float       omega = 0.0f;
+						for (const auto& mp : s.modal)
+							if (mp.part == k && !mp.w.empty()) omega = mp.w[0];
+						mats[k] = SOMBody::Xpbd::MaterialFor(nm, butt ? cfgNow.buttWeight : belly ? cfgNow.bellyWeight : breast ? cfgNow.breastWeight : 1.0f, butt ? cfgNow.buttDamping : belly ? cfgNow.bellyDamping : breast ? cfgNow.breastDamping : 1.0f, omega, kNoJolt, cfgNow.travel, cfgNow.firmness);
+						// gravity: the world's pull less the share the mesh already shows, which is standing gravity in the part's frame (the chest for
+						// breasts, the pelvis below): skin space is the body standing, so its down, turned by the frame's bone, is where that sag points now
+						if (mats[k].on) {
+							constexpr float kG = 9.81f / 0.014286f;
+							const float     sag = breast ? 0.7f : 1.0f;  // how much of standing gravity's sag the mesh already shows
+							RE::NiPoint3    down{ 0.0f, 0.0f, -1.0f };
+							if (auto* data = s.skin ? s.skin->skinData.get() : nullptr; data && s.skin->bones) {
+								const char* frameBone = breast ? "NPC Spine2 [Spn2]" : "NPC Pelvis [Pelv]";
+								for (std::uint32_t i = 0; i < data->GetBoneCount(); ++i)
+									if (s.skin->bones[i] && s.skin->bones[i]->name == frameBone) {
+										const RE::NiPoint3 d = (s.skin->bones[i]->world.rotate * data->GetBoneDataSkinToBone(i).rotate) * RE::NiPoint3{ 0.0f, 0.0f, -1.0f };
+										if (const float l = d.Length(); l > 1e-4f && std::isfinite(l)) down = d / l;
+										break;
+									}
+							}
+							const RE::NiPoint3 pull = RE::NiPoint3{ 0.0f, 0.0f, -kG } - down * (kG * sag);
+							mats[k].pull[0] = pull.x, mats[k].pull[1] = pull.y, mats[k].pull[2] = pull.z;
+							if (breast) {
+								const auto& sw = nm[0] == 'R' ? s.swingR : s.swingL;
+								mats[k].swing[0] = sw.x, mats[k].swing[1] = sw.y, mats[k].swing[2] = sw.z;
+							}
+						}
+					}
+					// the colliders: everyone's hands, limbs, heads and shafts as the main shader has them, the body's own arms, then its chest
+					static float  ca[SOMBody::Xpbd::kMaxCapsules][4], cb[SOMBody::Xpbd::kMaxCapsules][4];
+					std::uint32_t capN = 0;
+					const auto    append = [&](const Capsules& a_c) {
+						for (std::uint32_t k = 0; k < a_c.n && k < 96 && capN < SOMBody::Xpbd::kMaxCapsules; ++k, ++capN)
+							std::copy_n(a_c.a[k], 4, ca[capN]), std::copy_n(a_c.b[k], 4, cb[capN]);
+					};
+					append(a_caps);
+					append(a_set.own);
+					const std::uint32_t chestAt = capN;
+					append(a_set.trunk);
+					xpbdRan = s.xpbd.Run(ctx, rawDt, mats, a_actor ? a_actor->GetScale() : 1.0f, ca, cb, capN, chestAt, std::min<std::uint32_t>(a_set.thinAt, a_caps.n), std::min<std::uint32_t>(a_set.tightAt, a_caps.n), cfgNow.grip);
+				}
+				s.xpbdWas = xpbdRan;
+				if (!xpbdRan && g_modal && cfgNow.modal && !s.modal.empty() && s.cageModalView && s.modalQView) {
 					ctx->CSSetShader(g_modal, nullptr, 0);  // the soft parts by their modes, over what the springs' points did
 					ctx->Dispatch(groups, 1, 1);
 				}
@@ -3790,6 +4449,12 @@ namespace SoftBody
 		return false;
 	}
 
+	SpringStats LastSpringStats()
+	{
+		std::scoped_lock l(g_lock);
+		return g_springLast;
+	}
+
 	int BodyCount()
 	{
 		std::scoped_lock l(g_lock);
@@ -4016,6 +4681,7 @@ namespace SoftBody
 		std::scoped_lock l(g_lock);
 		SOMBody::Perf::Scope zs(SOMBody::Perf::Zone::SoftPresent);
 		++g_frame;
+		g_springNow.peak = std::max(g_springLast.peak * 0.99f, g_springNow.offset), g_springLast = g_springNow, g_springNow = {};
 		CageWork();
 		{
 			std::vector<RE::FormID> got;
