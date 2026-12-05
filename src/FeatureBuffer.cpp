@@ -32,6 +32,7 @@
 #include "Features/ViewAtmosphere.h"
 #include "Features/VolumetricLighting.h"
 #include "Features/WaterCustomization.h"
+#include "Features/EyeShading.h"
 #include "Features/WetnessEffects.h"
 #include "State.h"
 #include "TruePBR.h"
@@ -90,5 +91,6 @@ std::pair<unsigned char*, size_t> GetFeatureBufferData(bool a_inWorld)
 		globals::state->GetFireColorBufferData(),
 		globals::features::physicalSky.cbData,
 		globals::features::viewAtmosphere.settings,
-		globals::features::waterCustomization.GetCommonBufferData());
+		globals::features::waterCustomization.GetCommonBufferData(),
+		globals::features::eyeShading.GetCommonBufferData());
 }

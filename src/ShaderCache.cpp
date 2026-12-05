@@ -17,6 +17,7 @@
 
 #include "Features/DetailMaps.h"
 #include "Features/DynamicCubemaps.h"
+#include "Features/EyeShading.h"
 #include "Features/LandscapeSeams.h"
 #include "Features/LightLimitFix.h"
 #include "Features/RenderDoc.h"
@@ -202,7 +203,9 @@ namespace SIE
 				}
 			}
 			if ((descriptor & static_cast<uint32_t>(ShaderCache::LightingShaderFlags::LandscapeSeams)) != 0) {
-				defines[lastIndex++] = { "LANDSCAPE_SEAMS", nullptr };
+				const auto technique = ShaderCache::GetLightingTechnique(descriptor);
+				const bool eye = technique == ShaderCache::LightingShaderTechniques::Envmap || technique == ShaderCache::LightingShaderTechniques::Eye;
+				defines[lastIndex++] = { eye ? "EYE_SHADING" : "LANDSCAPE_SEAMS", nullptr };
 			}
 			if ((descriptor & static_cast<uint32_t>(ShaderCache::LightingShaderFlags::Reflections)) != 0) {
 				defines[lastIndex++] = { "CUBEMAP_REFLECTIONS", nullptr };
@@ -2925,6 +2928,13 @@ namespace SIE
 		if ((descriptor & derived) != 0)
 			return;
 
+		const auto technique = static_cast<Techniques>(0x3F & (descriptor >> 24));
+		constexpr uint32_t seams = static_cast<uint32_t>(Flags::LandscapeSeams);
+		if ((descriptor & seams) != 0 && (technique == Techniques::Envmap || technique == Techniques::Eye))
+			return;
+
+		if (globals::features::eyeShading.ShouldPrecompile(descriptor))
+			std::ignore = GetPixelShader(shader, descriptor | static_cast<uint32_t>(Flags::EyeShading), true);
 		if (const auto lite = GetLiteLightingDescriptor(descriptor))
 			std::ignore = GetPixelShader(shader, lite, true);
 		if (globals::features::detailMaps.ShouldPrecompile(descriptor))
@@ -2932,8 +2942,6 @@ namespace SIE
 		if (IsReflectionsCandidate(descriptor))
 			std::ignore = GetPixelShader(shader, descriptor | static_cast<uint32_t>(Flags::Reflections), true);
 
-		constexpr uint32_t seams = static_cast<uint32_t>(Flags::LandscapeSeams);
-		const auto technique = static_cast<Techniques>(0x3F & (descriptor >> 24));
 		if ((descriptor & seams) == 0 && (descriptor & static_cast<uint32_t>(Flags::Deferred)) != 0 && globals::features::landscapeSeams.IsRenderable() &&
 			(technique == Techniques::MTLand || technique == Techniques::MTLandLODBlend))
 			std::ignore = GetPixelShader(shader, descriptor | seams, true);

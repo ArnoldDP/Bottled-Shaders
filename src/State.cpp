@@ -19,6 +19,7 @@
 #include "Features/DetailMaps.h"
 #include "Features/Effects11.h"
 #include "Features/ExponentialHeightFog.h"
+#include "Features/EyeShading.h"
 #include "Features/HDRDisplay.h"
 #include "Features/InteriorSun.h"
 #include "Features/LinearLighting.h"
@@ -84,7 +85,8 @@ void State::BeginLightingVariants(RE::BSShader* a_shader, bool a_skipPixelShader
 	detailMaps.InvalidateBindings();
 	const auto liteDescriptor = SIE::ShaderCache::GetLiteLightingDescriptor(modifiedPixelDescriptor);
 	const bool detailEligible = detailMaps.IsEligible(modifiedPixelDescriptor);
-	if (!liteDescriptor && !detailEligible)
+	const bool eyeEligible = globals::features::eyeShading.IsEligible(modifiedPixelDescriptor);
+	if (!liteDescriptor && !detailEligible && !eyeEligible)
 		return;
 
 	lightingVariant.shader = a_shader;
@@ -92,6 +94,7 @@ void State::BeginLightingVariants(RE::BSShader* a_shader, bool a_skipPixelShader
 	lightingVariant.vanillaDescriptor = currentPixelDescriptor;
 	lightingVariant.liteDescriptor = liteDescriptor;
 	lightingVariant.detailEligible = detailEligible;
+	lightingVariant.eyeEligible = eyeEligible;
 }
 
 void State::UpdateLightingVariant(RE::BSRenderPass* a_pass)
@@ -112,7 +115,16 @@ void State::UpdateLightingVariant(RE::BSRenderPass* a_pass)
 		return;
 
 	ID3D11PixelShader* target = variant.full;
-	if (variant.detailEligible && globals::features::detailMaps.BindPass(a_pass)) {
+	if (variant.eyeEligible && EyeShading::IsEyePass(variant.descriptor)) {
+		if (!variant.eyeResolved) {
+			variant.eyeResolved = true;
+			auto* eye = shaderCache->GetPixelShader(*variant.shader, variant.descriptor | static_cast<uint>(SIE::ShaderCache::LightingShaderFlags::EyeShading));
+			variant.eye = eye ? reinterpret_cast<ID3D11PixelShader*>(eye->shader) : nullptr;
+		}
+		if (variant.eye)
+			target = variant.eye;
+	}
+	if (target == variant.full && variant.detailEligible && globals::features::detailMaps.BindPass(a_pass)) {
 		if (!variant.detailResolved) {
 			variant.detailResolved = true;
 			auto* detail = shaderCache->GetPixelShader(*variant.shader, variant.descriptor | static_cast<uint>(SIE::ShaderCache::LightingShaderFlags::DetailMaps));

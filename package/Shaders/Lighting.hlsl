@@ -932,6 +932,10 @@ float GetSnowParameterY(float texProjTmp, float alpha)
 #		include "LandscapeSeams/LandscapeSeams.hlsli"
 #	endif
 
+#	if defined(EYE_SHADING)
+#		include "EyeShading/EyeShading.hlsli"
+#	endif
+
 #	if defined(EMAT) || defined(EMAT_NMS)
 #		include "ExtendedMaterials/ExtendedMaterials.hlsli"
 #	endif
@@ -1597,6 +1601,10 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	else
 	diffuseUv = uv;
 #	endif  // SPARKLE
+
+#	if defined(EYE_SHADING) && (defined(SKINNED) || !defined(MODELSPACENORMALS))
+	diffuseUv = EyeShading::GetIrisUV(diffuseUv, viewDirection, tbnTr);
+#	endif
 
 	float4 baseColor = 0;
 	float4 normal = 0;
@@ -2586,6 +2594,13 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	}
 
 #	endif  // defined (ENVMAP) || defined (MULTI_LAYER_PARALLAX) || defined(EYE)
+
+#	if defined(EYE_SHADING)
+	EyeShading::ApplyCornea(material);
+#		if defined(DYNAMIC_CUBEMAPS)
+	envColor = 0.0;
+#		endif
+#	endif
 
 	{
 		const float specularAAKernel = GetSpecularAAKernel(ddx(worldNormal.xyz), ddy(worldNormal.xyz));
@@ -3590,14 +3605,14 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	float3 wetnessReflectance = 0.0;
 #		endif
 #	endif
-#	if defined(ENVMAP) || defined(MULTI_LAYER_PARALLAX) || defined(EYE)
+#	if (defined(ENVMAP) || defined(MULTI_LAYER_PARALLAX) || defined(EYE)) && !defined(EYE_SHADING)
 #		if defined(VANILLA_FRESNEL)
 	if (!enableVanillaFresnel)
 #		endif
 		indirectLobeWeights.specular *= envMask;
 #	endif
 
-#	if !defined(TRUE_PBR)
+#	if !defined(TRUE_PBR) && !defined(EYE_SHADING)
 	if (HasSpecular()) {
 		indirectLobeWeights.specular *= MaterialData.yyy;
 		specularColor *= MaterialData.yyy;
@@ -3704,6 +3719,14 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	// Strands shade each other's sheen as well as their color: occlude specular toward the roots too.
 	specularColor *= furOcclusion;
 	indirectLobeWeights.specular *= furOcclusion;
+#	endif
+
+#	if defined(EYE_SHADING)
+	const float eyeOcclusion = EyeShading::GetLidOcclusion(uvOriginal);
+	color.xyz = ColorManagement::SceneColor::ScaleByLinear(color.xyz, eyeOcclusion);
+	specularColor *= eyeOcclusion;
+	indirectLobeWeights.diffuse *= eyeOcclusion;
+	indirectLobeWeights.specular *= eyeOcclusion;
 #	endif
 
 #	if defined(NIGHT_EYE)

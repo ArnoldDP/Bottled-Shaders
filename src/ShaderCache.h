@@ -724,6 +724,7 @@ namespace SIE
 			TruePbr = 1 << 3,
 			Deferred = 1 << 4,
 			LandscapeSeams = 1 << 5,
+			EyeShading = 1 << 5,
 			FurShells = 1 << 6,
 			FurShellsDepth = 1 << 7,
 			Reflections = 1 << 8,

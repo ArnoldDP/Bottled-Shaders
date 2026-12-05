@@ -809,6 +809,14 @@ namespace SharedData
 		float2 pad0;
 	};
 
+	struct EyeShadingSettings
+	{
+		float CorneaRoughness;
+		float CorneaReflectance;
+		float IrisDepth;
+		float ScleraOcclusion;
+	};
+
 	cbuffer FeatureData : register(b6)
 	{
 		GrassLightingSettings grassLightingSettings;
@@ -844,6 +852,7 @@ namespace SharedData
 		PhysSkyData physSkyData;
 		ViewAtmosphereSettings viewAtmosphereSettings;
 		WaterCustomizationSettings waterCustomizationSettings;
+		EyeShadingSettings eyeShadingSettings;
 	};
 
 	Texture2D<float4> DepthTexture : register(t17);
