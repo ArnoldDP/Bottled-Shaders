@@ -17,6 +17,8 @@ struct ProceduralNightSky : Feature
 		int galaxySource = 0;
 		float galaxyIntensity = 1.0f;
 		float galaxyDust = 1.0f;
+		int galaxyStyle = 0;
+		float galaxyMoonWashout = 1.0f;
 		bool showConstellations = false;
 	};
 
@@ -50,9 +52,12 @@ struct ProceduralNightSky : Feature
 
 		float3 shootingStarTail;
 		float shootingStarWidth;
+
+		uint galaxyStyle;
+		float3 galaxyPad;
 	};
 	STATIC_ASSERT_ALIGNAS_16(PerFrameData);
-	static_assert(sizeof(PerFrameData) == 96);
+	static_assert(sizeof(PerFrameData) == 112);
 
 	Settings settings;
 
@@ -122,6 +127,9 @@ private:
 	};
 
 	static float GetAuroraVisibility(const RE::Sky* a_sky);
+
+	/** @brief The share of the Milky Way left visible by the moons in the sky, from their phase, fade and elevation. */
+	float GetMoonWashout(const RE::Sky* a_sky) const;
 
 	/** @brief The aurora's light colour at luminance 1, scaled by visibility and the direct light setting; black when there is none. */
 	float3 GetAuroraLightColor(bool a_linear) const;

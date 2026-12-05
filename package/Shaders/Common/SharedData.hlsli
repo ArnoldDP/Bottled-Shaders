@@ -779,6 +779,9 @@ namespace SharedData
 
 		float3 shootingStarTail;
 		float shootingStarWidth;
+
+		uint galaxyStyle;
+		float3 galaxyPad;
 	};
 
 	struct NightEyeSettings
