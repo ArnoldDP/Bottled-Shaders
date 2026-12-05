@@ -22,7 +22,7 @@ cbuffer SunRaysData : register(b1)
 	float MaskExponent;
 	uint WeightedSteps;
 	uint UseNoise;
-	float InvScreenWidth;
+	float CompositeLength;
 	uint UsePhysicalSkyLight;
 	uint UsePhysicalSkyClouds;
 	float2 pad0;
@@ -68,20 +68,26 @@ float RadialBlur(float2 uv, float2 target, float noise)
 
 float GetNoise(float2 pixel)
 {
-	return UseNoise ? Random::InterleavedGradientNoise(pixel, SharedData::FrameCount) : 0.5;
+	return UseNoise ? Random::InterleavedGradientNoise(pixel) : 0.5;
 }
 
 #if defined(MASK)
 float main(VS_OUTPUT_POST input) : SV_Target0
 {
 	float2 uv = input.txcoord0;
-	float depth = SharedData::GetDepth(uv);
+	int2 fullPixel = int2(input.pos.xy) * 2;
+	float skyCoverage = 0.0;
+	[unroll] for (int i = 0; i < 4; i++)
+	{
+		float depth = SharedData::DepthTexture.Load(int3(fullPixel + int2(i & 1, i >> 1), 0)).x;
 #	if defined(REVERSE_Z)
-	bool isSky = FrameBuffer::IsReverseProjection() ? depth <= 0.000003 : depth >= 0.999997;
+		bool isSky = FrameBuffer::IsReverseProjection() ? depth <= 0.000003 : depth >= 0.999997;
 #	else
-	bool isSky = depth >= 0.999997;
+		bool isSky = depth >= 0.999997;
 #	endif
-	if (!isSky)
+		skyCoverage += isSky ? 0.25 : 0.0;
+	}
+	if (skyCoverage <= 0.0)
 		return 0.0;
 
 	float4 positionCS = float4(2 * float2(uv.x, -uv.y + 1) - 1, 0.5, 1);
@@ -96,7 +102,7 @@ float main(VS_OUTPUT_POST input) : SV_Target0
 	float radiusSq = tanAngleSq / max(LightBillboardTan * LightBillboardTan, 1e-8);
 	float source = pow(saturate(1.0 - radiusSq), MaskExponent);
 
-	float mask = MaskBrightness * source;
+	float mask = MaskBrightness * source * skyCoverage;
 
 #	if defined(CLOUD_SHADOWS)
 	mask *= GetCloudTransmittance(viewDirection);
@@ -122,7 +128,7 @@ float4 main(VS_OUTPUT_POST input) : SV_Target0
 {
 	float2 uv = input.txcoord0;
 	float3 direction = normalize(float3(LightUV - uv, 0.035));
-	float2 target = uv + direction.xy * (InvScreenWidth * float(StepCount) * 6.0);
+	float2 target = uv + direction.xy * CompositeLength;
 	float rays = RadialBlur(uv, target, GetNoise(input.pos.xy));
 	float3 color = ColorManagement::SRGBToWorking(RaysColor);
 #	if defined(PHYSICAL_SKY)

@@ -306,7 +306,7 @@ private:
 		float maskExponent;
 		uint32_t weightedSteps;
 		uint32_t useNoise;
-		float invScreenWidth;
+		float compositeLength;
 		uint32_t usePhysicalSkyLight;
 		uint32_t usePhysicalSkyClouds;
 		float2 pad0;

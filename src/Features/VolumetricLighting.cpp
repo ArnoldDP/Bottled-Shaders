@@ -870,8 +870,9 @@ void VolumetricLighting::DrawSunRays()
 	if (!EnsureSunRaysResources(halfTexWidth, halfTexHeight))
 		return;
 
-	static constexpr uint32_t blurSteps[3][SunRaysQualityCount] = { { 4, 4, 5, 6, 7 }, { 4, 5, 6, 6, 7 }, { 4, 5, 6, 7, 7 } };
-	static constexpr uint32_t compositeSteps[SunRaysQualityCount] = { 4, 6, 7, 8, 8 };
+	static constexpr uint32_t blurSteps[SunRaysQualityCount] = { 8, 10, 12, 16, 24 };
+	static constexpr uint32_t compositeSteps[SunRaysQualityCount] = { 8, 10, 12, 16, 24 };
+	static constexpr float compositeLengthPixels[SunRaysQualityCount] = { 24.0f, 36.0f, 42.0f, 48.0f, 48.0f };
 	static constexpr float shortBlur[SunRaysShapeCount] = { 0.15f, 0.3f, 0.6f, 0.3f, 0.9f };
 	static constexpr float longBlur[SunRaysShapeCount] = { 0.4f, 0.7f, 0.6f, 1.0f, 0.9f };
 	const int quality = std::clamp(settings.RaysQuality, 0, SunRaysQualityCount - 1);
@@ -883,7 +884,7 @@ void VolumetricLighting::DrawSunRays()
 	data.lightDirection = { light.direction.x, light.direction.y, light.direction.z };
 	data.lightBillboardTan = light.billboardTan;
 	data.maskExponent = light.maskExponent;
-	data.invScreenWidth = 1.0f / std::max(resolution.x, 1.0f);
+	data.compositeLength = compositeLengthPixels[quality] / std::max(resolution.x, 1.0f);
 
 	Effects11Util::D3D11ScopedPostFxBackup stateBackup;
 	stateBackup.Save(context);
@@ -919,22 +920,22 @@ void VolumetricLighting::DrawSunRays()
 	drawPass(sunRaysMaskPS.get(), sunRaysTexA->rtv.get(), nullptr, halfViewport, nullptr, "VolumetricLighting::SunRays Mask");
 
 	data.blurFactor = shortBlur[shape];
-	data.stepCount = blurSteps[0][quality];
+	data.stepCount = blurSteps[quality];
 	drawPass(sunRaysBlurPS.get(), sunRaysTexB->rtv.get(), sunRaysTexA->srv.get(), halfViewport, nullptr, "VolumetricLighting::SunRays Blur 1");
 
 	data.blurFactor = longBlur[shape];
-	data.stepCount = blurSteps[1][quality];
+	data.stepCount = blurSteps[quality];
 	data.weightedSteps = 1;
 	data.useNoise = 1;
 	drawPass(sunRaysBlurPS.get(), sunRaysTexA->rtv.get(), sunRaysTexB->srv.get(), halfViewport, nullptr, "VolumetricLighting::SunRays Blur 2");
 
 	data.blurFactor = shortBlur[shape];
-	data.stepCount = blurSteps[2][quality];
+	data.stepCount = blurSteps[quality];
 	data.weightedSteps = 0;
 	drawPass(sunRaysBlurPS.get(), sunRaysTexB->rtv.get(), sunRaysTexA->srv.get(), halfViewport, nullptr, "VolumetricLighting::SunRays Blur 3");
 
 	data.stepCount = compositeSteps[quality];
-	data.useNoise = quality == 0;
+	data.useNoise = 0;
 	drawPass(sunRaysCompositePS.get(), main.RTV, sunRaysTexB->srv.get(), viewport, sunRaysBlendState.get(), "VolumetricLighting::SunRays Composite");
 
 	ID3D11ShaderResourceView* nullSRV = nullptr;
