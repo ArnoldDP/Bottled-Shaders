@@ -58,13 +58,16 @@ struct RadianceCascades : public Feature
 		bool Enabled = false;                    ///< Off by default while the feature is in alpha.
 		int ExteriorResolution = kExteriorHalf;  ///< ExteriorResolution: half or quarter of Skylighting's grid per axis.
 		int CascadeCount = 4;                    ///< Screen-space cascades; each reaches four times further than the last.
-		float BaseInterval = 4.0f;               ///< Ray length of cascade 0, in half-resolution pixels.
-		int StepCount = 6;                       ///< Depth samples per ray interval.
-		float Thickness = 30.0f;                 ///< Assumed depth of surfaces seen on screen, game units.
-		float Strength = 1.0f;                   ///< Multiplier on the gathered light.
-		int AOCascades = 2;                      ///< Cascades whose occlusion counts toward AO; more gives broader, darker AO.
+		float BaseInterval = 32.0f;               ///< Ray length of cascade 0, in half-resolution pixels.
+		int StepCount = 2;                       ///< Depth samples per ray interval.
+		float Thickness = 1.0f;                 ///< Assumed depth of surfaces seen on screen, game units.
+		float Strength = 0.51f;                   ///< Multiplier on the gathered light.
+		int AOCascades = 3;                      ///< Cascades whose occlusion counts toward AO; more gives broader, darker AO.
 		bool ReplaceSSGI = true;                 ///< Feed Screen Space GI's composite with this result instead of its own trace.
 		float Temporal = 0.85f;                  ///< Share of last frame kept each frame; averages out the probe jitter.
+		bool FarLayer = true;                    ///< Outdoor far layer on Skylighting's grid; needs Skylighting.
+		float FarBounce = 0.01f;                  ///< Albedo assumed for surfaces around each far cell.
+		float FarSky = 0.01f;                     ///< Sky light in the far layer; leave at 0 while the game's ambient is kept.
 	} settings;
 
 private:
@@ -97,6 +100,11 @@ private:
 		float _pad1;
 		float RcpTextureSize[2];
 		float _pad2[2];
+		uint FarDims[3];
+		uint FarEnabled;
+		float FarBounce;
+		float FarSky;
+		float _pad3[2];
 	};
 	static_assert(sizeof(PassCB) % 16 == 0, "PassCB must be 16-byte aligned");
 
@@ -104,6 +112,10 @@ private:
 	/// Clamps settings read from disk or the menu into their valid ranges.
 	void ValidateSettings();
 	bool ShadersReady() const { return prepCS && cascadeCS && resolveCS && packCS; }
+	/// (Re)creates the far-layer texture for the chosen resolution; no-op when it already matches.
+	void SetupFarResources();
+	/// Whether the far layer can be built this frame: enabled, outdoors, with Skylighting's probes.
+	bool FarLayerActive() const;
 
 	eastl::unique_ptr<ConstantBuffer> passCB = nullptr;
 	eastl::unique_ptr<Texture2D> texDepthNormal[2] = { nullptr, nullptr };  ///< Half res view z and normal; this frame and last.
@@ -121,6 +133,9 @@ private:
 	winrt::com_ptr<ID3D11ComputeShader> cascadeCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> resolveCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> packCS = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> farCS = nullptr;
+	eastl::unique_ptr<Texture3D> texFar = nullptr;  ///< Far layer ambient cubes, six faces stacked along z.
+	uint farDims[3] = { 0, 0, 0 };
 	uint outputSize[2] = { 0, 0 };
 	uint cascadeTexSize[2] = { 0, 0 };
 };

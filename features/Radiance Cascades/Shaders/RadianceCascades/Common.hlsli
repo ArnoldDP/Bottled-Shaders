@@ -39,6 +39,12 @@ cbuffer RCPerPass : register(b1)
 
 	float2 RcpTextureSize;  // 1 / allocated size of the work-grid textures; WorkSize may cover only part of them
 	float2 _pad2;
+
+	uint3 FarDims;       // far layer cells per axis; the texture stacks six faces along z
+	uint FarEnabled;     // 1 when the far layer was built this frame (exteriors with Skylighting)
+	float FarBounce;     // albedo of surfaces the far layer assumes around each cell
+	float FarSky;        // weight of sky light in the far layer; 0 while the game's ambient is kept
+	float2 _pad3;
 };
 
 static const uint kProbeSpacing0 = 2;
