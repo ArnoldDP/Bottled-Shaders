@@ -52,6 +52,7 @@ struct RadianceReflections : public Feature
 		float RoughnessCutoff = 0.5f;  ///< Surfaces rougher than this keep the cubemap.
 		float EdgeFade = 0.1f;         ///< Share of the screen, from each border, over which reflections fade out.
 		float Strength = 1.0f;         ///< Multiplier on the traced reflection.
+		float Occlusion = 1.0f;        ///< How much rays that hit the back of a surface darken the cubemap fallback.
 	} settings;
 
 private:
@@ -71,7 +72,8 @@ private:
 		float RoughnessCutoff;
 		float EdgeFade;
 		float Strength;
-		float _pad0[2];
+		float OcclusionStrength;
+		float _pad0;
 	};
 	static_assert(sizeof(PassCB) % 16 == 0, "PassCB must be 16-byte aligned");
 

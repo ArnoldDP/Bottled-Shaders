@@ -24,8 +24,9 @@ cbuffer RRPerPass : register(b1)
 	float RoughnessCutoff;  // surfaces rougher than this are not traced
 
 	float EdgeFade;   // share of the screen, from each border, over which hits fade out
-	float Strength;   // multiplier on the traced reflection
-	float2 _pad0;
+	float Strength;           // multiplier on the traced reflection
+	float OcclusionStrength;  // how much back-facing hits darken the cubemap, 0..1
+	float _pad0;
 };
 
 SamplerState samplerPointClamp : register(s0);

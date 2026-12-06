@@ -1,5 +1,5 @@
 // Upsamples the half-resolution reflection to full resolution for the deferred composite
-// (RrTexture there): rgb linear radiance, a confidence.
+// (RrTexture there): rgb premultiplied traced radiance, a cubemap weight (see TraceCS).
 //
 // A 3x3 neighbourhood of work pixels is filtered with weights from distance, depth and normal
 // similarity. The filter's width follows the surface's roughness relative to the cutoff: mirrors

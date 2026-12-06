@@ -17,7 +17,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	Thickness,
 	RoughnessCutoff,
 	EdgeFade,
-	Strength)
+	Strength,
+	Occlusion)
 
 namespace
 {
@@ -57,6 +58,7 @@ void RadianceReflections::ValidateSettings()
 	settings.RoughnessCutoff = std::clamp(settings.RoughnessCutoff, 0.05f, 1.0f);
 	settings.EdgeFade = std::clamp(settings.EdgeFade, 0.01f, 0.5f);
 	settings.Strength = std::clamp(settings.Strength, 0.0f, 4.0f);
+	settings.Occlusion = std::clamp(settings.Occlusion, 0.0f, 1.0f);
 }
 
 void RadianceReflections::DrawSettings()
@@ -83,6 +85,9 @@ void RadianceReflections::DrawSettings()
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("edge_fade_tooltip"), "How far from the screen borders reflections fade into the cubemap."));
 	ImGui::SliderFloat(T(TKEY("strength"), "Strength"), &settings.Strength, 0.0f, 4.0f, "%.2f");
+	ImGui::SliderFloat(T(TKEY("occlusion"), "Occlusion"), &settings.Occlusion, 0.0f, 1.0f, "%.2f");
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("occlusion_tooltip"), "Darkens cubemap reflections where rays run into the back of an object, so they do not shine through walls or from under furniture."));
 
 	ValidateSettings();
 }
@@ -249,6 +254,7 @@ void RadianceReflections::Draw()
 	cb.RoughnessCutoff = settings.RoughnessCutoff;
 	cb.EdgeFade = settings.EdgeFade;
 	cb.Strength = settings.Strength;
+	cb.OcclusionStrength = settings.Occlusion;
 	passCB->Update(&cb, sizeof(cb));
 
 	ID3D11Buffer* cbs[] = { passCB->CB() };

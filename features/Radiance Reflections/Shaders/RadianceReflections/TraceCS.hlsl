@@ -1,7 +1,10 @@
 // One deterministic ray per work pixel along the mirror reflection direction. Roughness is not
 // sampled stochastically: the hit is shaded from a radiance mip matched to the reflection cone's
 // footprint, so the result has no noise to denoise and stays stable from frame to frame.
-// Output: rgb linear radiance, a confidence (0 = no usable hit, the composite keeps its cubemap).
+// Output, premultiplied so the upsample filters it linearly: rgb = traced radiance x confidence,
+// a = weight left for the composite's cubemap, (1 - confidence) x occlusion. A ray that runs into
+// the back of a surface lowers the occlusion term, so the cubemap does not shine through walls
+// and from under furniture. The composite computes cubemap x a + rgb.
 
 #include "RadianceReflections/Common.hlsli"
 
@@ -30,7 +33,7 @@ float SceneZ(float2 uv)
 
 	// Rough surfaces and the sky (marked fully rough by the prep) keep the cubemap; skipping them early is what keeps matte scenes cheap.
 	if (roughness >= RoughnessCutoff) {
-		OutReflection[dtid.xy] = 0;
+		OutReflection[dtid.xy] = float4(0, 0, 0, 1);
 		return;
 	}
 
@@ -89,7 +92,7 @@ float SceneZ(float2 uv)
 	}
 
 	if (hitT < 0) {
-		OutReflection[dtid.xy] = 0;
+		OutReflection[dtid.xy] = float4(0, 0, 0, 1);
 		return;
 	}
 
@@ -103,13 +106,18 @@ float SceneZ(float2 uv)
 	const float mip = min(log2(max(footprint, 1.0)), kRadianceMips - 1);
 	const float3 radiance = Radiance.SampleLevel(samplerLinearClamp, hitTexUV, mip).rgb;
 
-	// Confidence: fade near the screen edges, near the end of the ray, on back-facing hits, and
-	// toward the roughness cutoff, so the cubemap takes over smoothly instead of popping.
+	// Trust in the hit: fades near the screen edges, near the end of the ray and toward the
+	// roughness cutoff, so the cubemap takes over smoothly instead of popping.
 	const float2 edge = min(hitUV, 1 - hitUV);
-	float confidence = saturate(min(edge.x, edge.y) / max(EdgeFade, 1e-3));
-	confidence *= 1 - smoothstep(0.75, 1.0, hitT / MaxDistance);
-	confidence *= saturate(-dot(hitN, R) * 4.0);
-	confidence *= 1 - smoothstep(RoughnessCutoff * 0.7, RoughnessCutoff, roughness);
+	float trust = saturate(min(edge.x, edge.y) / max(EdgeFade, 1e-3));
+	trust *= 1 - smoothstep(0.75, 1.0, hitT / MaxDistance);
+	trust *= 1 - smoothstep(RoughnessCutoff * 0.7, RoughnessCutoff, roughness);
 
-	OutReflection[dtid.xy] = float4(radiance * Strength, confidence);
+	// A front-facing hit is shown; a back-facing one means the ray ran into the far side of
+	// something, so instead of showing it, it occludes the cubemap.
+	const float facing = saturate(-dot(hitN, R) * 4.0);
+	const float confidence = trust * facing;
+	const float occlusion = 1 - trust * (1 - facing) * OcclusionStrength;
+
+	OutReflection[dtid.xy] = float4(radiance * Strength * confidence, (1 - confidence) * occlusion);
 }
