@@ -1202,7 +1202,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	{
 		furSample = FurShells::TexShell.SampleBias(SampColorSampler, uv, SharedData::MipBias);
 		furCoverage = FurShells::GetCoverage(FurShells::GetStrandAlpha(furSample), FurShells::GetThreshold(input.FurShell), uv);
-		if (FurShells::IsRootCovered(input.FurRoot, fwidth(input.FurRoot.w)) || furCoverage.Value < screenNoise)
+		if (FurShells::IsRootCovered(input.FurRoot) || furCoverage.Value < screenNoise)
 			discard;
 	}
 #		if !defined(MODELSPACENORMALS)
