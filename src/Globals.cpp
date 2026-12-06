@@ -44,6 +44,7 @@
 #include "Features/RenderDoc.h"
 #include "Features/ReverseZ.h"
 #include "Features/RadianceCascades.h"
+#include "Features/RadianceReflections.h"
 #include "Features/ScreenSpaceGI.h"
 #include "Features/ScreenSpaceReflections.h"
 #include "Features/ScreenSpaceShadows.h"
@@ -106,6 +107,7 @@ namespace globals
 		RainRefraction rainRefraction{};
 		NRD nrd{};
 		RadianceCascades radianceCascades{};
+		RadianceReflections radianceReflections{};
 		ScreenSpaceGI screenSpaceGI{};
 		ScreenSpaceReflections screenSpaceReflections{};
 		ScreenSpaceShadows screenSpaceShadows{};

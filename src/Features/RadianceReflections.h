@@ -1,0 +1,97 @@
+#pragma once
+
+#include "Buffer.h"
+
+/// Cheap, stable specular reflections: one deterministic screen-space ray per half-resolution
+/// pixel along the mirror direction, with roughness from a mipped radiance chain instead of
+/// stochastic sampling, so no denoiser is needed. Hits fade by confidence into the cubemap the
+/// composite already computes. Sits beside Screen Space Reflections: it reflects only while
+/// that feature is off.
+struct RadianceReflections : public Feature
+{
+	virtual inline std::string GetName() override { return "Radiance Reflections"; }
+	virtual inline std::string GetShortName() override { return "RadianceReflections"; }
+	virtual inline std::string_view GetCategory() const override { return FeatureCategories::kLighting; }
+	virtual inline std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
+	{
+		return {
+			"Experimental low-cost reflections without a denoiser.",
+			{
+				"One stable ray per pixel, no noise or smearing",
+				"Roughness from blurred scene mips",
+				"Fades smoothly into cubemap reflections",
+			}
+		};
+	}
+
+	virtual void RestoreDefaultSettings() override;
+	virtual void LoadSettings(json& o_json) override;
+	virtual void SaveSettings(json& o_json) override;
+	virtual void DrawSettings() override;
+	virtual bool HasDebugSection() const override { return true; }
+	virtual void DrawDebugSection() override;
+
+	virtual void SetupResources() override;
+	virtual void ClearShaderCache() override;
+
+	/** @brief Traces this frame's reflections. Called from the deferred pass before the composite. */
+	void Draw();
+
+	/** @brief True when this frame's result reaches the composite: enabled, shaders compiled, and Screen Space Reflections off. */
+	bool Reflects() const;
+
+	/** @brief Full-resolution reflection (rgb) and confidence (a) for the deferred composite, or null when not reflecting this frame. */
+	ID3D11ShaderResourceView* GetCompositeSRV() const;
+
+	struct Settings
+	{
+		bool Enabled = false;          ///< Off by default while the feature is in alpha.
+		float MaxDistance = 1500.0f;   ///< Longest reflection ray, game units.
+		int StepCount = 16;            ///< Depth samples per ray before refinement; the main cost control.
+		float Thickness = 20.0f;       ///< Assumed depth of surfaces seen on screen, game units.
+		float RoughnessCutoff = 0.5f;  ///< Surfaces rougher than this keep the cubemap.
+		float EdgeFade = 0.1f;         ///< Share of the screen, from each border, over which reflections fade out.
+		float Strength = 1.0f;         ///< Multiplier on the traced reflection.
+	} settings;
+
+private:
+	static constexpr uint kRadianceMips = 6;  ///< Mirrors kRadianceMips in TraceCS.hlsl.
+
+	struct alignas(16) PassCB
+	{
+		float NDCToViewMul[2];
+		float NDCToViewAdd[2];
+		uint WorkSize[2];
+		float RcpWorkSize[2];
+		float FullUVScale[2];
+		float RcpTextureSize[2];
+		float MaxDistance;
+		uint StepCount;
+		float Thickness;
+		float RoughnessCutoff;
+		float EdgeFade;
+		float Strength;
+		float _pad0[2];
+	};
+	static_assert(sizeof(PassCB) % 16 == 0, "PassCB must be 16-byte aligned");
+
+	void CompileShaders();
+	/// Clamps settings read from disk or the menu into their valid ranges.
+	void ValidateSettings();
+	bool ShadersReady() const { return prepCS && traceCS && packCS; }
+
+	eastl::unique_ptr<ConstantBuffer> passCB = nullptr;
+	eastl::unique_ptr<Texture2D> texDepth = nullptr;        ///< Half res view z.
+	eastl::unique_ptr<Texture2D> texNormalRough = nullptr;  ///< Half res view normal and roughness.
+	eastl::unique_ptr<Texture2D> texRadiance = nullptr;     ///< Half res lit radiance with a mip chain.
+	winrt::com_ptr<ID3D11UnorderedAccessView> uavRadianceMip0 = nullptr;
+	eastl::unique_ptr<Texture2D> texReflection = nullptr;   ///< Half res traced reflection and confidence.
+	eastl::unique_ptr<Texture2D> texPacked = nullptr;       ///< Full res reflection for the deferred composite.
+	bool packedReady = false;
+	winrt::com_ptr<ID3D11SamplerState> pointSampler = nullptr;
+	winrt::com_ptr<ID3D11SamplerState> linearSampler = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> prepCS = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> traceCS = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> packCS = nullptr;
+	uint outputSize[2] = { 0, 0 };
+};

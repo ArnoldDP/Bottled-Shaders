@@ -4,6 +4,7 @@
 #include "Features/ScreenSpaceGI.h"
 #include "Features/Skylighting.h"
 #include "Globals.h"
+#include "Profiler.h"
 #include "State.h"
 #include "Utils/DebugSection.h"
 #include "Utils/Game.h"
@@ -27,6 +28,18 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	InteriorLayer,
 	InteriorStrength,
 	InteriorBlend)
+
+namespace
+{
+	/// Times one stage as its own row in the CS profiler (passes there do not nest).
+	struct ProfilePass
+	{
+		explicit ProfilePass(std::string_view name) { globals::profiler->BeginPass(name); }
+		~ProfilePass() { globals::profiler->EndPass(); }
+		ProfilePass(const ProfilePass&) = delete;
+		ProfilePass& operator=(const ProfilePass&) = delete;
+	};
+}
 
 #define I18N_KEY_PREFIX "feature.radiance_cascades."
 
@@ -298,6 +311,7 @@ bool RadianceCascades::InteriorLayerActive() const
 void RadianceCascades::DrawInterior(PassCB& cb)
 {
 	TracyD3D11Zone(globals::state->tracyCtx, "RadianceCascades - Interior Layer");
+	ProfilePass profilePass("RadianceCascades::InteriorLayer");
 	auto context = globals::d3d::context;
 
 	// The caches hold world positions; another cell can reuse the same coordinates.
@@ -540,6 +554,7 @@ void RadianceCascades::Draw()
 	// Prep: half-resolution depth, normal and radiance.
 	{
 		TracyD3D11Zone(globals::state->tracyCtx, "RadianceCascades - Prep");
+		ProfilePass profilePass("RadianceCascades::Prep");
 		passCB->Update(&cb, sizeof(cb));
 		ID3D11ShaderResourceView* srvs[] = {
 			Util::GetCurrentSceneDepthSRV(),
@@ -564,6 +579,7 @@ void RadianceCascades::Draw()
 	// Far layer: rebuilt from Skylighting's probes every frame.
 	if (farActive) {
 		TracyD3D11Zone(globals::state->tracyCtx, "RadianceCascades - Far Layer");
+		ProfilePass profilePass("RadianceCascades::FarLayer");
 		passCB->Update(&cb, sizeof(cb));
 		const auto& skylighting = globals::features::skylighting;
 		ID3D11ShaderResourceView* srvs[] = { skylighting.texProbeArray->srv.get(), skylighting.texShadowVisibility->srv.get() };
@@ -579,6 +595,7 @@ void RadianceCascades::Draw()
 	int write = 0;
 	{
 		TracyD3D11Zone(globals::state->tracyCtx, "RadianceCascades - Cascades");
+		ProfilePass profilePass("RadianceCascades::Cascades");
 		context->CSSetShader(cascadeCS.get(), nullptr, 0);
 		for (int c = settings.CascadeCount - 1; c >= 0; --c) {
 			const uint spacing = kProbeSpacing0 << c;
@@ -618,6 +635,7 @@ void RadianceCascades::Draw()
 	// Resolve cascade 0 (the last one written) into per-pixel irradiance and AO.
 	{
 		TracyD3D11Zone(globals::state->tracyCtx, "RadianceCascades - Resolve");
+		ProfilePass profilePass("RadianceCascades::Resolve");
 		cb.CascadeIndex = 0;
 		cb.ProbeSpacing = kProbeSpacing0;
 		cb.TileSize = kTile0;
@@ -648,6 +666,7 @@ void RadianceCascades::Draw()
 	// Upsample to full resolution for the deferred composite.
 	if (LightsScene()) {
 		TracyD3D11Zone(globals::state->tracyCtx, "RadianceCascades - Pack");
+		ProfilePass profilePass("RadianceCascades::Pack");
 		ID3D11ShaderResourceView* srvs[] = { Util::GetCurrentSceneDepthSRV(), depthNormal->srv.get(), irradianceAO->srv.get() };
 		ID3D11UnorderedAccessView* uavs[] = { texPacked->uav.get() };
 		context->CSSetShaderResources(0, 3, srvs);

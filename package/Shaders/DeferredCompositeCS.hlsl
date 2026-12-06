@@ -107,6 +107,18 @@ bool RcActive()
 }
 #endif
 
+#if defined(RADIANCE_REFLECTIONS)
+// Radiance Reflections at full resolution: rgb linear specular radiance, confidence in w. Bound only
+// while it reflects (Screen Space Reflections off); an unbound slot reports zero size.
+Texture2D<float4> RrTexture : register(t27);
+
+bool RrActive()
+{
+	uint w, h;
+	RrTexture.GetDimensions(w, h);
+	return w > 0;
+}
+#endif
 #if defined(SSGI)
 Texture2D<float4> SsgiTexture : register(t9);
 #	if defined(SSGI_SH)
@@ -444,6 +456,13 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 				float tracedAvailability = saturate(specNormHitDist / NRD_EPS);
 				float3 fallbackIrradiance = finalIrradiance * SharedData::ssrSettings.SpecCubemapMult;
 				finalIrradiance = lerp(fallbackIrradiance, tracedSpecular, tracedAvailability);
+			}
+#	endif
+
+#	if defined(RADIANCE_REFLECTIONS)
+			if (RrActive()) {
+				const float4 rr = RrTexture[dispatchID.xy];
+				finalIrradiance = lerp(finalIrradiance, rr.rgb, rr.a);
 			}
 #	endif
 

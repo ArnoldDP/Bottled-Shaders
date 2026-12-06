@@ -21,6 +21,7 @@ struct PhysicalSky;
 struct RainRefraction;
 struct NRD;
 struct RadianceCascades;
+struct RadianceReflections;
 struct ScreenSpaceGI;
 struct ScreenSpaceReflections;
 struct ScreenSpaceShadows;
@@ -139,6 +140,7 @@ namespace globals
 		extern RainRefraction rainRefraction;
 		extern NRD nrd;
 		extern RadianceCascades radianceCascades;
+		extern RadianceReflections radianceReflections;
 		extern ScreenSpaceGI screenSpaceGI;
 		extern ScreenSpaceReflections screenSpaceReflections;
 		extern ScreenSpaceShadows screenSpaceShadows;
