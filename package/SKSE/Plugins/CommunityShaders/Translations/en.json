@@ -4362,7 +4362,7 @@
     "feature.reverse_z.summary.3": "Improves depth-based effects at long range",
     "feature.reverse_z.summary.4": "Costs extra video memory and depth bandwidth",
     "feature.reverse_z.viewport_bias_shift": "Depth Bias Reduction",
-    "feature.reverse_z.viewport_bias_shift_tooltip": "Halves the game's fixed depth offsets for decals, water and similar overlays this many times.\nThose offsets were sized for a 24-bit depth buffer and are far larger than the floating-point buffer needs, which lets decals and water show through thin geometry at a distance.\nRaise it until overlays start to flicker, then step back one. 0 keeps the game's offsets.",
+    "feature.reverse_z.viewport_bias_shift_tooltip": "Halves the depth offset of decals, body overlays and similar surfaces this many times.\nThe offset already grows with distance instead of distance squared, so overlays stay behind clothing and thin geometry at range. Raise this only if they still show through.\nStep back one if overlays start to flicker. 0 keeps the full offset.",
     "feature.scene_manager.applying_now": "Applying Now",
     "feature.scene_manager.channel.all": "All",
     "feature.scene_manager.channel.alpha": "A",
