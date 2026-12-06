@@ -1,8 +1,6 @@
-// Upsamples the half-resolution irradiance + AO to full resolution, depth-aware, and packs it the
-// way Screen Space GI's denoiser output is packed (YCoCg radiance, AO in w), so SSGI's composite
-// and the deferred composite consume it unchanged.
+// Upsamples the half-resolution irradiance + AO to full resolution, depth-aware, for the deferred
+// composite (RcTexture there): rgb irradiance / pi in linear units, AO in w.
 
-#include "NRD/NRDReblurSH.hlsli"
 #include "RadianceCascades/Common.hlsli"
 
 Texture2D<float> FullDepth : register(t0);
@@ -36,5 +34,5 @@ RWTexture2D<float4> OutPacked : register(u0);
 	}
 	acc /= max(wsum, 1e-4);
 
-	OutPacked[dtid.xy] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(acc.rgb, acc.a, true);
+	OutPacked[dtid.xy] = float4(max(acc.rgb, 0), saturate(acc.a));
 }
