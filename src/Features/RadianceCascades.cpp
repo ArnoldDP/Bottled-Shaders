@@ -1,6 +1,7 @@
 #include "RadianceCascades.h"
 
 #include "Deferred.h"
+#include "Features/ScreenSpaceGI.h"
 #include "Globals.h"
 #include "State.h"
 #include "Utils/DebugSection.h"
@@ -15,7 +16,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	StepCount,
 	Thickness,
 	Strength,
-	AOCascades)
+	AOCascades,
+	ReplaceSSGI,
+	Temporal)
 
 #define I18N_KEY_PREFIX "feature.radiance_cascades."
 
@@ -44,13 +47,20 @@ void RadianceCascades::ValidateSettings()
 	settings.Thickness = std::clamp(settings.Thickness, 1.0f, 500.0f);
 	settings.Strength = std::clamp(settings.Strength, 0.0f, 10.0f);
 	settings.AOCascades = std::clamp(settings.AOCascades, 1, kMaxCascades);
+	settings.Temporal = std::clamp(settings.Temporal, 0.0f, 0.95f);
 }
 
 void RadianceCascades::DrawSettings()
 {
 	ImGui::Checkbox(T(TKEY("enabled"), "Enabled"), &settings.Enabled);
 	if (auto _tt = Util::HoverTooltipWrapper())
-		ImGui::Text("%s", T(TKEY("enabled_tooltip"), "Experimental. Runs alongside Screen Space GI for comparison and does not yet light the scene."));
+		ImGui::Text("%s", T(TKEY("enabled_tooltip"), "Experimental indirect lighting and AO."));
+
+	ImGui::Checkbox(T(TKEY("replace_ssgi"), "Light the Scene"), &settings.ReplaceSSGI);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("replace_ssgi_tooltip"), "Replaces Screen Space GI's trace with this result, using SSGI's own settings for how it is applied. Needs Screen Space GI enabled with spherical harmonics off."));
+	if (settings.Enabled && settings.ReplaceSSGI && !ReplacesSSGI())
+		ImGui::TextColored(ImGui::GetStyle().Colors[ImGuiCol_PlotHistogram], "%s", T(TKEY("replace_ssgi_unavailable"), "Not lighting the scene: enable Screen Space GI and turn off its spherical harmonics."));
 
 	ImGui::SeparatorText(T(TKEY("near_layer"), "Near Layer"));
 	ImGui::SliderInt(T(TKEY("cascade_count"), "Cascades"), &settings.CascadeCount, 1, kMaxCascades);
@@ -69,6 +79,9 @@ void RadianceCascades::DrawSettings()
 	ImGui::SliderInt(T(TKEY("ao_cascades"), "AO Range"), &settings.AOCascades, 1, kMaxCascades);
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("ao_cascades_tooltip"), "How many cascades darken the AO. Higher spreads it further from corners."));
+	ImGui::SliderFloat(T(TKEY("temporal"), "Temporal Smoothing"), &settings.Temporal, 0.0f, 0.95f, "%.2f");
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("temporal_tooltip"), "How much of the previous frame is kept. Higher hides the probe grid but trails more in motion."));
 
 	ImGui::SeparatorText(T(TKEY("far_layer"), "Far Layer"));
 	ImGui::RadioButton(T(TKEY("exterior_half"), "Half Resolution"), &settings.ExteriorResolution, kExteriorHalf);
@@ -92,7 +105,8 @@ void RadianceCascades::DrawDebugSection()
 
 	static float debugRescale = .3f;
 	ImGui::SliderFloat(T(TKEY("view_resize"), "View Resize"), &debugRescale, 0.f, 1.f);
-	BUFFER_VIEWER_NODE(texIrradianceAO, debugRescale)
+	BUFFER_VIEWER_NODE(texIrradianceAO[current ^ 1], debugRescale)
+	BUFFER_VIEWER_NODE(texPacked, debugRescale)
 	BUFFER_VIEWER_NODE(texRadiance, debugRescale)
 	BUFFER_VIEWER_NODE(texCascade[0], debugRescale)
 	BUFFER_VIEWER_NODE(texCascade[1], debugRescale)
@@ -138,8 +152,11 @@ void RadianceCascades::SetupResources()
 		return tex;
 	};
 
-	texDepthNormal = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R32G32B32A32_FLOAT, 1, "RadianceCascades::DepthNormal");
-	texIrradianceAO = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceCascades::IrradianceAO");
+	texDepthNormal[0] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R32G32B32A32_FLOAT, 1, "RadianceCascades::DepthNormalA");
+	texDepthNormal[1] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R32G32B32A32_FLOAT, 1, "RadianceCascades::DepthNormalB");
+	texIrradianceAO[0] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceCascades::IrradianceAOA");
+	texIrradianceAO[1] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceCascades::IrradianceAOB");
+	texPacked = makeTex(mainDesc.Width, mainDesc.Height, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceCascades::Packed");
 
 	// Radiance needs a render-target binding for GenerateMips, so its mip-0 UAV is made by hand.
 	texRadiance = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 6, "RadianceCascades::Radiance", true);
@@ -195,19 +212,37 @@ void RadianceCascades::CompileShaders()
 	prepCS = compile(L"Data\\Shaders\\RadianceCascades\\PrepCS.hlsl");
 	cascadeCS = compile(L"Data\\Shaders\\RadianceCascades\\CascadeCS.hlsl");
 	resolveCS = compile(L"Data\\Shaders\\RadianceCascades\\ResolveCS.hlsl");
+	packCS = compile(L"Data\\Shaders\\RadianceCascades\\PackCS.hlsl");
 	if (!ShadersReady())
 		logger::warn("[RadianceCascades] A near layer shader failed to compile; the feature stays inactive.");
 }
 
 ID3D11ShaderResourceView* RadianceCascades::GetOutputSRV() const
 {
-	return (loaded && settings.Enabled && ShadersReady() && texIrradianceAO) ? texIrradianceAO->srv.get() : nullptr;
+	return (loaded && settings.Enabled && ShadersReady() && hasHistory) ? texIrradianceAO[current ^ 1]->srv.get() : nullptr;
+}
+
+bool RadianceCascades::ReplacesSSGI() const
+{
+	const auto& ssgi = globals::features::screenSpaceGI;
+	return loaded && settings.Enabled && settings.ReplaceSSGI && ShadersReady() &&
+	       ssgi.loaded && ssgi.settings.Enabled && !ssgi.settings.EnableSH;
+}
+
+ID3D11ShaderResourceView* RadianceCascades::GetPackedSRV() const
+{
+	return packedReady ? texPacked->srv.get() : nullptr;
 }
 
 void RadianceCascades::Draw()
 {
-	if (!settings.Enabled || !ShadersReady() || !texIrradianceAO || globals::state->isMapMenuOpen)
+	packedReady = false;
+	if (!settings.Enabled || !ShadersReady() || globals::state->isMapMenuOpen) {
+		hasHistory = false;
 		return;
+	}
+	if (globals::state->ShouldResetHistory())
+		hasHistory = false;
 
 	ZoneScoped;
 	TracyD3D11Zone(globals::state->tracyCtx, "RadianceCascades");
@@ -218,8 +253,8 @@ void RadianceCascades::Draw()
 
 	// Dynamic resolution: the engine draws into the top-left of its targets.
 	const float2 fullSize{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight };
-	const float2 fullDyn = Util::ConvertToDynamic(fullSize);
-	const float2 halfDyn = Util::ConvertToDynamic(float2{ (float)outputSize[0], (float)outputSize[1] });
+	const float2 fullDyn = Util::ConvertToDynamic(fullSize, true);
+	const float2 halfDyn = Util::ConvertToDynamic(float2{ (float)outputSize[0], (float)outputSize[1] }, true);
 	const uint workW = std::max(1u, (uint)halfDyn.x);
 	const uint workH = std::max(1u, (uint)halfDyn.y);
 
@@ -242,6 +277,19 @@ void RadianceCascades::Draw()
 	cb.Strength = settings.Strength;
 	cb.AOCascades = (uint)settings.AOCascades;
 	cb.FrameIndex = globals::state->frameCount;
+	cb.HistoryWeight = hasHistory ? settings.Temporal : 0.0f;
+	// Halton(2,3) offsets of the whole probe grid, so the temporal blend sees every sub-probe position.
+	auto halton = [](uint i, uint b) {
+		float f = 1.0f, r = 0.0f;
+		for (; i > 0; i /= b) {
+			f /= (float)b;
+			r += f * (float)(i % b);
+		}
+		return r;
+	};
+	const uint jitterIndex = (globals::state->frameCount % 16) + 1;
+	cb.ProbeJitter[0] = halton(jitterIndex, 2);
+	cb.ProbeJitter[1] = halton(jitterIndex, 3);
 
 	ID3D11Buffer* cbs[] = { passCB->CB() };
 	ID3D11SamplerState* samplers[] = { pointSampler.get(), linearSampler.get() };
@@ -250,10 +298,15 @@ void RadianceCascades::Draw()
 	context->CSSetConstantBuffers(5, 1, &sharedData);
 	context->CSSetSamplers(0, 2, samplers);
 
-	ID3D11ShaderResourceView* nullSRVs[3] = {};
+	auto* depthNormal = texDepthNormal[current].get();
+	auto* prevDepthNormal = texDepthNormal[current ^ 1].get();
+	auto* irradianceAO = texIrradianceAO[current].get();
+	auto* prevIrradianceAO = texIrradianceAO[current ^ 1].get();
+
+	ID3D11ShaderResourceView* nullSRVs[5] = {};
 	ID3D11UnorderedAccessView* nullUAVs[2] = {};
 	auto unbind = [&]() {
-		context->CSSetShaderResources(0, 3, nullSRVs);
+		context->CSSetShaderResources(0, 5, nullSRVs);
 		context->CSSetUnorderedAccessViews(0, 2, nullUAVs, nullptr);
 	};
 
@@ -266,7 +319,7 @@ void RadianceCascades::Draw()
 			rts[NORMALROUGHNESS].SRV,
 			rts[globals::deferred->forwardRenderTargets[0]].SRV,
 		};
-		ID3D11UnorderedAccessView* uavs[] = { texDepthNormal->uav.get(), uavRadianceMip0.get() };
+		ID3D11UnorderedAccessView* uavs[] = { depthNormal->uav.get(), uavRadianceMip0.get() };
 		context->CSSetShaderResources(0, 3, srvs);
 		context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
 		context->CSSetShader(prepCS.get(), nullptr, 0);
@@ -300,7 +353,7 @@ void RadianceCascades::Draw()
 			const uint texW = std::min(probesX * tile, cascadeTexSize[0]);
 			const uint texH = std::min(probesY * tile, cascadeTexSize[1]);
 
-			ID3D11ShaderResourceView* srvs[] = { texDepthNormal->srv.get(), texRadiance->srv.get(), texCascade[write ^ 1]->srv.get() };
+			ID3D11ShaderResourceView* srvs[] = { depthNormal->srv.get(), texRadiance->srv.get(), texCascade[write ^ 1]->srv.get() };
 			ID3D11UnorderedAccessView* uavs[] = { texCascade[write]->uav.get() };
 			context->CSSetShaderResources(0, 3, srvs);
 			context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
@@ -318,14 +371,36 @@ void RadianceCascades::Draw()
 		cb.TileSize = kTile0;
 		passCB->Update(&cb, sizeof(cb));
 
-		ID3D11ShaderResourceView* srvs[] = { texDepthNormal->srv.get(), texCascade[write ^ 1]->srv.get() };
-		ID3D11UnorderedAccessView* uavs[] = { texIrradianceAO->uav.get() };
-		context->CSSetShaderResources(0, 2, srvs);
+		ID3D11ShaderResourceView* srvs[] = {
+			depthNormal->srv.get(),
+			texCascade[write ^ 1]->srv.get(),
+			prevIrradianceAO->srv.get(),
+			rts[RE::RENDER_TARGETS::kMOTION_VECTOR].SRV,
+			prevDepthNormal->srv.get(),
+		};
+		ID3D11UnorderedAccessView* uavs[] = { irradianceAO->uav.get() };
+		context->CSSetShaderResources(0, 5, srvs);
 		context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
 		context->CSSetShader(resolveCS.get(), nullptr, 0);
 		context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
 		unbind();
 	}
+
+	// Pack to full resolution for SSGI's composite.
+	if (ReplacesSSGI()) {
+		TracyD3D11Zone(globals::state->tracyCtx, "RadianceCascades - Pack");
+		ID3D11ShaderResourceView* srvs[] = { Util::GetCurrentSceneDepthSRV(), depthNormal->srv.get(), irradianceAO->srv.get() };
+		ID3D11UnorderedAccessView* uavs[] = { texPacked->uav.get() };
+		context->CSSetShaderResources(0, 3, srvs);
+		context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+		context->CSSetShader(packCS.get(), nullptr, 0);
+		context->Dispatch((workW * 2 + 7) / 8, (workH * 2 + 7) / 8, 1);
+		unbind();
+		packedReady = true;
+	}
+
+	hasHistory = true;
+	current ^= 1;
 
 	ID3D11Buffer* nullCB[] = { nullptr };
 	ID3D11SamplerState* nullSamplers[2] = {};
