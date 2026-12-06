@@ -27,6 +27,11 @@ cbuffer RRPerPass : register(b1)
 	float Strength;           // multiplier on the traced reflection
 	float OcclusionStrength;  // how much back-facing hits darken the cubemap, 0..1
 	float _pad0;
+
+	float HistoryWeight;  // share of last frame kept by the temporal pass, 0 = denoiser's temporal step off
+	uint FrameIndex;
+	uint SpatialStep;     // pixel step of this a-trous pass
+	float _pad1;
 };
 
 SamplerState samplerPointClamp : register(s0);

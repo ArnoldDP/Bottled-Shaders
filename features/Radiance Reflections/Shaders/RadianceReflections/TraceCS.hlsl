@@ -47,12 +47,15 @@ float SceneZ(float2 uv)
 		maxT = min(maxT, (P.z - 1.0) / -R.z);
 
 	// Steps grow quadratically: dense near the surface for contact detail, sparse further out.
-	// A fixed 4x4 Bayer offset per pixel staggers the step positions between neighbours, so the
-	// stair-stepping of long steps turns into a fine pattern the upsample filter removes instead of
-	// coherent bands. It never changes between frames, so it adds no flicker.
+	// A 4x4 Bayer offset per pixel staggers the step positions between neighbours, so the
+	// stair-stepping of long steps turns into a fine pattern instead of coherent bands. With the
+	// temporal pass on, the offset also advances every frame (golden ratio) so accumulation
+	// averages the pattern away; with it off the offset stays fixed so it cannot flicker.
 	// The origin is pushed off the surface by a work pixel's footprint to avoid self-hits.
 	static const float kBayer[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
-	const float dither = (kBayer[(dtid.y & 3) * 4 + (dtid.x & 3)] + 0.5) / 16.0;
+	float dither = (kBayer[(dtid.y & 3) * 4 + (dtid.x & 3)] + 0.5) / 16.0;
+	if (HistoryWeight > 0)
+		dither = frac(dither + (FrameIndex & 1023) * 0.6180339887);
 	const float pixelSize = viewZ * abs(NDCToViewMul.y) * RcpWorkSize.y;
 	const float3 origin = P + N * pixelSize;
 	float prevT = 0;

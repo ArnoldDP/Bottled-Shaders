@@ -18,7 +18,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	RoughnessCutoff,
 	EdgeFade,
 	Strength,
-	Occlusion)
+	Occlusion,
+	Temporal,
+	SpatialPasses)
 
 namespace
 {
@@ -59,6 +61,8 @@ void RadianceReflections::ValidateSettings()
 	settings.EdgeFade = std::clamp(settings.EdgeFade, 0.01f, 0.5f);
 	settings.Strength = std::clamp(settings.Strength, 0.0f, 4.0f);
 	settings.Occlusion = std::clamp(settings.Occlusion, 0.0f, 1.0f);
+	settings.Temporal = std::clamp(settings.Temporal, 0.0f, 0.95f);
+	settings.SpatialPasses = std::clamp(settings.SpatialPasses, 0, kMaxSpatialPasses);
 }
 
 void RadianceReflections::DrawSettings()
@@ -89,6 +93,14 @@ void RadianceReflections::DrawSettings()
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("occlusion_tooltip"), "Darkens cubemap reflections where rays run into the back of an object, so they do not shine through walls or from under furniture."));
 
+	ImGui::SeparatorText(T(TKEY("denoiser"), "Denoiser"));
+	ImGui::SliderFloat(T(TKEY("temporal"), "Temporal Smoothing"), &settings.Temporal, 0.0f, 0.95f, "%.2f");
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("temporal_tooltip"), "How much of the previous frame is kept. Higher is smoother and lets fewer Steps look clean, but trails more in motion; 0 turns it off."));
+	ImGui::SliderInt(T(TKEY("spatial_passes"), "Spatial Passes"), &settings.SpatialPasses, 0, kMaxSpatialPasses);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("spatial_passes_tooltip"), "Edge-aware blur passes, each twice as wide as the last. Mirror-like surfaces stay sharp; rougher ones are smoothed more."));
+
 	ValidateSettings();
 }
 
@@ -104,6 +116,7 @@ void RadianceReflections::DrawDebugSection()
 	static float debugRescale = .3f;
 	ImGui::SliderFloat(T(TKEY("view_resize"), "View Resize"), &debugRescale, 0.f, 1.f);
 	BUFFER_VIEWER_NODE(texReflection, debugRescale)
+	BUFFER_VIEWER_NODE(texHistory[current ^ 1], debugRescale)
 	BUFFER_VIEWER_NODE(texPacked, debugRescale)
 	BUFFER_VIEWER_NODE(texRadiance, debugRescale)
 }
@@ -148,7 +161,12 @@ void RadianceReflections::SetupResources()
 		return tex;
 	};
 
-	texDepth = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R32_FLOAT, 1, "RadianceReflections::Depth");
+	texDepth[0] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R32_FLOAT, 1, "RadianceReflections::DepthA");
+	texDepth[1] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R32_FLOAT, 1, "RadianceReflections::DepthB");
+	texHistory[0] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::HistoryA");
+	texHistory[1] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::HistoryB");
+	texFiltered[0] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::FilteredA");
+	texFiltered[1] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::FilteredB");
 	texNormalRough = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::NormalRough");
 	texReflection = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::Reflection");
 	texPacked = makeTex(mainDesc.Width, mainDesc.Height, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::Packed");
@@ -198,6 +216,8 @@ void RadianceReflections::CompileShaders()
 	};
 	prepCS = compile(L"Data\\Shaders\\RadianceReflections\\PrepCS.hlsl");
 	traceCS = compile(L"Data\\Shaders\\RadianceReflections\\TraceCS.hlsl");
+	temporalCS = compile(L"Data\\Shaders\\RadianceReflections\\TemporalCS.hlsl");
+	spatialCS = compile(L"Data\\Shaders\\RadianceReflections\\SpatialCS.hlsl");
 	packCS = compile(L"Data\\Shaders\\RadianceReflections\\PackCS.hlsl");
 	if (!ShadersReady())
 		logger::warn("[RadianceReflections] A shader failed to compile; the feature stays inactive.");
@@ -217,8 +237,12 @@ ID3D11ShaderResourceView* RadianceReflections::GetCompositeSRV() const
 void RadianceReflections::Draw()
 {
 	packedReady = false;
-	if (!Reflects() || globals::state->isMapMenuOpen)
+	if (!Reflects() || globals::state->isMapMenuOpen) {
+		hasHistory = false;
 		return;
+	}
+	if (globals::state->ShouldResetHistory())
+		hasHistory = false;
 
 	ZoneScoped;
 	TracyD3D11Zone(globals::state->tracyCtx, "RadianceReflections");
@@ -255,7 +279,13 @@ void RadianceReflections::Draw()
 	cb.EdgeFade = settings.EdgeFade;
 	cb.Strength = settings.Strength;
 	cb.OcclusionStrength = settings.Occlusion;
+	cb.HistoryWeight = hasHistory ? settings.Temporal : 0.0f;
+	cb.FrameIndex = globals::state->frameCount;
+	cb.SpatialStep = 1;
 	passCB->Update(&cb, sizeof(cb));
+
+	auto* depth = texDepth[current].get();
+	auto* prevDepth = texDepth[current ^ 1].get();
 
 	ID3D11Buffer* cbs[] = { passCB->CB() };
 	ID3D11SamplerState* samplers[] = { pointSampler.get(), linearSampler.get() };
@@ -264,10 +294,10 @@ void RadianceReflections::Draw()
 	context->CSSetConstantBuffers(5, 1, &sharedData);
 	context->CSSetSamplers(0, 2, samplers);
 
-	ID3D11ShaderResourceView* nullSRVs[4] = {};
+	ID3D11ShaderResourceView* nullSRVs[5] = {};
 	ID3D11UnorderedAccessView* nullUAVs[3] = {};
 	auto unbind = [&]() {
-		context->CSSetShaderResources(0, 4, nullSRVs);
+		context->CSSetShaderResources(0, 5, nullSRVs);
 		context->CSSetUnorderedAccessViews(0, 3, nullUAVs, nullptr);
 	};
 
@@ -280,7 +310,7 @@ void RadianceReflections::Draw()
 			rts[NORMALROUGHNESS].SRV,
 			rts[globals::deferred->forwardRenderTargets[0]].SRV,
 		};
-		ID3D11UnorderedAccessView* uavs[] = { texDepth->uav.get(), texNormalRough->uav.get(), uavRadianceMip0.get() };
+		ID3D11UnorderedAccessView* uavs[] = { depth->uav.get(), texNormalRough->uav.get(), uavRadianceMip0.get() };
 		context->CSSetShaderResources(0, 3, srvs);
 		context->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
 		// Under dynamic resolution only the top-left WorkSize region is written; clear the rest so
@@ -299,7 +329,7 @@ void RadianceReflections::Draw()
 	{
 		TracyD3D11Zone(globals::state->tracyCtx, "RadianceReflections - Trace");
 		ProfilePass profilePass("RadianceReflections::Trace");
-		ID3D11ShaderResourceView* srvs[] = { texDepth->srv.get(), texNormalRough->srv.get(), texRadiance->srv.get() };
+		ID3D11ShaderResourceView* srvs[] = { depth->srv.get(), texNormalRough->srv.get(), texRadiance->srv.get() };
 		ID3D11UnorderedAccessView* uavs[] = { texReflection->uav.get() };
 		context->CSSetShaderResources(0, 3, srvs);
 		context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
@@ -308,11 +338,49 @@ void RadianceReflections::Draw()
 		unbind();
 	}
 
+	// Denoise: temporal accumulation, then edge-aware a-trous passes with doubling steps.
+	Texture2D* result = texReflection.get();
+	if (settings.Temporal > 0.0f) {
+		TracyD3D11Zone(globals::state->tracyCtx, "RadianceReflections - Temporal");
+		ProfilePass profilePass("RadianceReflections::Temporal");
+		auto* history = texHistory[current].get();
+		ID3D11ShaderResourceView* srvs[] = {
+			texReflection->srv.get(), texHistory[current ^ 1]->srv.get(), rts[RE::RENDER_TARGETS::kMOTION_VECTOR].SRV, depth->srv.get(), prevDepth->srv.get()
+		};
+		ID3D11UnorderedAccessView* uavs[] = { history->uav.get() };
+		context->CSSetShaderResources(0, 5, srvs);
+		context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+		context->CSSetShader(temporalCS.get(), nullptr, 0);
+		context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
+		unbind();
+		result = history;
+		hasHistory = true;
+	} else
+		hasHistory = false;
+
+	if (settings.SpatialPasses > 0) {
+		TracyD3D11Zone(globals::state->tracyCtx, "RadianceReflections - Spatial");
+		ProfilePass profilePass("RadianceReflections::Spatial");
+		context->CSSetShader(spatialCS.get(), nullptr, 0);
+		for (int pass = 0; pass < settings.SpatialPasses; ++pass) {
+			cb.SpatialStep = 1u << pass;
+			passCB->Update(&cb, sizeof(cb));
+			auto* target = texFiltered[pass & 1].get();
+			ID3D11ShaderResourceView* srvs[] = { result->srv.get(), depth->srv.get(), texNormalRough->srv.get() };
+			ID3D11UnorderedAccessView* uavs[] = { target->uav.get() };
+			context->CSSetShaderResources(0, 3, srvs);
+			context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+			context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
+			unbind();
+			result = target;
+		}
+	}
+
 	// Upsample to full resolution for the deferred composite.
 	{
 		TracyD3D11Zone(globals::state->tracyCtx, "RadianceReflections - Pack");
 		ProfilePass profilePass("RadianceReflections::Pack");
-		ID3D11ShaderResourceView* srvs[] = { Util::GetCurrentSceneDepthSRV(), texDepth->srv.get(), texReflection->srv.get(), texNormalRough->srv.get() };
+		ID3D11ShaderResourceView* srvs[] = { Util::GetCurrentSceneDepthSRV(), depth->srv.get(), result->srv.get(), texNormalRough->srv.get() };
 		ID3D11UnorderedAccessView* uavs[] = { texPacked->uav.get() };
 		context->CSSetShaderResources(0, 4, srvs);
 		context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
@@ -321,6 +389,8 @@ void RadianceReflections::Draw()
 		unbind();
 		packedReady = true;
 	}
+
+	current ^= 1;
 
 	ID3D11Buffer* nullCB[] = { nullptr };
 	ID3D11SamplerState* nullSamplers[2] = {};

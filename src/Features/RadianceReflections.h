@@ -53,6 +53,8 @@ struct RadianceReflections : public Feature
 		float EdgeFade = 0.1f;         ///< Share of the screen, from each border, over which reflections fade out.
 		float Strength = 1.0f;         ///< Multiplier on the traced reflection.
 		float Occlusion = 1.0f;        ///< How much rays that hit the back of a surface darken the cubemap fallback.
+		float Temporal = 0.85f;        ///< Share of last frame kept each frame by the denoiser; 0 turns its temporal step off.
+		int SpatialPasses = 2;         ///< Edge-aware a-trous passes after the temporal step; 0 turns them off.
 	} settings;
 
 private:
@@ -74,26 +76,37 @@ private:
 		float Strength;
 		float OcclusionStrength;
 		float _pad0;
+		float HistoryWeight;
+		uint FrameIndex;
+		uint SpatialStep;
+		float _pad1;
 	};
 	static_assert(sizeof(PassCB) % 16 == 0, "PassCB must be 16-byte aligned");
 
 	void CompileShaders();
 	/// Clamps settings read from disk or the menu into their valid ranges.
 	void ValidateSettings();
-	bool ShadersReady() const { return prepCS && traceCS && packCS; }
+	bool ShadersReady() const { return prepCS && traceCS && temporalCS && spatialCS && packCS; }
+	static constexpr int kMaxSpatialPasses = 3;
 
 	eastl::unique_ptr<ConstantBuffer> passCB = nullptr;
-	eastl::unique_ptr<Texture2D> texDepth = nullptr;        ///< Half res view z.
+	eastl::unique_ptr<Texture2D> texDepth[2] = { nullptr, nullptr };  ///< Half res view z; this frame and last.
 	eastl::unique_ptr<Texture2D> texNormalRough = nullptr;  ///< Half res view normal and roughness.
 	eastl::unique_ptr<Texture2D> texRadiance = nullptr;     ///< Half res lit radiance with a mip chain.
 	winrt::com_ptr<ID3D11UnorderedAccessView> uavRadianceMip0 = nullptr;
-	eastl::unique_ptr<Texture2D> texReflection = nullptr;   ///< Half res traced reflection and confidence.
+	eastl::unique_ptr<Texture2D> texReflection = nullptr;   ///< Half res traced reflection (premultiplied) and cubemap weight, this frame.
+	eastl::unique_ptr<Texture2D> texHistory[2] = { nullptr, nullptr };   ///< Half res temporal accumulation; this frame and last.
+	eastl::unique_ptr<Texture2D> texFiltered[2] = { nullptr, nullptr };  ///< Ping-pong targets of the spatial passes.
+	int current = 0;  ///< Which of the history pairs is written this frame.
+	bool hasHistory = false;
 	eastl::unique_ptr<Texture2D> texPacked = nullptr;       ///< Full res reflection for the deferred composite.
 	bool packedReady = false;
 	winrt::com_ptr<ID3D11SamplerState> pointSampler = nullptr;
 	winrt::com_ptr<ID3D11SamplerState> linearSampler = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> prepCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> traceCS = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> temporalCS = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> spatialCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> packCS = nullptr;
 	uint outputSize[2] = { 0, 0 };
 };
