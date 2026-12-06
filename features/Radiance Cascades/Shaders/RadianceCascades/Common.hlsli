@@ -34,7 +34,11 @@ cbuffer RCPerPass : register(b1)
 	float HistoryWeight;  // share of last frame kept in the resolve, 0 = none
 
 	float2 ProbeJitter;  // this frame's offset of every probe grid, in cascade-0 probe spacings
-	float2 _pad1;
+	float DirectionOffset;  // this frame's rotation of every direction set, in cascade-0 sectors (0..1)
+	float _pad1;
+
+	float2 RcpTextureSize;  // 1 / allocated size of the work-grid textures; WorkSize may cover only part of them
+	float2 _pad2;
 };
 
 static const uint kProbeSpacing0 = 2;
@@ -59,9 +63,11 @@ float3 WorkToViewPosition(float2 workPos, float viewZ)
 }
 
 // Direction j of a probe with TileSize^2 directions, as an angle around the screen.
+// The rotation is shared by every cascade and stays inside one cascade-0 sector, so each parent
+// direction's sector still contains exactly its four children.
 float2 DirectionFromIndex(uint j, uint directionCount)
 {
-	float a = (j + 0.5) / directionCount * Math::TAU;
+	float a = ((j + 0.5) / directionCount + DirectionOffset / 4.0) * Math::TAU;
 	return float2(cos(a), sin(a));
 }
 

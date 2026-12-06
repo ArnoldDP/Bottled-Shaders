@@ -11,20 +11,18 @@ Texture2D<float4> PrevDepthNormal : register(t4);
 
 RWTexture2D<float4> OutIrradianceAO : register(u0);
 
+groupshared float4 gCurrent[8][8];
+
 // The bitmask weights hidden elevation uniformly in cos(theta); averaging cos over that gives 1/2,
 // so a surface enclosed by uniform radiance L gathers L/2. Doubling returns irradiance / pi,
 // the quantity the diffuse composite multiplies by albedo.
 static const float kCosineNormalisation = 2.0;
 
-[numthreads(8, 8, 1)] void main(uint3 dtid : SV_DispatchThreadID) {
-	if (any(dtid.xy >= WorkSize))
-		return;
-
-	const float viewZ = DepthNormal[dtid.xy].x;
-	if (viewZ <= SharedData::CameraData.y || viewZ > 1e6) {
-		OutIrradianceAO[dtid.xy] = float4(0, 0, 0, 1);
-		return;
-	}
+[numthreads(8, 8, 1)] void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
+	// Every thread reaches the group barrier below, so out-of-range and sky pixels only skip work.
+	const bool inside = all(dtid.xy < WorkSize);
+	const float viewZ = inside ? DepthNormal[dtid.xy].x : 0;
+	const bool valid = inside && viewZ > SharedData::CameraData.y && viewZ <= 1e6;
 
 	const uint tile = TileSize;
 	const uint dirCount = tile * tile;
@@ -50,8 +48,43 @@ static const float kCosineNormalisation = 2.0;
 		acc += w * sum / dirCount;
 		wsum += w;
 	}
+	// Thin objects (hanging meat, branches) can have no probe at a similar depth; fall back to the
+	// plain bilinear blend rather than dividing a near-zero weight into a speckle.
+	if (wsum < 1e-3) {
+		acc = 0;
+		[unroll] for (uint k2 = 0; k2 < 4; ++k2)
+		{
+			int2 p = clamp(base + int2(k2 & 1, k2 >> 1), 0, probes - 1);
+			float w = ((k2 & 1) ? f.x : 1 - f.x) * ((k2 >> 1) ? f.y : 1 - f.y);
+			float4 sum = 0;
+			for (uint j = 0; j < dirCount; ++j)
+				sum += Cascade0[ProbeTexel((uint2)p, j, tile)];
+			acc += w * sum / dirCount;
+		}
+		wsum = 1;
+	}
 	acc /= max(wsum, 1e-4);
-	float4 current = float4(acc.rgb * kCosineNormalisation * Strength, saturate(acc.a));
+	float4 current = valid ? float4(acc.rgb * kCosineNormalisation * Strength, saturate(acc.a)) : float4(0, 0, 0, 1);
+	gCurrent[gtid.y][gtid.x] = current;
+	GroupMemoryBarrierWithGroupSync();
+	if (!inside)
+		return;
+	if (!valid) {
+		OutIrradianceAO[dtid.xy] = current;
+		return;
+	}
+
+	// Neighbourhood clamp: history may not leave the range of this frame's 3x3 neighbours, so a
+	// moving object or a turning camera cannot drag old light along with it.
+	float4 lo = current, hi = current;
+	[unroll] for (int dy = -1; dy <= 1; ++dy)
+		[unroll] for (int dx = -1; dx <= 1; ++dx)
+		{
+			int2 g = clamp((int2)gtid.xy + int2(dx, dy), 0, 7);
+			float4 n = gCurrent[g.y][g.x];
+			lo = min(lo, n);
+			hi = max(hi, n);
+		}
 
 	// Temporal blend: reproject with the engine's motion vectors, reject on depth change.
 	float2 uv = (dtid.xy + 0.5) * RcpWorkSize;
@@ -63,6 +96,6 @@ static const float kCosineNormalisation = 2.0;
 		float prevZ = PrevDepthNormal[(uint2)(prevUV * WorkSize)].x;
 		weight *= saturate(1.0 - abs(prevZ - viewZ) / max(viewZ * 0.05, 1.0));
 	}
-	float4 history = History[min((uint2)(prevUV * WorkSize), WorkSize - 1)];
+	float4 history = clamp(History[min((uint2)(prevUV * WorkSize), WorkSize - 1)], lo, hi);
 	OutIrradianceAO[dtid.xy] = lerp(current, history, weight);
 }

@@ -93,7 +93,10 @@ private:
 		uint FrameIndex;
 		float HistoryWeight;
 		float ProbeJitter[2];
-		float _pad1[2];
+		float DirectionOffset;
+		float _pad1;
+		float RcpTextureSize[2];
+		float _pad2[2];
 	};
 	static_assert(sizeof(PassCB) % 16 == 0, "PassCB must be 16-byte aligned");
 

@@ -278,18 +278,15 @@ void RadianceCascades::Draw()
 	cb.AOCascades = (uint)settings.AOCascades;
 	cb.FrameIndex = globals::state->frameCount;
 	cb.HistoryWeight = hasHistory ? settings.Temporal : 0.0f;
-	// Halton(2,3) offsets of the whole probe grid, so the temporal blend sees every sub-probe position.
-	auto halton = [](uint i, uint b) {
-		float f = 1.0f, r = 0.0f;
-		for (; i > 0; i /= b) {
-			f /= (float)b;
-			r += f * (float)(i % b);
-		}
-		return r;
-	};
-	const uint jitterIndex = (globals::state->frameCount % 16) + 1;
-	cb.ProbeJitter[0] = halton(jitterIndex, 2);
-	cb.ProbeJitter[1] = halton(jitterIndex, 3);
+	// Probe grid offset and ray rotation from the R2 and golden-ratio sequences. Upscalers jitter
+	// the camera along Halton(2,3); a different low-discrepancy sequence keeps the two from lining
+	// up into a pattern the upscaler would accumulate.
+	const double n = (double)(globals::state->frameCount % 1024);
+	cb.ProbeJitter[0] = (float)std::fmod(0.5 + n * 0.7548776662466927, 1.0);
+	cb.ProbeJitter[1] = (float)std::fmod(0.5 + n * 0.5698402909980532, 1.0);
+	cb.DirectionOffset = 0.0f;  // per-frame ray rotation reads as swimming noise; kept fixed
+	cb.RcpTextureSize[0] = 1.0f / outputSize[0];
+	cb.RcpTextureSize[1] = 1.0f / outputSize[1];
 
 	ID3D11Buffer* cbs[] = { passCB->CB() };
 	ID3D11SamplerState* samplers[] = { pointSampler.get(), linearSampler.get() };
@@ -322,6 +319,12 @@ void RadianceCascades::Draw()
 		ID3D11UnorderedAccessView* uavs[] = { depthNormal->uav.get(), uavRadianceMip0.get() };
 		context->CSSetShaderResources(0, 3, srvs);
 		context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+		// Under dynamic resolution only the top-left WorkSize region is written; clear the rest so
+		// its stale contents never reach the mip chain.
+		if (workW < outputSize[0] || workH < outputSize[1]) {
+			const float zero[4] = {};
+			context->ClearUnorderedAccessViewFloat(uavRadianceMip0.get(), zero);
+		}
 		context->CSSetShader(prepCS.get(), nullptr, 0);
 		context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
 		unbind();
