@@ -12,6 +12,9 @@ Texture2D<float4> Parent : register(t2);  // merged output of cascade CascadeInd
 
 RWTexture2D<float4> OutCascade : register(u0);
 
+// Linear luminance above which a single sample is compressed (lit diffuse surfaces sit well below).
+static const float kMaxSampleLuminance = 8.0;
+
 // Marks the elevation range [lo, hi] (0 = along the normal, 1 = along the tangent plane) in a 32-bit mask.
 uint ElevationBits(float lo, float hi)
 {
@@ -76,7 +79,11 @@ uint ElevationBits(float lo, float hi)
 		float share = countbits(bits) / 32.0;
 		float cosMid = saturate(1.0 - 0.5 * (eFront + eBack));
 		float mip = log2(max(stepLen, 1.0));
-		float3 L = Radiance.SampleLevel(samplerLinearClamp, samplePos * RcpWorkSize, mip).rgb;
+		float3 L = Radiance.SampleLevel(samplerLinearClamp, samplePos * RcpTextureSize, mip).rgb;
+		// Firefly guard: a few rays hitting a fire or the sun's highlight would otherwise dominate
+		// a probe and show as a speckled grid. Compress luminance above kMaxSampleLuminance.
+		float lum = dot(L, float3(0.2126, 0.7152, 0.0722));
+		L *= kMaxSampleLuminance / max(lum, kMaxSampleLuminance);
 
 		light += L * share * cosMid;
 		mask |= bits;
