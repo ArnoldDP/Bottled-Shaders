@@ -37,6 +37,7 @@ public:
 		uint EnableCharacterLighting = true;
 		float CharacterLightingStrength = 1.0f;
 		uint CharacterLightingHumanoidOnly = true;
+		float CharacterLightingEquipment = 0.5f;
 		int SSMode = 0;
 		int ScatterMode = kPreAndPostScatter;
 		DiffusionProfile BaseProfile{ 1.0f, 1.0f, { 0.48f, 0.41f, 0.28f }, { 0.56f, 0.56f, 0.56f } };
@@ -179,6 +180,15 @@ public:
 	 * @return True when "Humanoid Races Only" is on and the owning actor's race has no FaceGen head (creatures, Falmer, draugr).
 	 */
 	bool SuppressCharacterLight(RE::BSGeometry* a_geometry) const;
+
+	/**
+	 * @brief Whether geometry without the character light flag should be drawn with it.
+	 * @param a_property Lighting property of the geometry.
+	 * @param a_geometry Geometry whose owning actor is checked.
+	 * @return True for skin-shaded parts (RaceMenu overlays, face marks), which get the full share, and for armor,
+	 *         weapons and other non-decal, non-eye parts, which get the equipment share.
+	 */
+	bool AddCharacterLight(const RE::BSLightingShaderProperty* a_property, RE::BSGeometry* a_geometry) const;
 
 	struct Hooks
 	{

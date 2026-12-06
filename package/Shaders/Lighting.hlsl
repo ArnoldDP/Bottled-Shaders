@@ -3584,11 +3584,15 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	endif
 
 	float characterLightFill = 0;
+	float3 characterLightIrradiance = 0;
 #	if !defined(LANDSCAPE)
 	if ((Permutation::PixelShaderDescriptor & Permutation::LightingFlags::CharacterLight) && (CharacterLightParams.x + CharacterLightParams.y) > 0 && CharacterLightParams.z > 0) {
 		float secondaryWeight = saturate(CharacterLightParams.y / max(CharacterLightParams.x, EPSILON_DIVISION));
 		float groundFacing = saturate(dot(float2(0.164398998, -0.986393988), worldNormal.yz));
 		characterLightFill = 0.5 * min(CharacterLightParams.z, 3.0) * (saturate(dot(viewDirection, worldNormal.xyz)) + secondaryWeight * groundFacing);
+		if (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::CharacterLightEquipment)
+			characterLightFill *= saturate(CharacterLightParams.w);
+		characterLightIrradiance = directionalAmbientColor * characterLightFill;
 		directionalAmbientColor *= 1.0 + characterLightFill;
 	}
 #	endif
@@ -3794,6 +3798,10 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	skylightingAlbedo /= Color::PBRLightingScale;
 #		endif
 	Skylighting::ApplySkylighting(color.xyz, directionalAmbientColor, skylightingAlbedo, skylightingDiffuse);
+#	endif
+
+#	if defined(DEFERRED) || defined(DYNAMIC_CUBEMAPS)
+	specularColor += indirectLobeWeights.specular * ColorManagement::SceneToLinear(characterLightIrradiance);
 #	endif
 
 #	if !defined(DEFERRED)
