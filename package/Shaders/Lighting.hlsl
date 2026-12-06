@@ -1092,6 +1092,13 @@ bool UseSkylightingShadowVisibility()
 
 #	include "Common/LightingEval.hlsli"
 
+#	if defined(MESH_QUALITY)
+#		if !defined(MODELSPACENORMALS) && !defined(DO_ALPHA_TEST) && !defined(LANDSCAPE) && !defined(LODLANDSCAPE) && !defined(LOD) && !defined(TREE_ANIM) && !defined(HAIR)
+#			define MESH_QUALITY_TERMINATOR
+#		endif
+#		include "MeshQuality/MeshQuality.hlsli"
+#	endif
+
 #	if defined(NIGHT_EYE)
 #		include "NightEye/NightEye.hlsli"
 #	endif
@@ -1373,6 +1380,15 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		displacementParams.FlattenAmount = saturate(silhouette * bend * rcp(max(facing, 0.0625)));
 #			endif
 	}
+#		endif
+#	endif
+
+#	if defined(MESH_QUALITY_TERMINATOR)
+	const float3 geometricNormal = MeshQuality::GeometricNormal(input.WorldPosition.xyz, vertexNormal);
+#		if defined(TRUE_PBR)
+	const float shadowTerminatorStrength = thinSurfaceNormals ? 0.0 : SharedData::meshQualitySettings.ShadowTerminatorStrength;
+#		else
+	const float shadowTerminatorStrength = SharedData::meshQualitySettings.ShadowTerminatorStrength;
 #		endif
 #	endif
 
@@ -1991,9 +2007,15 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	}
 	alpha = saturate(1.05 * alpha);
 #			endif  // DEPTH_WRITE_DECALS
+#			if defined(MESH_QUALITY) && !defined(LANDSCAPE) && !defined(DEPTH_WRITE_DECALS)
+	if (MeshQuality::CoverageAlpha(alpha, TexColorSampler, SampColorSampler, uvOriginal, SharedData::MipBias) - AlphaTestRefRS < 0) {
+		discard;
+	}
+#			else
 	if (alpha - AlphaTestRefRS < 0) {
 		discard;
 	}
+#			endif
 #		endif  // DO_ALPHA_TEST
 #	endif
 
@@ -3170,6 +3192,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	}
 #		endif
 #	endif
+#	if defined(MESH_QUALITY_TERMINATOR)
+	MeshQuality::ApplyShadowTerminator(dirLightContext, geometricNormal, shadowTerminatorStrength);
+#	endif
 	dirLightContext.lightDisk = LightDisk::DirectionalSource();
 
 	EvaluateLighting(dirLightContext, material, tbnTr, uvOriginal, uvOriginal_ddx, uvOriginal_ddy, dirLightOutput);
@@ -3237,6 +3262,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 			pointLightContext.hairShadow = hairShadow;
 		}
 #				endif
+#			endif
+#			if defined(MESH_QUALITY_TERMINATOR)
+		MeshQuality::ApplyShadowTerminator(pointLightContext, geometricNormal, shadowTerminatorStrength);
 #			endif
 		EvaluateLighting(pointLightContext, material,
 			tbnTr, uvOriginal, uvOriginal_ddx, uvOriginal_ddy, pointLightOutput);
@@ -3407,6 +3435,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 			pointLightContext.hairShadow = hairShadow;
 		}
 #				endif
+#			endif
+#			if defined(MESH_QUALITY_TERMINATOR)
+		MeshQuality::ApplyShadowTerminator(pointLightContext, geometricNormal, shadowTerminatorStrength);
 #			endif
 		EvaluateLighting(pointLightContext, pointLightMaterial, tbnTr, uvOriginal, uvOriginal_ddx, uvOriginal_ddy, pointLightOutput);
 #			if defined(WETNESS_EFFECTS)
@@ -3952,9 +3983,15 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	}
 	alpha = saturate(1.05 * alpha);
 #				endif  // DEPTH_WRITE_DECALS
+#				if defined(MESH_QUALITY) && !defined(LANDSCAPE) && !defined(DEPTH_WRITE_DECALS)
+	if (MeshQuality::CoverageAlpha(alpha, TexColorSampler, SampColorSampler, uvOriginal, SharedData::MipBias) - AlphaTestRefRS < 0) {
+		discard;
+	}
+#				else
 	if (alpha - AlphaTestRefRS < 0) {
 		discard;
 	}
+#				endif
 #			endif      // DO_ALPHA_TEST
 #		endif
 

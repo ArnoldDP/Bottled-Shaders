@@ -30,6 +30,7 @@
 #include "Features/LandscapeSeams.h"
 #include "Features/LightLimitFix.h"
 #include "Features/LinearLighting.h"
+#include "Features/MeshQuality.h"
 #include "Features/NRD.h"
 #include "Features/NightEye.h"
 #include "Features/ParticleSim.h"
@@ -148,6 +149,7 @@ namespace globals
 		NightEye nightEye{};
 		FurShells furShells{};
 		DetailMaps detailMaps{};
+		MeshQuality meshQuality{};
 		LandscapeSeams landscapeSeams{};
 		SnowDeformation snowDeformation{};
 		SceneManager sceneManager{};

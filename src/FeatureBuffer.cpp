@@ -16,6 +16,7 @@
 #include "Features/LODBlending.h"
 #include "Features/LightLimitFix.h"
 #include "Features/LinearLighting.h"
+#include "Features/MeshQuality.h"
 #include "Features/NightEye.h"
 #include "Features/PhysicalSky.h"
 #include "Features/ProceduralNightSky.h"
@@ -95,5 +96,6 @@ std::pair<unsigned char*, size_t> GetFeatureBufferData(bool a_inWorld)
 		globals::features::waterCustomization.GetCommonBufferData(),
 		globals::features::eyeShading.GetCommonBufferData(),
 		globals::features::snowCover.ice.GetCommonBufferData(),
-		globals::features::waterEffects.GetCommonBufferData());
+		globals::features::waterEffects.GetCommonBufferData(),
+		globals::features::meshQuality.GetCommonBufferData());
 }

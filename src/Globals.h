@@ -62,6 +62,7 @@ struct HairBacklighting;
 struct NightEye;
 struct FurShells;
 struct DetailMaps;
+struct MeshQuality;
 struct LandscapeSeams;
 struct SnowDeformation;
 struct SceneManager;
@@ -182,6 +183,7 @@ namespace globals
 		extern NightEye nightEye;
 		extern FurShells furShells;
 		extern DetailMaps detailMaps;
+		extern MeshQuality meshQuality;
 		extern LandscapeSeams landscapeSeams;
 		extern SnowDeformation snowDeformation;
 		extern SceneManager sceneManager;
