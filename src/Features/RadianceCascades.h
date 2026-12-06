@@ -39,11 +39,11 @@ struct RadianceCascades : public Feature
 	/** @brief Irradiance (rgb) and ambient visibility (a), or nullptr when the feature is off. */
 	ID3D11ShaderResourceView* GetOutputSRV() const;
 
-	/** @brief True when this frame's result should stand in for Screen Space GI's trace. */
-	bool ReplacesSSGI() const;
+	/** @brief True when this frame's result lights the scene: enabled, Light the Scene on, and Screen Space GI off (the two do not run together). */
+	bool LightsScene() const;
 
-	/** @brief Full-resolution result packed like SSGI's denoiser output, valid after Draw() when ReplacesSSGI(). */
-	ID3D11ShaderResourceView* GetPackedSRV() const;
+	/** @brief Full-resolution irradiance (rgb) and AO (a) for the deferred composite, or null when not lighting the scene this frame. */
+	ID3D11ShaderResourceView* GetCompositeSRV() const;
 
 	/// Resolution of the exterior radiance cache, relative to Skylighting's grid.
 	enum ExteriorResolution : int
@@ -63,10 +63,13 @@ struct RadianceCascades : public Feature
 		float Thickness = 1.0f;                 ///< Assumed depth of surfaces seen on screen, game units.
 		float Strength = 0.51f;                   ///< Multiplier on the gathered light.
 		int AOCascades = 3;                      ///< Cascades whose occlusion counts toward AO; more gives broader, darker AO.
-		bool ReplaceSSGI = true;                 ///< Feed Screen Space GI's composite with this result instead of its own trace.
+		bool LightScene = true;                  ///< Apply this result's light and AO in the deferred composite.
 		float Temporal = 0.85f;                  ///< Share of last frame kept each frame; averages out the probe jitter.
 		bool FarLayer = true;                    ///< Outdoor far layer on Skylighting's grid; needs Skylighting.
 		float FarBounce = 0.01f;                  ///< Albedo assumed for surfaces around each far cell.
+		bool InteriorLayer = true;               ///< Interior layer: world-space surface cache and probe clipmap.
+		float InteriorStrength = 1.0f;           ///< Multiplier on interior-layer light.
+		float InteriorBlend = 0.2f;              ///< Share of a probe replaced per update; lower is steadier, higher reacts faster.
 		float FarSky = 0.01f;                     ///< Sky light in the far layer; leave at 0 while the game's ambient is kept.
 	} settings;
 
@@ -105,6 +108,12 @@ private:
 		float FarBounce;
 		float FarSky;
 		float _pad3[2];
+		int InteriorBase[3];
+		uint InteriorEnabled;
+		float InteriorStrength;
+		float InteriorBlend;
+		uint InteriorReset;
+		float _pad4;
 	};
 	static_assert(sizeof(PassCB) % 16 == 0, "PassCB must be 16-byte aligned");
 
@@ -116,6 +125,12 @@ private:
 	void SetupFarResources();
 	/// Whether the far layer can be built this frame: enabled, outdoors, with Skylighting's probes.
 	bool FarLayerActive() const;
+	/// Creates the interior layer's cache buffers, probe records and face textures.
+	void SetupInteriorResources();
+	/// Whether the interior layer runs this frame: enabled, indoors, shaders compiled.
+	bool InteriorLayerActive() const;
+	/// Ages, fills and gathers the interior layer; call before the resolve.
+	void DrawInterior(PassCB& cb);
 
 	eastl::unique_ptr<ConstantBuffer> passCB = nullptr;
 	eastl::unique_ptr<Texture2D> texDepthNormal[2] = { nullptr, nullptr };  ///< Half res view z and normal; this frame and last.
@@ -123,7 +138,7 @@ private:
 	winrt::com_ptr<ID3D11UnorderedAccessView> uavRadianceMip0 = nullptr;
 	eastl::unique_ptr<Texture2D> texCascade[2] = { nullptr, nullptr };  ///< Ping-pong merged cascades.
 	eastl::unique_ptr<Texture2D> texIrradianceAO[2] = { nullptr, nullptr };  ///< Half res near-layer output; this frame and last.
-	eastl::unique_ptr<Texture2D> texPacked = nullptr;  ///< Full res, packed for SSGI's composite.
+	eastl::unique_ptr<Texture2D> texPacked = nullptr;  ///< Full res irradiance + AO for the deferred composite.
 	int current = 0;  ///< Which of the history pairs is written this frame.
 	bool hasHistory = false;
 	bool packedReady = false;
@@ -136,6 +151,24 @@ private:
 	winrt::com_ptr<ID3D11ComputeShader> farCS = nullptr;
 	eastl::unique_ptr<Texture3D> texFar = nullptr;  ///< Far layer ambient cubes, six faces stacked along z.
 	uint farDims[3] = { 0, 0, 0 };
+
+	// Interior layer; sizes mirror Interior.hlsli.
+	static constexpr uint kInteriorCacheLevels = 3;
+	static constexpr uint kInteriorCacheSlots = 1u << 15;
+	static constexpr uint kInteriorProbeDim = 32;
+	static constexpr float kInteriorProbeSpacing = 64.0f;
+	eastl::unique_ptr<StructuredBuffer> interiorKeys = nullptr;
+	eastl::unique_ptr<StructuredBuffer> interiorAccums = nullptr;
+	eastl::unique_ptr<StructuredBuffer> interiorEntries = nullptr;
+	eastl::unique_ptr<StructuredBuffer> interiorProbes = nullptr;
+	eastl::unique_ptr<Texture3D> interiorFaces[6];
+	winrt::com_ptr<ID3D11SamplerState> wrapSampler = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> interiorAgeCS = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> interiorInjectCS = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> interiorProbeCS = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> interiorPublishCS = nullptr;
+	const void* interiorOwner = nullptr;  ///< Interior cell (or no-sky worldspace) the caches were filled in; a change resets them.
+	bool interiorNeedsReset = true;
 	uint outputSize[2] = { 0, 0 };
 	uint cascadeTexSize[2] = { 0, 0 };
 };

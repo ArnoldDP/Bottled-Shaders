@@ -1151,7 +1151,7 @@ void ScreenSpaceGI::DrawSSGI()
 
 void ScreenSpaceGI::Composite()
 {
-	if (!((outputReady || externalDiffuse) && settings.Enabled && settings.EnableGI && compositeCompute))
+	if (!(outputReady && settings.Enabled && settings.EnableGI && compositeCompute))
 		return;
 
 	ZoneScoped;
@@ -1195,8 +1195,6 @@ void ScreenSpaceGI::Composite()
 
 ID3D11ShaderResourceView* ScreenSpaceGI::GetDiffuseOutputTexture()
 {
-	if (externalDiffuse && loaded && settings.Enabled)
-		return externalDiffuse;
 	if (!outputReady)
 		return nullptr;
 	if (loaded && settings.Enabled && settings.EnableREBLUR && nrdReblur.IsValid() &&
@@ -1209,7 +1207,7 @@ ID3D11ShaderResourceView* ScreenSpaceGI::GetDiffuseOutputTexture()
 
 ID3D11ShaderResourceView* ScreenSpaceGI::GetDiffuseSH1Texture()
 {
-	if (externalDiffuse || !outputReady || !loaded || !settings.Enabled || !settings.EnableGI || !settings.EnableSH)
+	if (!outputReady || !loaded || !settings.Enabled || !settings.EnableGI || !settings.EnableSH)
 		return nullptr;
 	if (settings.EnableREBLUR && nrdReblur.IsValid() && globals::features::nrd.loaded && globals::features::nrd.AreGuidesReady() && texNRDOutputSH1)
 		return texNRDOutputSH1->srv.get();

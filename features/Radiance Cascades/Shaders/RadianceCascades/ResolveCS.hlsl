@@ -11,6 +11,38 @@ Texture2D<float4> PrevDepthNormal : register(t4);
 Texture3D<float3> FarRadiance : register(t5);  // exterior far layer, six ambient-cube faces stacked along z (FarUpdateCS)
 
 #include "RadianceCascades/FarLayer.hlsli"
+#include "RadianceCascades/Interior.hlsli"
+
+// Interior probe clipmap, one texture per ambient-cube face (InteriorPublishCS), toroidal.
+Texture3D<float3> InteriorPX : register(t6);
+Texture3D<float3> InteriorNX : register(t7);
+Texture3D<float3> InteriorPY : register(t8);
+Texture3D<float3> InteriorNY : register(t9);
+Texture3D<float3> InteriorPZ : register(t10);
+Texture3D<float3> InteriorNZ : register(t11);
+SamplerState samplerLinearWrap : register(s2);
+
+// Interior probe light around the normal at view-space position P. Read half a probe spacing
+// in front of the surface so walls do not pull in probes on their far side; faded out near the
+// clipmap's edge, where probes are still converging after a scroll.
+float3 InteriorLight(float3 P, float3 N)
+{
+	const float3 nWS = normalize(FrameBuffer::ViewToWorld(N, false));
+	const float3 offsetWS = FrameBuffer::ViewToWorld(P) + nWS * kProbeSpacing * 0.5;
+	const float3 posWS = offsetWS + FrameBuffer::CameraPosAdjust.xyz;
+	const float3 d = abs(offsetWS);
+	const float halfSpan = kProbeSpacing * kProbeDim * 0.5;
+	const float fade = saturate((halfSpan - 2.0 * kProbeSpacing - max(d.x, max(d.y, d.z))) / (2.0 * kProbeSpacing));
+	if (fade <= 0)
+		return 0;
+
+	const float3 uvw = posWS / (kProbeSpacing * kProbeDim);
+	const float3 w = nWS * nWS;
+	float3 L = w.x * (nWS.x >= 0 ? InteriorPX.SampleLevel(samplerLinearWrap, uvw, 0) : InteriorNX.SampleLevel(samplerLinearWrap, uvw, 0));
+	L += w.y * (nWS.y >= 0 ? InteriorPY.SampleLevel(samplerLinearWrap, uvw, 0) : InteriorNY.SampleLevel(samplerLinearWrap, uvw, 0));
+	L += w.z * (nWS.z >= 0 ? InteriorPZ.SampleLevel(samplerLinearWrap, uvw, 0) : InteriorNZ.SampleLevel(samplerLinearWrap, uvw, 0));
+	return L * fade * InteriorStrength;
+}
 
 RWTexture2D<float4> OutIrradianceAO : register(u0);
 
@@ -73,6 +105,10 @@ static const float kCosineNormalisation = 2.0;
 	if (valid && FarEnabled) {
 		const float3 N = DepthNormal[dtid.xy].yzw;
 		light += FarLight(WorkToViewPosition(dtid.xy + 0.5, viewZ), N) * saturate(acc.a);
+	}
+	if (valid && InteriorEnabled) {
+		const float3 N = DepthNormal[dtid.xy].yzw;
+		light += InteriorLight(WorkToViewPosition(dtid.xy + 0.5, viewZ), N) * saturate(acc.a);
 	}
 	float4 current = valid ? float4(light * Strength, saturate(acc.a)) : float4(0, 0, 0, 1);
 	gCurrent[gtid.y][gtid.x] = current;

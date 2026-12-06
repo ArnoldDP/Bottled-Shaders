@@ -94,6 +94,19 @@ bool IsSkinMask(float2 mask)
 	return mask.x > 0.0 && mask.y < 1.5;
 }
 
+#if defined(RADIANCE_CASCADES)
+// Radiance Cascades GI at full resolution: rgb irradiance / pi (linear), AO in w. Bound only while
+// it lights the scene; an unbound slot reports zero size, which turns the whole path off.
+Texture2D<float4> RcTexture : register(t15);
+
+bool RcActive()
+{
+	uint w, h;
+	RcTexture.GetDimensions(w, h);
+	return w > 0;
+}
+#endif
+
 #if defined(SSGI)
 Texture2D<float4> SsgiTexture : register(t9);
 #	if defined(SSGI_SH)
@@ -216,13 +229,31 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 #endif
 
 	float ssgiAo = 1.0;
+	// Which screen-space GI supplies AO this frame (Screen Space GI or Radiance Cascades; they do
+	// not run together), and whether its light replaces the directional ambient.
+	bool aoActive = false;
+	bool aoReplacesAmbient = false;
+	const bool notSky = abs(depth - FrameBuffer::FarPlaneDepth()) > 1e-6;
 
 #if defined(SSGI)
-	if (abs(depth - FrameBuffer::FarPlaneDepth()) > 1e-6 && SharedData::ssgiSettings.Enabled != 0) {
-		float3 multiBounceSSGIAo = 1.0;
+	if (notSky && SharedData::ssgiSettings.Enabled != 0) {
+		aoActive = true;
+		aoReplacesAmbient = SharedData::ssgiSettings.ReplaceAmbient != 0;
 		ssgiAo = IsSkinMask(MasksTexture[dispatchID.xy].xy) ? SampleSSGIAOSkin(dispatchID.xy) : SampleSSGIAO(dispatchID.xy);
-		if (SharedData::ssgiSettings.ReplaceAmbient == 0)
+		if (!aoReplacesAmbient)
 			ssgiAo = pow(max(ssgiAo, EPSILON_DIVISION), SharedData::ssgiSettings.AOPower);
+	}
+#endif
+#if defined(RADIANCE_CASCADES)
+	if (notSky && !aoActive && RcActive()) {
+		aoActive = true;
+		ssgiAo = RcTexture[dispatchID.xy].a;
+	}
+#endif
+
+#if defined(SSGI) || defined(RADIANCE_CASCADES)
+	if (aoActive) {
+		float3 multiBounceSSGIAo = 1.0;
 		float3 linAlbedo = ColorManagement::SceneToLinear(albedo / Color::PBRLightingScale);
 		float vertexAO = 1.0 - Masks2Texture[dispatchID.xy].x;
 		ssgiAo = saturate(ssgiAo / max(vertexAO, EPSILON_DIVISION));
@@ -231,7 +262,7 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 #	endif
 		multiBounceSSGIAo = MultiBounceAO(linAlbedo, ssgiAo);
 
-		if (SharedData::ssgiSettings.ReplaceAmbient != 0) {
+		if (aoReplacesAmbient) {
 			// IL replaces directional ambient in the deferred main view, so there is no ambient term to reconstruct here.
 			linDiffuseColor *= sqrt(multiBounceSSGIAo);
 #	if defined(CAPSULE_SHADOWS)
@@ -293,6 +324,12 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 #	endif
 #elif defined(CAPSULE_SHADOWS)
 	linDiffuseColor *= capsuleVisibility.x * capsuleVisibility.y;
+#endif
+
+#if defined(RADIANCE_CASCADES)
+	// Radiance Cascades' indirect light, after the AO above: its trace already accounts for occlusion.
+	if (notSky && RcActive())
+		linDiffuseColor += RcTexture[dispatchID.xy].rgb * ColorManagement::SceneToLinear(albedo / Color::PBRLightingScale);
 #endif
 
 	float3 color = linDiffuseColor + specularColor;
@@ -410,8 +447,8 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 			}
 #	endif
 
-#	if defined(SSGI)
-			if (SharedData::ssgiSettings.Enabled != 0) {
+#	if defined(SSGI) || defined(RADIANCE_CASCADES)
+			if (aoActive) {
 				float ssgiSpecAo = GetSpecularOcclusionFromAmbientOcclusion(saturate(dot(normalWS, V)), ssgiAo, roughness);
 				finalIrradiance *= ssgiSpecAo;
 			}
