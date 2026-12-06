@@ -11,6 +11,7 @@
 
 #include "Features/CSEditor.h"
 #include "Features/CapsuleShadows.h"
+#include "Features/RadianceCascades.h"
 #include "Features/DynamicCubemaps.h"
 #include "Features/Effects11.h"
 #include "Features/ExponentialHeightFog.h"
@@ -390,6 +391,11 @@ void Deferred::DeferredPasses()
 		ssgi.Composite();
 	}
 
+	// Radiance Cascades GI: its light and AO are applied in the deferred composite (t15).
+	auto& radianceCascades = globals::features::radianceCascades;
+	if (radianceCascades.loaded)
+		radianceCascades.Draw();
+
 	if (ssr.loaded)
 		ssr.DrawSSR();
 
@@ -439,7 +445,7 @@ void Deferred::DeferredPasses()
 			ibl.loaded ? ibl.skyIBLTexture->srv.get() : nullptr,                                  // t12 SkyIBLTexture
 			ssrOutput,                                                                            // t13 SsrTexture (Screen Space Reflections)
 			masks2.SRV,                                                                           // t14 Masks2Texture (vertexAO in .x)
-			nullptr,                                                                              // t15
+			radianceCascades.loaded ? radianceCascades.GetCompositeSRV() : nullptr,               // t15 RcTexture (Radiance Cascades GI)
 			capsuleShadows.loaded ? capsuleShadows.GetOcclusionSRV() : nullptr,                   // t16 CapsuleOcclusionTexture
 		};
 		ID3D11ShaderResourceView* skylightingCoverageSrvs[2]{
@@ -835,6 +841,9 @@ ID3D11ComputeShader* Deferred::GetComputeMainComposite()
 		if (globals::features::screenSpaceReflections.loaded && globals::features::screenSpaceReflections.settings.Enabled)
 			defines.push_back({ "SSR", nullptr });
 
+		if (globals::features::radianceCascades.loaded)
+			defines.push_back({ "RADIANCE_CASCADES", nullptr });
+
 		if (globals::features::capsuleShadows.loaded)
 			defines.push_back({ "CAPSULE_SHADOWS", nullptr });
 
@@ -874,6 +883,9 @@ ID3D11ComputeShader* Deferred::GetComputeMainCompositeInterior()
 
 		if (globals::features::screenSpaceReflections.loaded && globals::features::screenSpaceReflections.settings.Enabled)
 			defines.push_back({ "SSR", nullptr });
+
+		if (globals::features::radianceCascades.loaded)
+			defines.push_back({ "RADIANCE_CASCADES", nullptr });
 
 		if (globals::features::capsuleShadows.loaded)
 			defines.push_back({ "CAPSULE_SHADOWS", nullptr });
