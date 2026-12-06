@@ -209,6 +209,14 @@ public:
 	ID3D11ShaderResourceView* GetDiffuseOutputTexture();
 	ID3D11ShaderResourceView* GetDiffuseVectorTexture();
 
+	/**
+	 * @brief Lets another feature stand in for this frame's trace: Composite() and the deferred
+	 * composite read this texture instead (same packing as the denoiser output, no SH).
+	 * Pass nullptr to use SSGI's own trace again.
+	 */
+	void SetExternalDiffuse(ID3D11ShaderResourceView* a_srv) { externalDiffuse = a_srv; }
+	ID3D11ShaderResourceView* externalDiffuse = nullptr;
+
 	winrt::com_ptr<ID3D11SamplerState> linearClampSampler = nullptr;
 	winrt::com_ptr<ID3D11SamplerState> pointClampSampler = nullptr;
 

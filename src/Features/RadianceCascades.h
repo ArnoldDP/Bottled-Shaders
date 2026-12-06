@@ -39,6 +39,12 @@ struct RadianceCascades : public Feature
 	/** @brief Irradiance (rgb) and ambient visibility (a), or nullptr when the feature is off. */
 	ID3D11ShaderResourceView* GetOutputSRV() const;
 
+	/** @brief True when this frame's result should stand in for Screen Space GI's trace. */
+	bool ReplacesSSGI() const;
+
+	/** @brief Full-resolution result packed like SSGI's denoiser output, valid after Draw() when ReplacesSSGI(). */
+	ID3D11ShaderResourceView* GetPackedSRV() const;
+
 	/// Resolution of the exterior radiance cache, relative to Skylighting's grid.
 	enum ExteriorResolution : int
 	{
@@ -57,6 +63,8 @@ struct RadianceCascades : public Feature
 		float Thickness = 30.0f;                 ///< Assumed depth of surfaces seen on screen, game units.
 		float Strength = 1.0f;                   ///< Multiplier on the gathered light.
 		int AOCascades = 2;                      ///< Cascades whose occlusion counts toward AO; more gives broader, darker AO.
+		bool ReplaceSSGI = true;                 ///< Feed Screen Space GI's composite with this result instead of its own trace.
+		float Temporal = 0.85f;                  ///< Share of last frame kept each frame; averages out the probe jitter.
 	} settings;
 
 private:
@@ -83,26 +91,33 @@ private:
 		uint AOCascades;
 		uint ParentProbes[2];
 		uint FrameIndex;
-		uint _pad0;
+		float HistoryWeight;
+		float ProbeJitter[2];
+		float _pad1[2];
 	};
 	static_assert(sizeof(PassCB) % 16 == 0, "PassCB must be 16-byte aligned");
 
 	void CompileShaders();
 	/// Clamps settings read from disk or the menu into their valid ranges.
 	void ValidateSettings();
-	bool ShadersReady() const { return prepCS && cascadeCS && resolveCS; }
+	bool ShadersReady() const { return prepCS && cascadeCS && resolveCS && packCS; }
 
 	eastl::unique_ptr<ConstantBuffer> passCB = nullptr;
-	eastl::unique_ptr<Texture2D> texDepthNormal = nullptr;   ///< Half res: view z and view normal.
+	eastl::unique_ptr<Texture2D> texDepthNormal[2] = { nullptr, nullptr };  ///< Half res view z and normal; this frame and last.
 	eastl::unique_ptr<Texture2D> texRadiance = nullptr;      ///< Half res lit radiance with a mip chain.
 	winrt::com_ptr<ID3D11UnorderedAccessView> uavRadianceMip0 = nullptr;
 	eastl::unique_ptr<Texture2D> texCascade[2] = { nullptr, nullptr };  ///< Ping-pong merged cascades.
-	eastl::unique_ptr<Texture2D> texIrradianceAO = nullptr;  ///< Half res near-layer output.
+	eastl::unique_ptr<Texture2D> texIrradianceAO[2] = { nullptr, nullptr };  ///< Half res near-layer output; this frame and last.
+	eastl::unique_ptr<Texture2D> texPacked = nullptr;  ///< Full res, packed for SSGI's composite.
+	int current = 0;  ///< Which of the history pairs is written this frame.
+	bool hasHistory = false;
+	bool packedReady = false;
 	winrt::com_ptr<ID3D11SamplerState> pointSampler = nullptr;
 	winrt::com_ptr<ID3D11SamplerState> linearSampler = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> prepCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> cascadeCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> resolveCS = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> packCS = nullptr;
 	uint outputSize[2] = { 0, 0 };
 	uint cascadeTexSize[2] = { 0, 0 };
 };

@@ -31,11 +31,23 @@ cbuffer RCPerPass : register(b1)
 
 	uint2 ParentProbes;  // probe grid of cascade CascadeIndex + 1
 	uint FrameIndex;
-	uint _pad0;
+	float HistoryWeight;  // share of last frame kept in the resolve, 0 = none
+
+	float2 ProbeJitter;  // this frame's offset of every probe grid, in cascade-0 probe spacings
+	float2 _pad1;
 };
+
+static const uint kProbeSpacing0 = 2;
+uint ProbeSpacing0() { return kProbeSpacing0; }
 
 SamplerState samplerPointClamp : register(s0);
 SamplerState samplerLinearClamp : register(s1);
+
+// Centre of probe p of a cascade with the given spacing, in work pixels, including this frame's jitter.
+float2 ProbeCentre(uint2 p, uint spacing)
+{
+	return (p + 0.5) * spacing + (ProbeJitter - 0.5) * ProbeSpacing0();
+}
 
 float3 WorkToViewPosition(float2 workPos, float viewZ)
 {

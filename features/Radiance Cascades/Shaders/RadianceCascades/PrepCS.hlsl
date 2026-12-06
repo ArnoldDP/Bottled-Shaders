@@ -1,7 +1,9 @@
 // Builds the half-resolution inputs: view depth + view normal, and lit radiance (mip 0).
 // Mips of the radiance are generated afterwards by the runtime.
 
+#include "Common/ColorManagement.hlsli"
 #include "Common/GBuffer.hlsli"
+#include "Common/PreExposure.hlsli"
 #include "RadianceCascades/Common.hlsli"
 
 Texture2D<float> SrcDepth : register(t0);
@@ -23,5 +25,7 @@ RWTexture2D<float4> OutRadiance : register(u1);
 	float3 normal = normalize(GBuffer::DecodeNormal(SrcNormalRoughness.SampleLevel(samplerPointClamp, fullUV, 0).xy));
 
 	OutDepthNormal[dtid.xy] = float4(viewZ, normal);
-	OutRadiance[dtid.xy] = float4(max(SrcRadiance.SampleLevel(samplerLinearClamp, fullUV, 0).rgb, 0), 1);
+	// The lit diffuse target is pre-exposed and in scene encoding; the cascades work in linear light.
+	float3 radiance = ColorManagement::SceneToLinear(PreExposure::Decode(SrcRadiance.SampleLevel(samplerLinearClamp, fullUV, 0).rgb));
+	OutRadiance[dtid.xy] = float4(max(radiance, 0), 1);
 }

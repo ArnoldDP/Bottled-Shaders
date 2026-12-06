@@ -386,17 +386,21 @@ void Deferred::DeferredPasses()
 		nrd.PrepareGuides(ssgiDenoises || ssrDenoises, ssgiMultiBounce);
 	}
 
+	// Radiance Cascades GI can stand in for SSGI's trace; SSGI's composite then applies its result.
+	auto& radianceCascades = globals::features::radianceCascades;
+	const bool rcReplacesSSGI = radianceCascades.loaded && radianceCascades.ReplacesSSGI();
+	if (radianceCascades.loaded)
+		radianceCascades.Draw();
+
 	if (ssgi.loaded) {
-		ssgi.DrawSSGI();
+		ssgi.SetExternalDiffuse(rcReplacesSSGI ? radianceCascades.GetPackedSRV() : nullptr);
+		if (!ssgi.externalDiffuse)
+			ssgi.DrawSSGI();
 		ssgi.Composite();
 	}
 
 	if (ssr.loaded)
 		ssr.DrawSSR();
-
-	auto& radianceCascades = globals::features::radianceCascades;
-	if (radianceCascades.loaded)
-		radianceCascades.Draw();
 
 	auto ssgiOutput = ssgi.GetDiffuseOutputTexture();
 	auto ssrOutput = ssr.GetOutputTexture();

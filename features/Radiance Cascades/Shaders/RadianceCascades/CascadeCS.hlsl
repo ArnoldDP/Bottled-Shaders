@@ -28,8 +28,8 @@ uint ElevationBits(float lo, float hi)
 	const uint2 local = dtid.xy % tile;
 	const uint j = local.y * tile + local.x;
 
-	const float2 probePos = (probe + 0.5) * ProbeSpacing;
-	if (any(probePos >= (float2)WorkSize)) {
+	const float2 probePos = clamp(ProbeCentre(probe, ProbeSpacing), 0.5, (float2)WorkSize - 0.5);
+	if (any((probe + 0.5) * ProbeSpacing - 0.5 * ProbeSpacing0() >= (float2)WorkSize)) {
 		OutCascade[dtid.xy] = 0;
 		return;
 	}
@@ -89,7 +89,7 @@ uint ElevationBits(float lo, float hi)
 	if (CascadeIndex + 1 < CascadeCount) {
 		// Parent probes are twice as far apart and have four directions per direction here.
 		const uint parentTile = tile * 2;
-		float2 parentGrid = probePos / (ProbeSpacing * 2) - 0.5;
+		float2 parentGrid = (probePos - (ProbeJitter - 0.5) * ProbeSpacing0()) / (ProbeSpacing * 2) - 0.5;
 		int2 base = (int2)floor(parentGrid);
 		float2 f = parentGrid - base;
 
