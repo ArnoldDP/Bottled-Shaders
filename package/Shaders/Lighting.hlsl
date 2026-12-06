@@ -411,8 +411,6 @@ static const bool PBRTextures = true;
 static const bool PBRTextures = false;
 #	endif
 
-static const float SnowBuryDepth = 2.0;
-
 SamplerState SampTerrainParallaxSampler : register(s1);
 
 #	if defined(LANDSCAPE)
@@ -1116,6 +1114,13 @@ bool UseSkylightingShadowVisibility()
 
 #	include "Common/LightingEval.hlsli"
 
+#	if defined(MESH_QUALITY)
+#		if !defined(MODELSPACENORMALS) && !defined(DO_ALPHA_TEST) && !defined(LANDSCAPE) && !defined(LODLANDSCAPE) && !defined(LOD) && !defined(TREE_ANIM) && !defined(HAIR)
+#			define MESH_QUALITY_TERMINATOR
+#		endif
+#		include "MeshQuality/MeshQuality.hlsli"
+#	endif
+
 #	if defined(NIGHT_EYE)
 #		include "NightEye/NightEye.hlsli"
 #	endif
@@ -1226,7 +1231,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	{
 		furSample = FurShells::TexShell.SampleBias(SampColorSampler, uv, SharedData::MipBias);
 		furCoverage = FurShells::GetCoverage(FurShells::GetStrandAlpha(furSample), FurShells::GetThreshold(input.FurShell), uv);
-		if (FurShells::IsRootCovered(input.FurRoot, fwidth(input.FurRoot.w)) || furCoverage.Value < screenNoise)
+		if (FurShells::IsRootCovered(input.FurRoot) || furCoverage.Value < screenNoise)
 			discard;
 	}
 #		if !defined(MODELSPACENORMALS)
@@ -1338,10 +1343,6 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	float mipLevel = 0;
 #	endif  // LANDSCAPE
 	float sh0 = 0;
-	float snowBuried = 0.0;
-#	if defined(LANDSCAPE)
-	snowBuried = saturate((input.WorldPosition.w - 1.0) / SnowBuryDepth);
-#	endif
 
 #	if defined(EMAT)
 #		if defined(LANDSCAPE)
@@ -1397,6 +1398,15 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		displacementParams.FlattenAmount = saturate(silhouette * bend * rcp(max(facing, 0.0625)));
 #			endif
 	}
+#		endif
+#	endif
+
+#	if defined(MESH_QUALITY_TERMINATOR)
+	const float3 geometricNormal = MeshQuality::GeometricNormal(input.WorldPosition.xyz, vertexNormal);
+#		if defined(TRUE_PBR)
+	const float shadowTerminatorStrength = thinSurfaceNormals ? 0.0 : SharedData::meshQualitySettings.ShadowTerminatorStrength;
+#		else
+	const float shadowTerminatorStrength = SharedData::meshQualitySettings.ShadowTerminatorStrength;
 #		endif
 #	endif
 
@@ -1555,7 +1565,6 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		ExtendedMaterials::InitializeTerrainMip(uv, terrainMipLevel, terrainMaxTexDim);
 		terrainShadowMipLevel = min(terrainMipLevel, ExtendedMaterials::TerrainParallaxShadowMaxMipLevel);
 
-		displacementParams[0].HeightScale *= 1.0 - snowBuried;
 		displacementParams[1] = displacementParams[0];
 		displacementParams[2] = displacementParams[0];
 		displacementParams[3] = displacementParams[0];
@@ -2033,9 +2042,15 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	}
 	alpha = saturate(1.05 * alpha);
 #			endif  // DEPTH_WRITE_DECALS
+#			if defined(MESH_QUALITY) && !defined(LANDSCAPE) && !defined(DEPTH_WRITE_DECALS)
+	if (MeshQuality::CoverageAlpha(alpha, TexColorSampler, SampColorSampler, uvOriginal, SharedData::MipBias) - AlphaTestRefRS < 0) {
+		discard;
+	}
+#			else
 	if (alpha - AlphaTestRefRS < 0) {
 		discard;
 	}
+#			endif
 #		endif  // DO_ALPHA_TEST
 #	endif
 
@@ -2527,19 +2542,23 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 #		if defined(VANILLA_FRESNEL)
 	const bool enableVanillaFresnel = SharedData::vanillaFresnelSettings.Enable;
-	const bool isEyeMaterial = (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsEye) != 0;
+	const bool isEyeMaterial = IsEyeMaterial();
+	const bool vanillaFresnelEye = enableVanillaFresnel && isEyeMaterial && SharedData::vanillaFresnelSettings.EnableEyeSpecialHandling;
+	bool vanillaFresnelRoughness = false;
 	material.F0 = enableVanillaFresnel ? SharedData::vanillaFresnelSettings.MinF0 : 0.0;
 	if (hasSpecular && enableVanillaFresnel && !isEyeMaterial) {
 		material.F0 = saturate(glossiness * SpecularColor.xyz / Math::PI);
 		float roughnessFromSpecular = (1.0 - glossiness) * (1.0 - glossiness);
 		float roughnessFromShininess = ShininessToRoughness(material.Shininess);
 		material.Roughness = lerp(roughnessFromShininess, roughnessFromSpecular, SharedData::vanillaFresnelSettings.SpecularRoughnessBlend * (1.0 - glossiness));
-	}
-	if (enableVanillaFresnel && isEyeMaterial && SharedData::vanillaFresnelSettings.EnableEyeSpecialHandling) {
-		material.F0 = 0.027;
-		material.Roughness = 0.1;
+		vanillaFresnelRoughness = true;
 	}
 	material.F0 = max((enableVanillaFresnel ? SharedData::vanillaFresnelSettings.MinF0 : 0.0), material.F0 * SharedData::vanillaFresnelSettings.BaseF0Multiplier);
+	if (vanillaFresnelEye) {
+		material.F0 = 0.027;
+		material.Roughness = 0.1;
+		vanillaFresnelRoughness = true;
+	}
 	const float3 baseF0 = material.F0;
 #		endif  // VANILLA_FRESNEL
 #	endif      // TRUE_PBR
@@ -2659,18 +2678,20 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 			if (dynamicCubemap) {
 				float4 envColorBase = TexEnvSampler.SampleLevel(SampEnvSampler, float3(1.0, 0.0, 0.0), 15);
-				bool usingDynamicCubemap = envColorBase.a < 1.0;
+				bool usingDynamicCubemap = envColorBase.a < 1.0 && envSize.x == 1 && envSize.y == 1;
 
 				if (usingDynamicCubemap) {
 					material.F0 = TransferFunctions::GameGammaToLinear(envColorBase.rgb);
 					material.Roughness = envColorBase.a;
 				} else {
-#			if defined(VANILLA_FRESNEL)
-					material.F0 = saturate(TransferFunctions::GameGammaToLinear(envColorBase.rgb) * Math::PI * SharedData::vanillaFresnelSettings.CubemapToF0Multiplier);
-					material.Roughness = material.Roughness;
-#			else
 					material.F0 = 1.0;
 					material.Roughness = 1.0 / 8.0;
+#			if defined(VANILLA_FRESNEL)
+					if (enableVanillaFresnel) {
+						material.F0 = saturate(TransferFunctions::GameGammaToLinear(envColorBase.rgb) * Math::PI * SharedData::vanillaFresnelSettings.CubemapToF0Multiplier);
+						if (vanillaFresnelRoughness)
+							material.Roughness = originRoughness;
+					}
 #			endif
 				}
 
@@ -2709,13 +2730,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		endif
 
 #		if defined(VANILLA_FRESNEL) && !defined(TRUE_PBR)
-		if (enableVanillaFresnel) {
-			if (isEyeMaterial && SharedData::vanillaFresnelSettings.EnableEyeSpecialHandling) {
-				material.F0 = 0.027;
-				material.Roughness = 0.1;
-			}
-			material.Roughness = clamp(material.Roughness * SharedData::vanillaFresnelSettings.RoughnessMultiplier, 0.04, 1.0);
-		}
+		vanillaFresnelRoughness = vanillaFresnelRoughness || enableVanillaFresnel;
 #		endif
 
 		if (!dynamicCubemap) {
@@ -2730,6 +2745,22 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	}
 
 #	endif  // defined (ENVMAP) || defined (MULTI_LAYER_PARALLAX) || defined(EYE)
+
+#	if defined(VANILLA_FRESNEL) && !defined(TRUE_PBR)
+#		if defined(CS_SKIN_SHADING)
+	vanillaFresnelRoughness = vanillaFresnelRoughness && !skinEnabled;
+#		endif
+#		if defined(CS_HAIR_SHADING)
+	vanillaFresnelRoughness = vanillaFresnelRoughness && !SharedData::hairSpecularSettings.Enabled;
+#		endif
+	if (vanillaFresnelRoughness) {
+		if (vanillaFresnelEye) {
+			material.F0 = 0.027;
+			material.Roughness = 0.1;
+		}
+		material.Roughness = clamp(material.Roughness * SharedData::vanillaFresnelSettings.RoughnessMultiplier, 0.04, 1.0);
+	}
+#	endif
 
 #	if defined(EYE_SHADING)
 	EyeShading::ApplyCornea(material);
@@ -2892,9 +2923,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		endif
 		const float snowWaterHeight = max(waterHeight, IceCover::GetPlacedWater(input.WorldPosition.xy + FrameBuffer::CameraPosAdjust.xy, SampColorSampler) - FrameBuffer::CameraPosAdjust.z);
 #		if defined(TRUE_PBR)
-		snowFactor = SnowCover::ApplySnowPBR(material, snowNormal, snowFactor, disp, adjustedWorldPos, snowOcclusion, input.WorldPosition.z - snowWaterHeight, length(viewPosition.xyz), uv - uvOriginal, rooftopLift, snowBuried);
+		snowFactor = SnowCover::ApplySnowPBR(material, snowNormal, snowFactor, disp, adjustedWorldPos, snowOcclusion, input.WorldPosition.z - snowWaterHeight, length(viewPosition.xyz), uv - uvOriginal, rooftopLift);
 #		else
-		snowFactor = SnowCover::ApplySnow(material, snowNormal, disp, adjustedWorldPos, snowOcclusion, input.WorldPosition.z - snowWaterHeight, length(viewPosition.xyz), uv - uvOriginal, rooftopLift, snowBuried);
+		snowFactor = SnowCover::ApplySnow(material, snowNormal, disp, adjustedWorldPos, snowOcclusion, input.WorldPosition.z - snowWaterHeight, length(viewPosition.xyz), uv - uvOriginal, rooftopLift);
 #		endif
 		if (snowFactor > 0) {
 			// The sd gradient term only stays on terrain; on foliage/statics ddx_fine(snowFactor) is noise and sparkles.
@@ -2910,7 +2941,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #			else
 				float3 snowShadingNormal = normalize(mul(tbn, snowNormal));
 #			endif
-				worldNormal = normalize(lerp(worldNormal, snowShadingNormal, snowFactor * lerp(0.75, 1.0, snowBuried)));
+				worldNormal = normalize(lerp(worldNormal, snowShadingNormal, snowFactor * 0.75));
 			}
 #		endif
 		}
@@ -3281,6 +3312,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	}
 #		endif
 #	endif
+#	if defined(MESH_QUALITY_TERMINATOR)
+	MeshQuality::ApplyShadowTerminator(dirLightContext, geometricNormal, shadowTerminatorStrength);
+#	endif
 	dirLightContext.lightDisk = LightDisk::DirectionalSource();
 
 	EvaluateLighting(dirLightContext, material, tbnTr, uvOriginal, uvOriginal_ddx, uvOriginal_ddy, dirLightOutput);
@@ -3348,6 +3382,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 			pointLightContext.hairShadow = hairShadow;
 		}
 #				endif
+#			endif
+#			if defined(MESH_QUALITY_TERMINATOR)
+		MeshQuality::ApplyShadowTerminator(pointLightContext, geometricNormal, shadowTerminatorStrength);
 #			endif
 		EvaluateLighting(pointLightContext, material,
 			tbnTr, uvOriginal, uvOriginal_ddx, uvOriginal_ddy, pointLightOutput);
@@ -3518,6 +3555,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 			pointLightContext.hairShadow = hairShadow;
 		}
 #				endif
+#			endif
+#			if defined(MESH_QUALITY_TERMINATOR)
+		MeshQuality::ApplyShadowTerminator(pointLightContext, geometricNormal, shadowTerminatorStrength);
 #			endif
 		EvaluateLighting(pointLightContext, pointLightMaterial, tbnTr, uvOriginal, uvOriginal_ddx, uvOriginal_ddy, pointLightOutput);
 #			if defined(WETNESS_EFFECTS)
@@ -3692,7 +3732,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 	float3 reflectionDiffuseColor = diffuseColor + directionalAmbientColor;
 
-	float2 screenMotionVector = MotionBlur::GetSSMotionVector(float4(input.WorldPosition.xyz, 1.0), input.PreviousWorldPosition);
+	float2 screenMotionVector = MotionBlur::GetSSMotionVector(input.WorldPosition, input.PreviousWorldPosition);
 
 #	if defined(WETNESS_EFFECTS)
 #		if !(defined(FACEGEN) || defined(FACEGEN_RGB_TINT) || defined(EYE)) || defined(TREE_ANIM)
@@ -3896,7 +3936,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		const float3 forwardLinAlbedo = ColorManagement::SceneToLinear(outputAlbedo / Color::PBRLightingScale);
 		float3 forwardIL = max(0, Color::YCoCgToRGB(forwardSSGI.xyz));
 		forwardIL = max(lerp(Color::RGBToLuminance(forwardIL), forwardIL, SharedData::ssgiSettings.ILSaturation), 0.0);
-		forwardIL *= (1.0 + clamp(characterLightFill, 0.0, 8.0)) * PreExposure::InverseScale;
+		forwardIL *= 1.0 + clamp(characterLightFill, 0.0, 8.0);
 		color.xyz = (color.xyz + forwardIL * forwardLinAlbedo) * sqrt(MultiBounceAO(forwardLinAlbedo, forwardSSGIAo));
 		indirectLobeWeights.specular *= SpecularAOLagarde(saturate(dot(worldNormal.xyz, viewDirection)), forwardSSGIAo, material.Roughness);
 	}
@@ -4067,9 +4107,15 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	}
 	alpha = saturate(1.05 * alpha);
 #				endif  // DEPTH_WRITE_DECALS
+#				if defined(MESH_QUALITY) && !defined(LANDSCAPE) && !defined(DEPTH_WRITE_DECALS)
+	if (MeshQuality::CoverageAlpha(alpha, TexColorSampler, SampColorSampler, uvOriginal, SharedData::MipBias) - AlphaTestRefRS < 0) {
+		discard;
+	}
+#				else
 	if (alpha - AlphaTestRefRS < 0) {
 		discard;
 	}
+#				endif
 #			endif      // DO_ALPHA_TEST
 #		endif
 

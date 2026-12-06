@@ -405,7 +405,6 @@ void Deferred::DeferredPasses()
 		ssr.DrawSSR();
 
 	auto ssgiOutput = ssgi.GetDiffuseOutputTexture();
-	auto ssgiSH1Output = ssgi.GetDiffuseSH1Texture();
 	auto ssrOutput = ssr.GetOutputTexture();
 
 	auto dispatchCount = Util::GetScreenDispatchCount(true);
@@ -447,8 +446,8 @@ void Deferred::DeferredPasses()
 			dynamicCubemaps.loaded ? dynamicCubemaps.envTexture->srv.get() : nullptr,             // t6  EnvTexture
 			dynamicCubemaps.loaded ? dynamicCubemaps.envReflectionsTexture->srv.get() : nullptr,  // t7  EnvReflectionsTexture
 			dynamicCubemaps.loaded ? skylightingProbes : nullptr,                                 // t8  SkylightingProbeArray
-			ssgiOutput,                                                                           // t9  SsgiTexture / SH0
-			ssgiSH1Output,                                                                        // t10 SsgiSH1Texture
+			ssgiOutput,                                                                           // t9  SsgiTexture
+			nullptr,                                                                              // t10
 			ibl.loaded ? ibl.envIBLTexture->srv.get() : nullptr,                                  // t11 EnvIBLTexture
 			ibl.loaded ? ibl.skyIBLTexture->srv.get() : nullptr,                                  // t12 SkyIBLTexture
 			ssrOutput,                                                                            // t13 SsrTexture (Screen Space Reflections)
@@ -847,8 +846,6 @@ ID3D11ComputeShader* Deferred::GetComputeMainComposite()
 
 		if (globals::features::screenSpaceGI.loaded) {
 			defines.push_back({ "SSGI", nullptr });
-			if (globals::features::screenSpaceGI.settings.EnableSH && globals::features::screenSpaceGI.settings.EnableGI)
-				defines.push_back({ "SSGI_SH", nullptr });
 		}
 
 		if (globals::features::screenSpaceReflections.loaded && globals::features::screenSpaceReflections.settings.Enabled)
@@ -895,8 +892,6 @@ ID3D11ComputeShader* Deferred::GetComputeMainCompositeInterior()
 
 		if (globals::features::screenSpaceGI.loaded) {
 			defines.push_back({ "SSGI", nullptr });
-			if (globals::features::screenSpaceGI.settings.EnableSH && globals::features::screenSpaceGI.settings.EnableGI)
-				defines.push_back({ "SSGI_SH", nullptr });
 		}
 
 		if (globals::features::screenSpaceReflections.loaded && globals::features::screenSpaceReflections.settings.Enabled)

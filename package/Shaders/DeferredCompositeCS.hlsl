@@ -122,22 +122,10 @@ bool RrActive()
 #endif
 #if defined(SSGI)
 Texture2D<float4> SsgiTexture : register(t9);
-#	if defined(SSGI_SH)
-Texture2D<float4> SsgiSH1Texture : register(t10);
-#	endif
 
 float SampleSSGIAO(uint2 pixCoord)
 {
-#	if defined(SSGI_SH)
-	NRD_SG sg = REBLUR_BackEnd_UnpackSh(SsgiTexture[pixCoord], SsgiSH1Texture[pixCoord]);
-	return saturate(sg.normHitDist);
-#	else
-	float4 data = SsgiTexture[pixCoord];
-	float normHitDist;
-	float3 radiance;
-	REBLUR_BackEnd_UnpackRadianceAndNormHitDist(data, radiance, normHitDist);
-	return saturate(normHitDist);
-#	endif
+	return saturate(SsgiTexture[pixCoord].w);
 }
 
 float SampleSSGIAOSkin(uint2 pixCoord)
@@ -235,10 +223,38 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 	float3 linDiffuseColor = ColorManagement::SceneToLinear(diffuseColor);
 	float3 normalWS = normalize(mul(FrameBuffer::CameraViewInverse, float4(normalVS, 0)).xyz);
 
+#if defined(DYNAMIC_CUBEMAPS)
+	float3 reflectance = ReflectanceTexture[dispatchID.xy];
+	const bool hasReflectance = any(reflectance > 0.0);
+	bool needsCubemapSpecular = hasReflectance;
+#	if defined(SSR)
+	float3 tracedSpecular = 0.0;
+	float tracedAvailability = 0.0;
+	if (hasReflectance && SharedData::ssrSettings.Enabled != 0) {
+		float specNormHitDist;
+		SampleSSRTracedSpecular(dispatchID.xy, tracedSpecular, specNormHitDist);
+		tracedAvailability = saturate(specNormHitDist / NRD_EPS);
+#		if !defined(DEBUG_VIEW)
+		needsCubemapSpecular = tracedAvailability < 1.0;
+#		endif
+	}
+#	endif
+#endif
+
 #if defined(SKYLIGHTING)
 	float3 positionMS = positionWS.xyz;
+	bool needsSkylighting = false;
+#	if defined(DYNAMIC_CUBEMAPS)
+	needsSkylighting = needsCubemapSpecular;
+#	endif
+#	if defined(SSGI) && defined(IBL)
+	if (SharedData::ssgiSettings.Enabled != 0 && SharedData::ssgiSettings.ReplaceAmbient == 0 && SharedData::iblSettings.EnableIBL)
+		needsSkylighting = true;
+#	endif
+	sh2 skylightingSH = 0;
 	// Normal-biased, like forward Lighting.hlsl: a reflection-vector bias slides along grazing surfaces and shows the probe grid.
-	sh2 skylightingSH = Skylighting::Sample(positionMS, normalWS);
+	[branch] if (needsSkylighting)
+		skylightingSH = Skylighting::Sample(positionMS, normalWS);
 #endif
 
 	float ssgiAo = 1.0;
@@ -353,19 +369,17 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 
 #if defined(DYNAMIC_CUBEMAPS)
 
-	float3 reflectance = ReflectanceTexture[dispatchID.xy];
-
-	if (any(reflectance > 0.0)) {
+	if (hasReflectance) {
 		float3 V = -normalize(positionWS.xyz);
 		float3 R = reflect(-V, normalWS);
 
 		float roughness = 1.0 - glossiness;
 		float level = roughness * 8.0;
 
-		sh2 specularLobe = SphericalHarmonics::FauxSpecularLobe(normalWS, V, roughness);
-
 		float3 finalIrradiance = 0;
+		[branch] if (needsCubemapSpecular)
 		{
+			sh2 specularLobe = SphericalHarmonics::FauxSpecularLobe(normalWS, V, roughness);
 			float directionalAmbientColorSpecular = Color::RGBToLuminance(Color::Ambient(max(0, SharedData::GetAmbient(R)))) * Color::ReflectionNormalisationScale;
 
 #	if defined(SKYLIGHTING)
@@ -447,39 +461,32 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 #	if defined(DEBUG_VIEW)
 			debugCubemapIrradiance = finalIrradiance;
 #	endif
+		}
 
 #	if defined(SSR)
-			if (SharedData::ssrSettings.Enabled != 0) {
-				float3 tracedSpecular;
-				float specNormHitDist;
-				SampleSSRTracedSpecular(dispatchID.xy, tracedSpecular, specNormHitDist);
-
-				float tracedAvailability = saturate(specNormHitDist / NRD_EPS);
-				float3 fallbackIrradiance = finalIrradiance * SharedData::ssrSettings.SpecCubemapMult;
-				finalIrradiance = lerp(fallbackIrradiance, tracedSpecular, tracedAvailability);
-			}
+		if (SharedData::ssrSettings.Enabled != 0)
+			finalIrradiance = lerp(finalIrradiance * SharedData::ssrSettings.SpecCubemapMult, tracedSpecular, tracedAvailability);
 #	endif
 
 #	if defined(RADIANCE_REFLECTIONS)
-			if (RrActive()) {
-				const float4 rr = RrTexture[dispatchID.xy];
-				finalIrradiance = finalIrradiance * rr.a + rr.rgb;
-			}
+		if (RrActive()) {
+			const float4 rr = RrTexture[dispatchID.xy];
+			finalIrradiance = finalIrradiance * rr.a + rr.rgb;
+		}
 #	endif
 
 #	if defined(SSGI) || defined(RADIANCE_CASCADES)
-			if (aoActive) {
-				float ssgiSpecAo = GetSpecularOcclusionFromAmbientOcclusion(saturate(dot(normalWS, V)), ssgiAo, roughness);
-				finalIrradiance *= ssgiSpecAo;
-			}
+		if (aoActive) {
+			float ssgiSpecAo = GetSpecularOcclusionFromAmbientOcclusion(saturate(dot(normalWS, V)), ssgiAo, roughness);
+			finalIrradiance *= ssgiSpecAo;
+		}
 #		if defined(CAPSULE_SHADOWS)
-			else
-				finalIrradiance *= capsuleVisibility.x;
+		else
+			finalIrradiance *= capsuleVisibility.x;
 #		endif
 #	elif defined(CAPSULE_SHADOWS)
-			finalIrradiance *= capsuleVisibility.x;
+		finalIrradiance *= capsuleVisibility.x;
 #	endif
-		}
 
 		color += reflectance * finalIrradiance;
 	}
@@ -533,13 +540,8 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 			color = ColorManagement::LinearToScene(max(specularColor, 0));
 		} else if (DebugView == 8) {
 #	if defined(SSGI)
-#		if defined(SSGI_SH)
-			NRD_SG sg = REBLUR_BackEnd_UnpackSh(SsgiTexture[dispatchID.xy], SsgiSH1Texture[dispatchID.xy]);
-			color = NRD_SG_ResolveDiffuse(sg, normalWS, debugV, roughness);
-#		else
 			float normHitDist;
 			REBLUR_BackEnd_UnpackRadianceAndNormHitDist(SsgiTexture[dispatchID.xy], color, normHitDist);
-#		endif
 			color = ColorManagement::LinearToScene(max(color, 0));
 #	else
 			color = 0;

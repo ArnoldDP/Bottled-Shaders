@@ -27,12 +27,30 @@ namespace FurShells
 		return SingleChannel > 0.0 ? shellSample.r : shellSample.a;
 	}
 
-	bool IsRootCovered(float4 rootPosition, float rootSlope)
+	static const float RootSlopeBias = 0.25;
+
+	bool IsRootCovered(float4 rootPosition)
 	{
-		float2 uv = rootPosition.xy / rootPosition.w * float2(0.5, -0.5) + 0.5;
-		float sceneDepth = SharedData::GetScreenDepth(TexDepth.Load(SharedData::ConvertUVToSampleCoord(uv)).x);
-		float bias = 0.03 + rootSlope + 2e-8 * rootPosition.w * rootPosition.w;
-		return RootTest > 0.0 && rootPosition.w > 0.0 && all(uv == saturate(uv)) && sceneDepth < rootPosition.w - bias;
+		const float2 uv = rootPosition.xy / rootPosition.w * float2(0.5, -0.5) + 0.5;
+		const float2 texel = FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(uv) * SharedData::BufferDim.xy;
+		const float2 texelDx = ddx(texel);
+		const float2 texelDy = ddy(texel);
+		const float2 depthSlope = float2(ddx(rootPosition.w), ddy(rootPosition.w));
+		const float determinant = texelDx.x * texelDy.y - texelDx.y * texelDy.x;
+		const int2 coord = int2(texel);
+
+		float rootDepth = rootPosition.w;
+		float slope = abs(depthSlope.x) + abs(depthSlope.y);
+		[flatten] if (determinant > 0.25 && determinant < 4.0)
+		{
+			const float2 gradient = float2(depthSlope.x * texelDy.y - depthSlope.y * texelDx.y, depthSlope.y * texelDx.x - depthSlope.x * texelDy.x) / determinant;
+			rootDepth += dot(gradient, float2(coord) + 0.5 - texel);
+			slope = RootSlopeBias * (abs(gradient.x) + abs(gradient.y));
+		}
+
+		const float sceneDepth = SharedData::GetScreenDepth(TexDepth.Load(int3(coord, 0)).x);
+		const float bias = 0.03 + slope + 2e-8 * rootPosition.w * rootPosition.w;
+		return RootTest > 0.0 && rootPosition.w > 0.0 && all(uv == saturate(uv)) && sceneDepth < rootDepth - bias;
 	}
 
 	static const float CoverageSpread = 0.75;

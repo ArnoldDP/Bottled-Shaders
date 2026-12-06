@@ -41,6 +41,7 @@ static json BlendScenePeriods(const json& baseline,
 	return result;
 }
 
+/** @brief The entry's value clamped to its control's range, so blends run on the value that is applied. */
 static json ClampToControlRange(const SceneSettingsManager::SettingEntry& entry)
 {
 	json value = entry.value;
@@ -130,8 +131,8 @@ void SceneSettingsManager::ResolveAndApply(bool force, bool allowLocationTransit
 	// Regions overlap within a cell, so region-scoped settings can go stale without the cell changing.
 	const bool locationContextChanged = locationId != lastResolvedLocationId || cellChanged ||
 	                                    regionId != lastResolvedRegionId || worldspaceId != lastResolvedWorldspaceId;
-	// Only walking between exterior cells of one worldspace eases; anything behind a loading screen
-	// has to be in place by the time the player sees it.
+	// Only walking into another exterior cell or region of one worldspace eases; anything behind a
+	// loading screen has to be in place by the time the player sees it.
 	const bool walkedBetweenWorldspaceCells = allowLocationTransitions &&
 	                                          (cellChanged || regionId != lastResolvedRegionId) &&
 	                                          !suppressLocationTransitionUntilContextResolved &&

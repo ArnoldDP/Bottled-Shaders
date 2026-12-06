@@ -276,7 +276,7 @@ namespace LightingExtensions
 	{
 		static void thunk(RE::BSShader* shader, RE::BSRenderPass* pass, uint32_t renderFlags)
 		{
-			globals::state->UpdateLightingShaderPermutation(pass);
+			globals::state->UpdateLightingShaderPermutation(shader, pass);
 			func(shader, pass, renderFlags);
 			globals::state->UpdateLightingVariant(pass);
 			if (globals::features::nightEye.loaded)

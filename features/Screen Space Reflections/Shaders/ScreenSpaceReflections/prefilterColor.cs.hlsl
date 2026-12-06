@@ -14,7 +14,7 @@ groupshared float3 g_color[16][16];
 float3 LoadLinearColor(int2 coord)
 {
 	coord = clamp(coord, 0, int2(FrameDim) - 1);
-	return ColorManagement::SceneToLinear(PreExposure::Decode(ScreenColorTexture[coord].rgb));
+	return min(max(ColorManagement::SceneToLinear(PreExposure::Decode(ScreenColorTexture[coord].rgb)), 0.0), 65504.0);
 }
 
 float3 ReduceQuad(uint2 tid, uint offset)

@@ -30,6 +30,7 @@
 #include "Features/LandscapeSeams.h"
 #include "Features/LightLimitFix.h"
 #include "Features/LinearLighting.h"
+#include "Features/MeshQuality.h"
 #include "Features/NRD.h"
 #include "Features/NightEye.h"
 #include "Features/ParticleSim.h"
@@ -287,6 +288,7 @@ const std::vector<Feature*>& Feature::GetFeatureList()
 		&globals::features::nightEye,
 		&globals::features::furShells,
 		&globals::features::detailMaps,
+		&globals::features::meshQuality,
 		&globals::features::landscapeSeams,
 		&globals::features::snowDeformation
 	};

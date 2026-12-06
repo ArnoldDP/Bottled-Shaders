@@ -2106,6 +2106,8 @@ void PhysicalSky::Reset()
 	const bool linearLightingActive = linearLighting.IsLinearLightingActive();
 	UpdateMoonPhotometry(moonPhotometry[0], sky ? sky->masser : nullptr, linearLightingActive);
 	UpdateMoonPhotometry(moonPhotometry[1], sky ? sky->secunda : nullptr, linearLightingActive);
+	// Moonlight never drops below Sky Sync's New Moon Intensity, as the vanilla moonlight it replaces does.
+	// A moon with no direction this frame (hidden) lights nothing.
 	const float newMoonFloor = std::isfinite(skySync.settings.NewMoonIntensity) ? std::clamp(skySync.settings.NewMoonIntensity, 0.f, 1.f) : 0.f;
 	const float3 masserLight = sRGBToWorkingGamut(settings.masserColor) * std::max(moonPhotometry[0].phase, newMoonFloor);
 	const float3 secundaLight = sRGBToWorkingGamut(settings.secundaColor) * std::max(moonPhotometry[1].phase, newMoonFloor);
@@ -2178,6 +2180,7 @@ void PhysicalSky::Reset()
 			color /= pbrCompensationMult;
 			return RE::NiColor(color.x, color.y, color.z);
 		};
+		// Sky Sync fades between bodies by their own visibility, so a hidden moon keeps its colour here
 		skySync.workingLightColors = std::array{
 			LightConvFn(cbData.sunlightColor),
 			LightConvFn(masserLight),

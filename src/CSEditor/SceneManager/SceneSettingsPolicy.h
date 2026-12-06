@@ -73,7 +73,6 @@ namespace SceneSettingsPolicy
 		{ "ScreenSpaceGI", "HalfRes" },
 		{ "ScreenSpaceGI", "QuarterRes" },
 		{ "ScreenSpaceGI", "EnableGI" },
-		{ "ScreenSpaceGI", "EnableSH" },
 		{ "ScreenSpaceGI", "EnableREBLUR" },
 		{ "ScreenSpaceReflections", "Enabled" },
 		{ "ScreenSpaceReflections", "HalfRes" },

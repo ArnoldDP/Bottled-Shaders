@@ -28,15 +28,14 @@ namespace
 		bool halfRes;
 		bool quarterRes;
 		bool enableGI;
-		bool enableSH;
 	};
 
 	constexpr std::array<SSGIPreset, 5> kSSGIPresets{ {
-		{ 6, 1, true, false, false, false },
-		{ 6, 1, false, true, true, false },
-		{ 8, 1, true, false, true, true },
-		{ 12, 2, false, false, true, true },
-		{ 16, 4, false, false, true, true },
+		{ 6, 1, true, false, false },
+		{ 6, 1, false, true, true },
+		{ 8, 1, true, false, true },
+		{ 12, 2, false, false, true },
+		{ 16, 4, false, false, true },
 	} };
 	constexpr size_t kSSGICustomIndex = kSSGIPresets.size();
 
@@ -45,7 +44,7 @@ namespace
 		for (size_t i = 0; i < kSSGIPresets.size(); ++i) {
 			const auto& p = kSSGIPresets[i];
 			if (s.NumSteps == p.numSteps && s.SliceCount == p.sliceCount && s.HalfRes == p.halfRes && s.QuarterRes == p.quarterRes &&
-				s.EnableGI == p.enableGI && (!p.enableGI || s.EnableSH == p.enableSH))
+				s.EnableGI == p.enableGI)
 				return i;
 		}
 		return kSSGICustomIndex;
@@ -95,8 +94,6 @@ namespace
 		s.HalfRes = preset.halfRes;
 		s.QuarterRes = preset.quarterRes;
 		s.EnableGI = preset.enableGI;
-		if (preset.enableGI)
-			s.EnableSH = preset.enableSH;
 		auto& ssgi = globals::features::screenSpaceGI;
 		ssgi.userSettings = ssgi.settings;
 		ssgi.recompileFlag = true;

@@ -27,7 +27,8 @@ cbuffer SSRCB : register(b1)
 	float HitDistC;
 
 	float MaxTraceRoughness;
-	float3 pad0;
+	uint NoiseFrameIndex;
+	float2 pad0;
 };
 
 SamplerState samplerPointClamp : register(s0);

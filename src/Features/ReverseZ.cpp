@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <compare>
 #include <cstring>
+#include <map>
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -59,20 +61,35 @@ namespace
 	std::mutex g_stateMutex;
 	std::unordered_map<ID3D11DepthStencilState*, ReversedState<ID3D11DepthStencilState>> g_reversedStates;
 
+	struct RasterStateKey
+	{
+		ID3D11RasterizerState* state;
+		int depthBias;
+		int slopeShift;
+
+		auto operator<=>(const RasterStateKey&) const = default;
+	};
+
 	std::mutex g_rasterMutex;
-	std::unordered_map<ID3D11RasterizerState*, ReversedState<ID3D11RasterizerState>> g_reversedRasterStates;
+	std::map<RasterStateKey, ReversedState<ID3D11RasterizerState>> g_reversedRasterStates;
 
 	ID3D11DepthStencilState* g_requestedState = nullptr;
 	ID3D11DepthStencilState* g_boundState = nullptr;
 	UINT g_requestedStencilRef = 0;
 	ID3D11RasterizerState* g_requestedRasterState = nullptr;
 	ID3D11RasterizerState* g_boundRasterState = nullptr;
+	int g_boundRasterBias = 0;
 	bool g_reverseTargetBound = false;
 	bool g_projectionReversed = false;
 
 	D3D11_VIEWPORT g_requestedViewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
 	D3D11_VIEWPORT g_mappedViewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
 	UINT g_requestedViewportCount = 0;
+	float g_viewportBiasOffset = 0.0f;
+	float g_viewportBaseMaxDepth = 1.0f;
+
+	constexpr float kMaxViewportBiasOffset = 1e-3f;
+	constexpr float kRasterBiasUnitsPerDepth = 8388608.0f;
 
 	bool ShouldFlip()
 	{
@@ -84,17 +101,51 @@ namespace
 		D3D11_VIEWPORT canonical = a_viewport;
 		if (a_viewport.MinDepth > 0.0f && a_viewport.MinDepth != a_viewport.MaxDepth) {
 			canonical.MinDepth = 0.0f;
-			canonical.MaxDepth = a_viewport.MaxDepth >= 1.0f ? 1.0f - a_viewport.MinDepth / globals::features::reverseZ.GetViewportBiasScale() : a_viewport.MaxDepth;
+			canonical.MaxDepth = a_viewport.MaxDepth >= 1.0f ? 1.0f - a_viewport.MinDepth : a_viewport.MaxDepth;
 		}
 		return canonical;
 	}
 
-	D3D11_VIEWPORT MirrorViewportDepth(const D3D11_VIEWPORT& a_viewport)
+	bool SameViewport(const D3D11_VIEWPORT& a_left, const D3D11_VIEWPORT& a_right)
+	{
+		return a_left.TopLeftX == a_right.TopLeftX && a_left.TopLeftY == a_right.TopLeftY && a_left.Width == a_right.Width &&
+		       a_left.Height == a_right.Height && a_left.MinDepth == a_right.MinDepth && a_left.MaxDepth == a_right.MaxDepth;
+	}
+
+	float GetViewportBiasOffset(const D3D11_VIEWPORT& a_viewport, float& a_baseMaxDepth)
+	{
+		a_baseMaxDepth = a_viewport.MaxDepth;
+
+		auto* shadowState = globals::game::shadowState;
+		if (!shadowState)
+			return 0.0f;
+
+		auto& runtimeData = shadowState->GetRuntimeData();
+		if (runtimeData.rasterStateDepthBiasMode == 0 || a_viewport.MinDepth != 0.0f || a_viewport.MaxDepth != runtimeData.viewPort.MaxDepth)
+			return 0.0f;
+
+		const float engineMaxDepth = runtimeData.cameraData.getEye().viewDepthRange.y;
+		const float offset = engineMaxDepth - a_viewport.MaxDepth;
+		if (!(offset > 0.0f && offset < kMaxViewportBiasOffset))
+			return 0.0f;
+
+		a_baseMaxDepth = engineMaxDepth;
+		return offset;
+	}
+
+	D3D11_VIEWPORT MirrorViewportDepth(const D3D11_VIEWPORT& a_viewport, float a_baseMaxDepth)
 	{
 		D3D11_VIEWPORT mirrored = a_viewport;
-		mirrored.MinDepth = (1.0f - a_viewport.MaxDepth) * globals::features::reverseZ.GetViewportBiasScale();
+		mirrored.MinDepth = 1.0f - a_baseMaxDepth;
 		mirrored.MaxDepth = 1.0f - a_viewport.MinDepth;
 		return mirrored;
+	}
+
+	int GetRasterBias()
+	{
+		if (!ShouldFlip() || g_viewportBiasOffset <= 0.0f)
+			return 0;
+		return std::max(1, static_cast<int>(std::lround(g_viewportBiasOffset * kRasterBiasUnitsPerDepth * globals::features::reverseZ.GetViewportBiasScale())));
 	}
 
 	DXGI_FORMAT ToFloatDepthFormat(DXGI_FORMAT a_format)
@@ -452,24 +503,26 @@ ID3D11DepthStencilView* ReverseZ::ResolveCubemapFaceDepthView(ID3D11RenderTarget
 	return a_depthView;
 }
 
-ID3D11RasterizerState* ReverseZ::GetReversedRasterizerState(ID3D11RasterizerState* a_state)
+ID3D11RasterizerState* ReverseZ::GetReversedRasterizerState(ID3D11RasterizerState* a_state, int a_depthBias)
 {
 	if (!a_state)
 		return nullptr;
 
+	const RasterStateKey key{ a_state, a_depthBias, a_depthBias != 0 ? std::clamp(settings.ViewportBiasShift, 0, 8) : 0 };
+
 	std::scoped_lock lock(g_rasterMutex);
-	if (auto it = g_reversedRasterStates.find(a_state); it != g_reversedRasterStates.end())
+	if (auto it = g_reversedRasterStates.find(key); it != g_reversedRasterStates.end())
 		return it->second.reversed ? it->second.reversed.get() : a_state;
 
-	auto& entry = g_reversedRasterStates[a_state];
+	auto& entry = g_reversedRasterStates[key];
 	entry.original.copy_from(a_state);
 
 	D3D11_RASTERIZER_DESC desc{};
 	a_state->GetDesc(&desc);
-	if (desc.DepthBias == 0 && desc.SlopeScaledDepthBias == 0.0f && desc.DepthBiasClamp == 0.0f)
+	if (a_depthBias == 0 && desc.DepthBias == 0 && desc.SlopeScaledDepthBias == 0.0f && desc.DepthBiasClamp == 0.0f)
 		return a_state;
-	desc.DepthBias = -desc.DepthBias;
-	desc.SlopeScaledDepthBias = -desc.SlopeScaledDepthBias;
+	desc.DepthBias = a_depthBias - desc.DepthBias;
+	desc.SlopeScaledDepthBias = -std::ldexp(desc.SlopeScaledDepthBias, -key.slopeShift);
 	desc.DepthBiasClamp = -desc.DepthBiasClamp;
 
 	if (FAILED(globals::d3d::device->CreateRasterizerState(&desc, entry.reversed.put()))) {
@@ -716,20 +769,28 @@ namespace
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 
+	void BindRasterState(ID3D11DeviceContext* This);
+
 	struct ID3D11DeviceContext_RSSetState
 	{
 		static void thunk(ID3D11DeviceContext* This, ID3D11RasterizerState* pRasterizerState)
 		{
 			if (This == globals::d3d::context) {
 				g_requestedRasterState = pRasterizerState;
-				g_boundRasterState = ShouldFlip() ? globals::features::reverseZ.GetReversedRasterizerState(pRasterizerState) : pRasterizerState;
-				func(This, g_boundRasterState);
+				BindRasterState(This);
 				return;
 			}
 			func(This, pRasterizerState);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
+
+	void BindRasterState(ID3D11DeviceContext* This)
+	{
+		g_boundRasterBias = GetRasterBias();
+		g_boundRasterState = ShouldFlip() ? globals::features::reverseZ.GetReversedRasterizerState(g_requestedRasterState, g_boundRasterBias) : g_requestedRasterState;
+		ID3D11DeviceContext_RSSetState::func(This, g_boundRasterState);
+	}
 
 	struct ID3D11DeviceContext_RSSetViewports
 	{
@@ -742,14 +803,17 @@ namespace
 			D3D11_VIEWPORT requested[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
 			D3D11_VIEWPORT mapped[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
 			const bool flip = ShouldFlip();
-			for (UINT i = 0; i < NumViewports; ++i) {
+			for (UINT i = 0; i < NumViewports; ++i)
 				requested[i] = CanonicalViewport(pViewports[i]);
-				mapped[i] = flip ? MirrorViewportDepth(requested[i]) : requested[i];
-			}
+			g_viewportBiasOffset = GetViewportBiasOffset(requested[0], g_viewportBaseMaxDepth);
+			for (UINT i = 0; i < NumViewports; ++i)
+				mapped[i] = flip ? MirrorViewportDepth(requested[i], i == 0 ? g_viewportBaseMaxDepth : requested[i].MaxDepth) : requested[i];
 			std::memcpy(g_requestedViewports, requested, sizeof(D3D11_VIEWPORT) * NumViewports);
 			std::memcpy(g_mappedViewports, mapped, sizeof(D3D11_VIEWPORT) * NumViewports);
 			g_requestedViewportCount = NumViewports;
 			func(This, NumViewports, mapped);
+			if (g_requestedRasterState && GetRasterBias() != g_boundRasterBias)
+				BindRasterState(This);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -761,13 +825,11 @@ namespace
 			g_boundState = flip ? globals::features::reverseZ.GetReversedState(g_requestedState) : g_requestedState;
 			ID3D11DeviceContext_OMSetDepthStencilState::func(This, g_boundState, g_requestedStencilRef);
 		}
-		if (g_requestedRasterState) {
-			g_boundRasterState = flip ? globals::features::reverseZ.GetReversedRasterizerState(g_requestedRasterState) : g_requestedRasterState;
-			ID3D11DeviceContext_RSSetState::func(This, g_boundRasterState);
-		}
+		if (g_requestedRasterState)
+			BindRasterState(This);
 		if (g_requestedViewportCount > 0) {
 			for (UINT i = 0; i < g_requestedViewportCount; ++i)
-				g_mappedViewports[i] = flip ? MirrorViewportDepth(g_requestedViewports[i]) : g_requestedViewports[i];
+				g_mappedViewports[i] = flip ? MirrorViewportDepth(g_requestedViewports[i], i == 0 ? g_viewportBaseMaxDepth : g_requestedViewports[i].MaxDepth) : g_requestedViewports[i];
 			ID3D11DeviceContext_RSSetViewports::func(This, g_requestedViewportCount, g_mappedViewports);
 		}
 	}
@@ -913,7 +975,7 @@ namespace
 				return;
 			const UINT count = std::min<UINT>(*pNumViewports, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
 			for (UINT i = 0; i < count; ++i)
-				pViewports[i] = CanonicalViewport(pViewports[i]);
+				pViewports[i] = i < g_requestedViewportCount && SameViewport(pViewports[i], g_mappedViewports[i]) ? g_requestedViewports[i] : CanonicalViewport(pViewports[i]);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -978,10 +1040,10 @@ void ReverseZ::DrawSettings()
 
 		ImGui::SliderInt(T(TKEY("viewport_bias_shift"), "Depth Bias Reduction"), &settings.ViewportBiasShift, 0, 8, "%d", ImGuiSliderFlags_AlwaysClamp);
 		Util::HelpMarker(T(TKEY("viewport_bias_shift_tooltip"),
-			"Halves the game's fixed depth offsets for decals, water and similar overlays this many times.\n"
-			"Those offsets were sized for a 24-bit depth buffer and are far larger than the floating-point "
-			"buffer needs, which lets decals and water show through thin geometry at a distance.\n"
-			"Raise it until overlays start to flicker, then step back one. 0 keeps the game's offsets."));
+			"Halves the depth offset of decals, body overlays and similar surfaces this many times.\n"
+			"The offset already grows with distance instead of distance squared, so overlays stay behind "
+			"clothing and thin geometry at range. Raise this only if they still show through.\n"
+			"Step back one if overlays start to flicker. 0 keeps the full offset."));
 	}
 }
 

@@ -18,13 +18,4 @@ float WithSurface(float height, uint surface)
 	return asfloat((asuint(height) & ~SURFACE_MASK) | surface);
 }
 
-static const float RimSupportDepth = 4.0;
-
-float BlanketSurface(float raise, float field)
-{
-	precise float rim = field > 0.0 ? field * saturate(raise / RimSupportDepth) : field;
-	precise float surface = raise + rim;
-	return max(surface, 0.0);
-}
-
 #endif

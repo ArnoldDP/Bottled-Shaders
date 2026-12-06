@@ -162,6 +162,10 @@ const static float DepthOffsets[16] = {
 
 #	include "Common/ShadowSampling.hlsli"
 
+#	if defined(MESH_QUALITY)
+#		include "MeshQuality/MeshQuality.hlsli"
+#	endif
+
 #	if defined(SNOW_COVER)
 #		undef SNOW
 #		undef PROJECTED_UV
@@ -200,6 +204,9 @@ PS_OUTPUT main(PS_INPUT input)
 	}
 
 	float alpha = TexDiffuse.SampleBias(SampDiffuse, input.TexCoord.xy, SharedData::MipBias).w;
+#		if defined(MESH_QUALITY)
+	alpha = MeshQuality::CoverageAlpha(alpha, TexDiffuse, SampDiffuse, input.TexCoord.xy, SharedData::MipBias);
+#		endif
 
 	if ((alpha - AlphaTestRefRS) < 0) {
 		discard;
@@ -211,7 +218,13 @@ PS_OUTPUT main(PS_INPUT input)
 	float4 baseColor = TexDiffuse.SampleBias(SampDiffuse, input.TexCoord.xy, SharedData::MipBias);
 	baseColor.xyz = Color::Albedo(ColorManagement::DiffuseToWorking(baseColor.xyz));
 
-	if ((baseColor.w - AlphaTestRefRS) < 0) {
+#		if defined(MESH_QUALITY)
+	const float coverageAlpha = MeshQuality::CoverageAlpha(baseColor.w, TexDiffuse, SampDiffuse, input.TexCoord.xy, SharedData::MipBias);
+#		else
+	const float coverageAlpha = baseColor.w;
+#		endif
+
+	if ((coverageAlpha - AlphaTestRefRS) < 0) {
 		discard;
 	}
 

@@ -70,26 +70,35 @@ Texture2D<float3> srcRadiance : register(t2);
 Texture2D<unorm float2> srcNoise : register(t3);
 #if defined(DYNAMIC_CUBEMAPS)
 TextureCube<float3> EnvTexture : register(t4);
-TextureCube<float3> ReflectionCubemap : register(t5);
 #	if defined(SKYLIGHTING)
 #		define SKYLIGHTING_PROBE_REGISTER t6
 #		include "Skylighting/Skylighting.hlsli"
 #	endif
 #endif
 Texture2D<float2> srcNormal : register(t8);
+#if defined(GI)
+Texture2D<unorm float4> srcSmoothNormal : register(t9);
+#endif
 
 RWTexture2D<float4> outRadianceHitDist : register(u0);
-#ifdef SSGI_SH
-RWTexture2D<float4> outSH1 : register(u2);
+#if defined(GI)
+RWTexture2D<float4> outIrradianceVector : register(u1);
 #endif
 
 static const float DenoiserMaxExposedLuminance = 16.0;
 
-float3 ClampDenoiserRadiance(float3 radiance)
+float3 ClampDenoiserRadiance(float3 radiance, out float scale)
 {
+	radiance = min(max(radiance, 0.0), 65504.0);
 	const float maxLuminance = DenoiserMaxExposedLuminance * PreExposure::InverseScale;
 	const float luminance = Color::RGBToLuminance(radiance);
-	return luminance > maxLuminance ? radiance * (maxLuminance / luminance) : radiance;
+	scale = luminance > maxLuminance ? maxLuminance / luminance : 1.0;
+	return radiance * scale;
+}
+
+float DenoiserLuma(float3 radiance)
+{
+	return _NRD_LinearToYCoCg(radiance).x;
 }
 
 static const float SSGI_NORMAL_BIAS = 0.01;
@@ -103,6 +112,13 @@ static const float SSGI_FALLBACK_POWER = 1.0;
 static const float SSGI_FALLBACK_MIP = 5.0;
 static const float SSGI_MAX_RADIANCE_MIP = 4.0;
 static const float SSGI_SKIN_FALLBACK_AO_SCALE = 0.5;
+#if defined(SSGI_QUARTER)
+static const uint SSGI_TRACE_PERIOD_SHIFT = 2;
+#elif defined(SSGI_HALF)
+static const uint SSGI_TRACE_PERIOD_SHIFT = 1;
+#else
+static const uint SSGI_TRACE_PERIOD_SHIFT = 0;
+#endif
 
 bool IsSkinPixel(uint2 pxCoord)
 {
@@ -132,7 +148,7 @@ static const float2 SSGI_BIT_SIN_COS[SSGI_MAX_RAY / 2] = {
 };
 
 // Engine-specific screen & temporal noise loader
-float2 SpatioTemporalNoise(uint2 pixCoord, uint temporalIndex)  // without TAA, temporalIndex is always 0
+float2 SpatioTemporalNoise(uint2 pixCoord, uint temporalIndex)
 {
 	// noise texture from https://github.com/electronicarts/fastnoise
 	// 128x128x64
@@ -167,10 +183,11 @@ void IntegrateBitfield(
 	float3 projectedNormal, float3 projectedNormalTangent,
 	float projectedNormalLength, float projectedNormalSin, float projectedNormalCos,
 	float3 sourceNormal, bool requireSourceFacing,
-	out float scalarWeight, out float3 directionWeight)
+	out float scalarWeight, out float3 directionWeight, out float3 vectorWeight)
 {
 	scalarWeight = 0;
 	directionWeight = 0;
+	vectorWeight = 0;
 
 	const float bitAngle = Math::PI / float(SSGI_MAX_RAY);
 	// Midpoint integration of cos(theta) * |sin(theta)| over all bins yields
@@ -197,22 +214,22 @@ void IntegrateBitfield(
 			continue;
 
 		float sineFromView = bitSin * projectedNormalCos + bitCos * projectedNormalSin;
-		float weight = projectedNormalLength * bitCos * abs(sineFromView) * normalizedBitMeasure;
+		float solidAngleWeight = abs(sineFromView) * normalizedBitMeasure;
+		float weight = projectedNormalLength * bitCos * solidAngleWeight;
 
 		scalarWeight += weight;
 		directionWeight += direction * weight;
+		vectorWeight += direction * solidAngleWeight;
 	}
 }
 
 #if defined(DYNAMIC_CUBEMAPS)
-float3 SampleDiffuseFallbackCubemap(float3 worldPos, float3 worldNormal, float3 worldDir, float3 iblRatio)
+float3 SampleDiffuseFallbackCubemap(float3 worldPos, float3 worldNormal, float3 worldDir, float3 worldMeanDir, float3 iblRatio)
 {
 	[branch] if (SharedData::InInterior)
 		return ColorManagement::SceneToLinear(Color::Ambient(max(0, SharedData::GetAmbient(worldDir))));
 
-	float3 envSampleRaw = EnvTexture.SampleLevel(samplerLinearClamp, worldDir, SSGI_FALLBACK_MIP);
-
-	float3 envColor = envSampleRaw;
+	float3 envColor = 0;
 
 #	if defined(SKYLIGHTING)
 	float fadeOutFactor = Skylighting::GetFadeOutFactor(worldPos);
@@ -223,19 +240,21 @@ float3 SampleDiffuseFallbackCubemap(float3 worldPos, float3 worldNormal, float3 
 #	endif
 
 #	if defined(IBL)
-	if (SharedData::iblSettings.EnableIBL) {
+	[branch] if (SharedData::iblSettings.EnableIBL)
+	{
 		uint dalcMode = SharedData::iblSettings.DALCMode;
 
 		if (dalcMode >= 2) {
+			float3 envSampleRaw = EnvTexture.SampleLevel(samplerLinearClamp, worldDir, SSGI_FALLBACK_MIP);
 			float envLum = Color::RGBToLuminance(EnvTexture.SampleLevel(samplerLinearClamp, worldDir, 15));
 			float3 dalc = Color::Ambient(max(0, SharedData::GetAmbient(worldDir)));
 			envColor = (Color::RGBToLuminance(envSampleRaw) / max(envLum, 0.001)) * dalc * SharedData::iblSettings.DALCAmount;
 		} else {
-			float3 saturatedEnv = Color::Saturation(envSampleRaw, SharedData::iblSettings.EnvIBLSaturation);
+			float3 saturatedEnv = Color::Saturation(ImageBasedLighting::GetEnvIBLRadiance(-worldMeanDir), SharedData::iblSettings.EnvIBLSaturation);
 			envColor = saturatedEnv * iblRatio * SharedData::iblSettings.EnvIBLScale;
 		}
 
-		float3 skySample = ReflectionCubemap.SampleLevel(samplerLinearClamp, worldDir, SSGI_FALLBACK_MIP);
+		float3 skySample = ImageBasedLighting::GetSkyIBLRadiance(-worldMeanDir);
 		float3 reflectionColor = Color::Saturation(skySample, SharedData::iblSettings.SkyIBLSaturation) * SharedData::iblSettings.SkyIBLScale;
 #		if defined(SKYLIGHTING)
 		reflectionColor *= skylightingDiffuse;
@@ -260,19 +279,14 @@ float3 SampleDiffuseFallbackCubemap(float3 worldPos, float3 worldNormal, float3 
 
 void CalculateGI(
 	uint2 dtid, float2 uv, float viewspaceZ, float3 viewspaceNormal,
-	out float o_ao, out float3 o_radiance
-#ifdef SSGI_SH
-	,
-	out float3 o_direction
-#endif
-)
+	out float o_ao, out float3 o_radiance, out float3 o_irradianceVector)
 {
 	const float2 frameScale = FrameDim * RcpTexDim;
 
 	float2 normalizedScreenPos = uv;
 	const float rcpNumSteps = rcp((float)NumSteps);
 	uint2 noiseCoord = uint2(normalizedScreenPos * OUT_FRAME_DIM);
-	const float2 localNoise = SpatioTemporalNoise(noiseCoord, SharedData::FrameCount);
+	const float2 localNoise = SpatioTemporalNoise(noiseCoord, NoiseFrameIndex >> SSGI_TRACE_PERIOD_SHIFT);
 	const float noiseStep = localNoise.y;
 	const float noiseDirection = localNoise.x;
 
@@ -285,10 +299,8 @@ void CalculateGI(
 	float normHitDist = 0;
 	float3 totalRadiance = 0;
 	float3 fallbackRadiance = 0;
-#ifdef SSGI_SH
-	float3 totalDirection = 0;
-	float3 fallbackDirection = 0;
-#endif
+	float3 totalVector = 0;
+	float3 fallbackVector = 0;
 
 	[loop] for (uint rotation = 0; rotation < SSGI_ROTATION_COUNT; rotation++)
 	{
@@ -363,25 +375,20 @@ void CalculateGI(
 
 					float scalarWeight;
 					float3 directionWeight;
+					float3 vectorWeight;
 					IntegrateBitfield(
 						currentOccludedBitfield,
 						projectedNormalNormalized, projectedNormalTangent,
 						projectedNormalLength, sinN, cosN,
 						normalSample, true,
-						scalarWeight, directionWeight);
+						scalarWeight, directionWeight, vectorWeight);
 
 					float radianceMip = clamp(log2(max(2.0 * s * screenspaceRadius * rcpNumSteps, 1.0)), 0.0, SSGI_MAX_RADIANCE_MIP);
 					float3 sampleRadiance = max(
 						srcRadiance.SampleLevel(samplerLinearClamp, sampleUV * OUT_FRAME_SCALE, radianceMip).rgb,
 						0);
-					float sampleLuminance = _NRD_LinearToYCoCg(sampleRadiance).x;
-					if (scalarWeight > 0.0) {
-						float3 diffuseRadiance = sampleRadiance * scalarWeight * GIStrength;
-						totalRadiance += diffuseRadiance;
-#	ifdef SSGI_SH
-						totalDirection += directionWeight * sampleLuminance * GIStrength;
-#	endif
-					}
+					totalRadiance += sampleRadiance * scalarWeight * GIStrength;
+					totalVector += vectorWeight * (DenoiserLuma(sampleRadiance) * GIStrength);
 				}
 #endif  // GI
 			}
@@ -400,21 +407,20 @@ void CalculateGI(
 #	endif
 			float openWeight;
 			float3 openDirectionWeight;
+			float3 openVectorWeight;
 			IntegrateBitfield(
 				~globalOccludedBitfield,
 				projectedNormalNormalized, projectedNormalTangent,
 				projectedNormalLength, sinN, cosN,
 				float3(0, 0, 0), false,
-				openWeight, openDirectionWeight);
+				openWeight, openDirectionWeight, openVectorWeight);
 
 			if (openWeight > 0) {
-				float3 rayDir = normalize(openDirectionWeight / openWeight);
-				float3 worldDir = ViewToWorldVector(rayDir, FrameBuffer::CameraViewInverse);
-				float3 fallbackSample = SampleDiffuseFallbackCubemap(worldPos, worldNormal, worldDir, iblRatio);
+				float3 worldMeanDir = ViewToWorldVector(openDirectionWeight / openWeight, FrameBuffer::CameraViewInverse);
+				float3 worldDir = normalize(worldMeanDir);
+				float3 fallbackSample = SampleDiffuseFallbackCubemap(worldPos, worldNormal, worldDir, worldMeanDir, iblRatio);
 				fallbackRadiance += fallbackSample * openWeight;
-#	ifdef SSGI_SH
-				fallbackDirection += openDirectionWeight * _NRD_LinearToYCoCg(fallbackSample).x;
-#	endif
+				fallbackVector += openVectorWeight * DenoiserLuma(fallbackSample);
 			}
 		}
 #endif
@@ -423,18 +429,14 @@ void CalculateGI(
 	normHitDist /= SSGI_ROTATION_COUNT;
 	totalRadiance /= SSGI_ROTATION_COUNT;
 	fallbackRadiance /= SSGI_ROTATION_COUNT;
-#ifdef SSGI_SH
-	totalDirection /= SSGI_ROTATION_COUNT;
-	fallbackDirection /= SSGI_ROTATION_COUNT;
-#endif
+	totalVector /= SSGI_ROTATION_COUNT;
+	fallbackVector /= SSGI_ROTATION_COUNT;
 
 	normHitDist = saturate(normHitDist);
 	// REBLUR defines normalized hit distance as diffuse AO/visibility: nearby occlusion tends to 0,
 	// while open or distant geometry tends to 1. Exact 0 is reserved for an invalid/skipped lobe.
 	normHitDist = max(saturate(1 - normHitDist), NRD_EPS);
-#ifdef SSGI_SH
-	float fallbackLuminance = _NRD_LinearToYCoCg(fallbackRadiance).x;
-#endif
+	const float fallbackLuma = DenoiserLuma(fallbackRadiance);
 	fallbackRadiance = pow(abs(fallbackRadiance), SSGI_FALLBACK_POWER) * DiffuseCubemapMult;
 	// The open-bit integration supplies directional visibility, while the final
 	// GTAO visibility also represents unresolved local occlusion. Apply both to
@@ -442,19 +444,11 @@ void CalculateGI(
 	// AOPower shapes only this fallback occlusion: traced GI already carries its own visibility.
 	fallbackRadiance *= pow(normHitDist, AOPower * (IsSkinPixel(dtid) ? SSGI_SKIN_FALLBACK_AO_SCALE : 1.0));
 
+	fallbackVector *= DenoiserLuma(fallbackRadiance) / max(fallbackLuma, EPSILON_DIVISION);
+
 	o_ao = normHitDist;
 	o_radiance = totalRadiance + fallbackRadiance;
-#ifdef SSGI_SH
-	// NRD SH stores the first directional moment. Keep its magnitude (directionality) and use
-	// world space so temporal history and the world-space resolve guides share one basis.
-	float fallbackLuminanceScale = _NRD_LinearToYCoCg(fallbackRadiance).x / max(fallbackLuminance, EPSILON_DIVISION);
-	float3 directionalMoment = totalDirection + fallbackDirection * fallbackLuminanceScale;
-	float radianceLuminance = _NRD_LinearToYCoCg(o_radiance).x;
-	float3 averageDirectionVS = directionalMoment / max(radianceLuminance, EPSILON_DIVISION);
-	// Preserve the first-moment magnitude; normalizing here would falsely turn
-	// diffuse or opposing illumination into a fully directional lobe.
-	o_direction = ViewToWorldVector(averageDirectionVS, FrameBuffer::CameraViewInverse);
-#endif
+	o_irradianceVector = ViewToWorldVector(totalVector + fallbackVector, FrameBuffer::CameraViewInverse);
 }
 
 [numthreads(8, 8, 1)] void main(const uint2 dtid : SV_DispatchThreadID) {
@@ -481,45 +475,41 @@ void CalculateGI(
 
 	float viewspaceZ = READ_DEPTH(srcWorkingDepth, pxCoord);
 	if (viewspaceZ <= FP_Z) {
-#ifdef SSGI_SH
-		float4 sh1;
-		outRadianceHitDist[outCoord] = REBLUR_FrontEnd_PackSh(float3(0, 0, 0), 0, float3(0, 0, 0), sh1, true);
-		outSH1[outCoord] = sh1;
-#else
 		outRadianceHitDist[outCoord] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(float3(0, 0, 0), 0, true);
+#if defined(GI)
+		outIrradianceVector[outCoord] = 0;
 #endif
 		return;
 	}
 
+#if defined(GI)
+	float3 smoothNormalWS;
+	float smoothRoughness;
+	NRD_BackEnd_UnpackNormalAndRoughness(srcSmoothNormal[pxCoord], smoothNormalWS, smoothRoughness);
+	float3 viewspaceNormal = normalize(mul(smoothNormalWS, (float3x3)FrameBuffer::CameraViewInverse));
+#else
 	float2 normalSample = FULLRES_LOAD(srcNormal, pxCoord, uv * OUT_FRAME_SCALE, samplerLinearClamp);
 	float3 viewspaceNormal = GBuffer::DecodeNormal(normalSample);
+#endif
 
 	float normHitDist = 0;
 	float3 radiance = 0;
-#ifdef SSGI_SH
-	float3 direction = 0;
-#endif
+	float3 irradianceVector = 0;
 
-	CalculateGI(pxCoord, uv, viewspaceZ, viewspaceNormal, normHitDist, radiance
-#ifdef SSGI_SH
-		,
-		direction
-#endif
-	);
+	CalculateGI(pxCoord, uv, viewspaceZ, viewspaceNormal, normHitDist, radiance, irradianceVector);
 
-	radiance = ClampDenoiserRadiance(filterNaN(radiance));
+	float vectorScale;
+	radiance = ClampDenoiserRadiance(radiance, vectorScale);
 
 #ifdef SSGI_QUARTER
 	// One out of four pixels carries a sample. Compensate its energy so the
 	// spatially and temporally filtered signal remains unbiased.
 	radiance *= 4.0;
+	vectorScale *= 4.0;
 #endif
 
-#ifdef SSGI_SH
-	float4 sh1;
-	outRadianceHitDist[outCoord] = REBLUR_FrontEnd_PackSh(radiance, normHitDist, direction, sh1, true);
-	outSH1[outCoord] = sh1;
-#else
 	outRadianceHitDist[outCoord] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(radiance, normHitDist, true);
+#if defined(GI)
+	outIrradianceVector[outCoord] = float4(clamp(irradianceVector * vectorScale, -65504.0, 65504.0), 0.0);
 #endif
 }

@@ -47,6 +47,16 @@ namespace ImageBasedLighting
 		return float3(colorR, colorG, colorB) / Math::PI;
 	}
 
+	float3 GetEnvIBLRadiance(float3 rayDir)
+	{
+		return max(0.0, SphericalHarmonics::Unproject(EnvIBLTexture.Load(int3(0, 0, 0)), EnvIBLTexture.Load(int3(1, 0, 0)), EnvIBLTexture.Load(int3(2, 0, 0)), rayDir));
+	}
+
+	float3 GetSkyIBLRadiance(float3 rayDir)
+	{
+		return max(0.0, SphericalHarmonics::Unproject(SkyIBLTexture.Load(int3(0, 0, 0)), SkyIBLTexture.Load(int3(1, 0, 0)), SkyIBLTexture.Load(int3(2, 0, 0)), rayDir));
+	}
+
 	// ============================================================================
 	// Reflection cubemap distance fallback
 	// ============================================================================

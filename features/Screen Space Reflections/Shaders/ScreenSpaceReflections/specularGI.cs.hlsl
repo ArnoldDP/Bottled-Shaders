@@ -42,6 +42,7 @@ static const float HitFootprintScale = 4.0 / 3.0;
 
 float3 ClampDenoiserRadiance(float3 radiance)
 {
+	radiance = min(max(radiance, 0.0), 65504.0);
 	const float maxLuminance = DenoiserMaxExposedLuminance * PreExposure::InverseScale;
 	const float luminance = Color::RGBToLuminance(radiance);
 	return luminance > maxLuminance ? radiance * (maxLuminance / luminance) : radiance;
@@ -132,7 +133,7 @@ float3x3 CreateSpecTBN(float3 N)
 float2 SampleRandomVector2DBaked(uint2 pixel)
 {
 	int3 seed = int3(pixel.xy, 0);
-	seed.z = Random::pcg3d(int3(seed.xy, SharedData::FrameCount)).x;
+	seed.z = Random::pcg3d(int3(seed.xy, NoiseFrameIndex)).x;
 	uint2 xi = Random::pcg3d(seed).xy / 0x10000;
 	float2 E = Hammersley16(0, 1, xi);
 	E.y = lerp(E.y, 0, BRDFBias);
@@ -155,6 +156,7 @@ float3 SampleReflectionVector(float3 view_direction, float3 normal, float roughn
 	float2 u = SampleRandomVector2DBaked(dispatch_thread_id);
 	float3 sampled_normal_tbn = ImportanceSampleGGX(u, roughness * roughness * roughness * roughness);
 	float3 reflected_direction_tbn = reflect(-view_direction_tbn, sampled_normal_tbn);
+	reflected_direction_tbn.z = abs(reflected_direction_tbn.z);
 	float3x3 inv_tbn_transform = transpose(tbn_transform);
 	return mul(reflected_direction_tbn, inv_tbn_transform);
 }
@@ -462,7 +464,7 @@ float SSRT_ValidateHit(float3 hit,
 		float3 world_space_reflected_direction = mul(FrameBuffer::CameraViewInverse, float4(reflect(view_space_ray_direction, view_space_surface_normal), 0)).xyz;
 		const float envLevel = roughness * 8.0;
 		float3 biased_view_space_ray_direction = normalize(view_space_ray);
-		const float NdotV = saturate(dot(biased_view_space_ray_direction, view_space_surface_normal));
+		const float NdotV = saturate(dot(-biased_view_space_ray_direction, view_space_surface_normal));
 		float3 envSampleRaw = EnvTexture.SampleLevel(LinearSampler, world_space_reflected_direction, envLevel);
 		float3 envColor;
 

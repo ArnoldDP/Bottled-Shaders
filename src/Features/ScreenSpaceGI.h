@@ -95,7 +95,6 @@ public:
 		bool Enabled = true;
 		bool EnableGI = true;
 		bool EnableVanillaSSAO = false;
-		bool EnableSH = true;
 		// performance/quality
 		uint NumSteps = 8u;
 		uint SliceCount = 1u;
@@ -161,6 +160,9 @@ public:
 		float DiffuseCubemapMult;
 		uint UseDynamicCubemap;
 		uint MultiBounceMode;
+
+		uint NoiseFrameIndex;
+		float pad0[3];
 	};
 	STATIC_ASSERT_ALIGNAS_16(SSGICB);
 	eastl::unique_ptr<ConstantBuffer> ssgiCB;
@@ -200,11 +202,12 @@ public:
 	// REBLUR diffuse radiance in/out (RGBA16F, full-res)
 	eastl::unique_ptr<Texture2D> texNRDInput = nullptr;
 	eastl::unique_ptr<Texture2D> texNRDOutput = nullptr;
-	eastl::unique_ptr<Texture2D> texNRDInputSH1 = nullptr;
-	eastl::unique_ptr<Texture2D> texNRDOutputSH1 = nullptr;
+	eastl::unique_ptr<Texture2D> texNRDInputVector = nullptr;
+	eastl::unique_ptr<Texture2D> texNRDOutputVector = nullptr;
+	eastl::unique_ptr<Texture2D> texSmoothNormal = nullptr;
 
 	ID3D11ShaderResourceView* GetDiffuseOutputTexture();
-	ID3D11ShaderResourceView* GetDiffuseSH1Texture();
+	ID3D11ShaderResourceView* GetDiffuseVectorTexture();
 
 	winrt::com_ptr<ID3D11SamplerState> linearClampSampler = nullptr;
 	winrt::com_ptr<ID3D11SamplerState> pointClampSampler = nullptr;
@@ -212,6 +215,7 @@ public:
 	winrt::com_ptr<ID3D11ComputeShader> prefilterDepthsCompute = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> prefilterRadianceCompute = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> prefilterNormalCompute = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> smoothNormalCompute = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> giCompute = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> compositeCompute = nullptr;
 

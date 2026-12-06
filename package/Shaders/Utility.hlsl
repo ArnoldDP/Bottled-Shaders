@@ -313,6 +313,10 @@ cbuffer AlphaTestRefCB : register(b11)
 	float AlphaTestRefRS : packoffset(c0);
 }
 
+#	if defined(MESH_QUALITY)
+#		include "MeshQuality/MeshQuality.hlsli"
+#	endif
+
 #	if SHADOWFILTER == 8
 static const uint ShadowPCFSampleCount = 16;
 #	else
@@ -499,12 +503,19 @@ PS_OUTPUT main(PS_INPUT input)
 		discard;
 	}
 #		endif
+#		if defined(MESH_QUALITY) && !defined(DEPTH_WRITE_DECALS) && defined(RENDER_SHADOWMAP)
+	const float coverageAlpha = MeshQuality::CoverageAlpha(alpha, TexBaseSampler, SampBaseSampler, baseTexCoord, 0.0);
+#		elif defined(MESH_QUALITY) && !defined(DEPTH_WRITE_DECALS)
+	const float coverageAlpha = MeshQuality::CoverageAlpha(alpha, TexBaseSampler, SampBaseSampler, baseTexCoord, SharedData::MipBias);
+#		else
+	const float coverageAlpha = alpha;
+#		endif
 #		if defined(GRAYSCALE_MASK)
 	if (baseColor.y - AlphaTestRef.x < 0) {
 		discard;
 	}
 #		elif !defined(RENDER_SHADOWMAP)
-	if (alpha - AlphaTestRef.x < 0) {
+	if (coverageAlpha - AlphaTestRef.x < 0) {
 		discard;
 	}
 #		endif
@@ -743,7 +754,7 @@ PS_OUTPUT main(PS_INPUT input)
 #		elif defined(LOCALMAP_FOGOFWAR)
 	testAlpha = input.Alpha;
 #		elif (defined(RENDER_DEPTH) || defined(RENDER_SHADOWMAP)) && defined(ALPHA_TEST)
-	testAlpha = alpha;
+	testAlpha = coverageAlpha;
 #		elif defined(STENCIL_ABOVE_WATER)
 	testAlpha = 0.5;
 #		elif defined(RENDER_NORMAL_CLEAR) && !defined(DEBUG_COLOR)

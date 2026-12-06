@@ -854,6 +854,15 @@ namespace SharedData
 		float ShaftLength;
 		uint ShaftSteps;
 		float SurfaceHeight;
+		float4 EyePosition;
+		row_major float4x4 ViewProjInverse;
+	};
+
+	struct MeshQualitySettings
+	{
+		float AlphaCoverageStrength;
+		float ShadowTerminatorStrength;
+		float2 pad;
 	};
 
 	cbuffer FeatureData : register(b6)
@@ -894,6 +903,7 @@ namespace SharedData
 		EyeShadingSettings eyeShadingSettings;
 		IceCoverSettings iceCoverSettings;
 		WaterEffectsSettings waterEffectsSettings;
+		MeshQualitySettings meshQualitySettings;
 	};
 
 	Texture2D<float4> DepthTexture : register(t17);
