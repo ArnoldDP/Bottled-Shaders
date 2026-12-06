@@ -78,7 +78,9 @@ uint ElevationBits(float lo, float hi)
 		// Cosine-weighted share of the newly hidden elevation range.
 		float share = countbits(bits) / 32.0;
 		float cosMid = saturate(1.0 - 0.5 * (eFront + eBack));
-		float mip = log2(max(stepLen, 1.0));
+		// Mip from the width of this direction's cone at distance t, so the lookup covers the
+		// footprint the ray stands for whatever the step count.
+		float mip = log2(max(max(t, 1.0) * Math::TAU / dirCount, 1.0));
 		float3 L = Radiance.SampleLevel(samplerLinearClamp, samplePos * RcpTextureSize, mip).rgb;
 		// Firefly guard: a few rays hitting a fire or the sun's highlight would otherwise dominate
 		// a probe and show as a speckled grid. Compress luminance above kMaxSampleLuminance.

@@ -2,9 +2,11 @@
 
 #include "Deferred.h"
 #include "Features/ScreenSpaceGI.h"
+#include "Features/Skylighting.h"
 #include "Globals.h"
 #include "State.h"
 #include "Utils/DebugSection.h"
+#include "Utils/Game.h"
 #include "Utils/UI.h"
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
@@ -18,7 +20,10 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	Strength,
 	AOCascades,
 	ReplaceSSGI,
-	Temporal)
+	Temporal,
+	FarLayer,
+	FarBounce,
+	FarSky)
 
 #define I18N_KEY_PREFIX "feature.radiance_cascades."
 
@@ -48,6 +53,8 @@ void RadianceCascades::ValidateSettings()
 	settings.Strength = std::clamp(settings.Strength, 0.0f, 10.0f);
 	settings.AOCascades = std::clamp(settings.AOCascades, 1, kMaxCascades);
 	settings.Temporal = std::clamp(settings.Temporal, 0.0f, 0.95f);
+	settings.FarBounce = std::clamp(settings.FarBounce, 0.0f, 1.0f);
+	settings.FarSky = std::clamp(settings.FarSky, 0.0f, 1.0f);
 }
 
 void RadianceCascades::DrawSettings()
@@ -84,6 +91,17 @@ void RadianceCascades::DrawSettings()
 		ImGui::Text("%s", T(TKEY("temporal_tooltip"), "How much of the previous frame is kept. Higher hides the probe grid but trails more in motion."));
 
 	ImGui::SeparatorText(T(TKEY("far_layer"), "Far Layer"));
+	ImGui::Checkbox(T(TKEY("far_enabled"), "Outdoor Far Layer"), &settings.FarLayer);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("far_enabled_tooltip"), "Light from beyond the screen-space reach, from probes on Skylighting's grid. Needs Skylighting; outdoors only."));
+	if (settings.Enabled && settings.FarLayer && !globals::features::skylighting.loaded)
+		ImGui::TextColored(ImGui::GetStyle().Colors[ImGuiCol_PlotHistogram], "%s", T(TKEY("far_needs_skylighting"), "Far layer inactive: Skylighting is not loaded."));
+	ImGui::SliderFloat(T(TKEY("far_bounce"), "Bounce Albedo"), &settings.FarBounce, 0.0f, 1.0f, "%.2f");
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("far_bounce_tooltip"), "How bright the sunlit surroundings are assumed to be. Sets the strength of sunlight bounced in from far away."));
+	ImGui::SliderFloat(T(TKEY("far_sky"), "Sky Light"), &settings.FarSky, 0.0f, 1.0f, "%.2f");
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("far_sky_tooltip"), "Adds the sky's light to the far layer. Keep at 0 while the game's ambient is still applied, or the sky is counted twice."));
 	ImGui::RadioButton(T(TKEY("exterior_half"), "Half Resolution"), &settings.ExteriorResolution, kExteriorHalf);
 	ImGui::SameLine();
 	ImGui::RadioButton(T(TKEY("exterior_quarter"), "Quarter Resolution"), &settings.ExteriorResolution, kExteriorQuarter);
@@ -101,6 +119,8 @@ void RadianceCascades::DrawDebugSection()
 
 	ImGui::Text(T(TKEY("output_size"), "Near output: %u x %u"), outputSize[0], outputSize[1]);
 	ImGui::Text(T(TKEY("cascade_size"), "Cascade texture: %u x %u"), cascadeTexSize[0], cascadeTexSize[1]);
+	ImGui::Text(T(TKEY("far_size"), "Far layer: %u x %u x %u (%s)"), farDims[0], farDims[1], farDims[2],
+		FarLayerActive() ? T(TKEY("far_active"), "active") : T(TKEY("far_inactive"), "inactive"));
 	ImGui::Text("%s", ShadersReady() ? T(TKEY("shader_ok"), "Shaders: compiled") : T(TKEY("shader_missing"), "Shaders: failed to compile"));
 
 	static float debugRescale = .3f;
@@ -193,7 +213,47 @@ void RadianceCascades::SetupResources()
 	DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, linearSampler.put()));
 	Util::SetResourceName(linearSampler.get(), "RadianceCascades::LinearSampler");
 
+	SetupFarResources();
 	CompileShaders();
+}
+
+void RadianceCascades::SetupFarResources()
+{
+	const uint div = settings.ExteriorResolution == kExteriorQuarter ? 4u : 2u;
+	const uint dims[3] = { 256u / div, 256u / div, 128u / div };  // Skylighting's probe grid per axis, divided.
+	if (texFar && dims[0] == farDims[0])
+		return;
+
+	std::copy(std::begin(dims), std::end(dims), farDims);
+	D3D11_TEXTURE3D_DESC desc = {
+		.Width = farDims[0],
+		.Height = farDims[1],
+		.Depth = farDims[2] * 6,
+		.MipLevels = 1,
+		.Format = DXGI_FORMAT_R11G11B10_FLOAT,
+		.Usage = D3D11_USAGE_DEFAULT,
+		.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+	};
+	texFar = eastl::make_unique<Texture3D>(desc, "RadianceCascades::FarLayer");
+	D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
+		.Format = desc.Format,
+		.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D,
+		.Texture3D = { .MostDetailedMip = 0, .MipLevels = 1 }
+	};
+	texFar->CreateSRV(srvDesc);
+	D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {
+		.Format = desc.Format,
+		.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE3D,
+		.Texture3D = { .MipSlice = 0, .FirstWSlice = 0, .WSize = desc.Depth }
+	};
+	texFar->CreateUAV(uavDesc);
+}
+
+bool RadianceCascades::FarLayerActive() const
+{
+	const auto& skylighting = globals::features::skylighting;
+	return settings.FarLayer && farCS && texFar && !Util::IsInterior() &&
+	       skylighting.loaded && skylighting.texProbeArray && skylighting.texShadowVisibility;
 }
 
 void RadianceCascades::ClearShaderCache()
@@ -213,6 +273,9 @@ void RadianceCascades::CompileShaders()
 	cascadeCS = compile(L"Data\\Shaders\\RadianceCascades\\CascadeCS.hlsl");
 	resolveCS = compile(L"Data\\Shaders\\RadianceCascades\\ResolveCS.hlsl");
 	packCS = compile(L"Data\\Shaders\\RadianceCascades\\PackCS.hlsl");
+	farCS = compile(L"Data\\Shaders\\RadianceCascades\\FarUpdateCS.hlsl");
+	if (!farCS)
+		logger::warn("[RadianceCascades] The far layer shader failed to compile; the near layer runs without it.");
 	if (!ShadersReady())
 		logger::warn("[RadianceCascades] A near layer shader failed to compile; the feature stays inactive.");
 }
@@ -287,6 +350,12 @@ void RadianceCascades::Draw()
 	cb.DirectionOffset = 0.0f;  // per-frame ray rotation reads as swimming noise; kept fixed
 	cb.RcpTextureSize[0] = 1.0f / outputSize[0];
 	cb.RcpTextureSize[1] = 1.0f / outputSize[1];
+	SetupFarResources();
+	const bool farActive = FarLayerActive();
+	std::copy(std::begin(farDims), std::end(farDims), cb.FarDims);
+	cb.FarEnabled = farActive ? 1u : 0u;
+	cb.FarBounce = settings.FarBounce;
+	cb.FarSky = settings.FarSky;
 
 	ID3D11Buffer* cbs[] = { passCB->CB() };
 	ID3D11SamplerState* samplers[] = { pointSampler.get(), linearSampler.get() };
@@ -300,10 +369,10 @@ void RadianceCascades::Draw()
 	auto* irradianceAO = texIrradianceAO[current].get();
 	auto* prevIrradianceAO = texIrradianceAO[current ^ 1].get();
 
-	ID3D11ShaderResourceView* nullSRVs[5] = {};
+	ID3D11ShaderResourceView* nullSRVs[6] = {};
 	ID3D11UnorderedAccessView* nullUAVs[2] = {};
 	auto unbind = [&]() {
-		context->CSSetShaderResources(0, 5, nullSRVs);
+		context->CSSetShaderResources(0, 6, nullSRVs);
 		context->CSSetUnorderedAccessViews(0, 2, nullUAVs, nullptr);
 	};
 
@@ -329,6 +398,20 @@ void RadianceCascades::Draw()
 		context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
 		unbind();
 		context->GenerateMips(texRadiance->srv.get());
+	}
+
+	// Far layer: rebuilt from Skylighting's probes every frame.
+	if (farActive) {
+		TracyD3D11Zone(globals::state->tracyCtx, "RadianceCascades - Far Layer");
+		passCB->Update(&cb, sizeof(cb));
+		const auto& skylighting = globals::features::skylighting;
+		ID3D11ShaderResourceView* srvs[] = { skylighting.texProbeArray->srv.get(), skylighting.texShadowVisibility->srv.get() };
+		ID3D11UnorderedAccessView* uavs[] = { texFar->uav.get() };
+		context->CSSetShaderResources(0, 2, srvs);
+		context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+		context->CSSetShader(farCS.get(), nullptr, 0);
+		context->Dispatch((farDims[0] + 3) / 4, (farDims[1] + 3) / 4, (farDims[2] + 3) / 4);
+		unbind();
 	}
 
 	// Cascades, top down. Each merges the one above it, ping-ponging between two textures.
@@ -380,9 +463,10 @@ void RadianceCascades::Draw()
 			prevIrradianceAO->srv.get(),
 			rts[RE::RENDER_TARGETS::kMOTION_VECTOR].SRV,
 			prevDepthNormal->srv.get(),
+			farActive ? texFar->srv.get() : nullptr,
 		};
 		ID3D11UnorderedAccessView* uavs[] = { irradianceAO->uav.get() };
-		context->CSSetShaderResources(0, 5, srvs);
+		context->CSSetShaderResources(0, 6, srvs);
 		context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
 		context->CSSetShader(resolveCS.get(), nullptr, 0);
 		context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);

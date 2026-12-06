@@ -8,6 +8,9 @@ Texture2D<float4> Cascade0 : register(t1);
 Texture2D<float4> History : register(t2);
 Texture2D<float2> MotionVectors : register(t3);  // full resolution, uv units
 Texture2D<float4> PrevDepthNormal : register(t4);
+Texture3D<float3> FarRadiance : register(t5);  // exterior far layer, six ambient-cube faces stacked along z (FarUpdateCS)
+
+#include "RadianceCascades/FarLayer.hlsli"
 
 RWTexture2D<float4> OutIrradianceAO : register(u0);
 
@@ -64,7 +67,14 @@ static const float kCosineNormalisation = 2.0;
 		wsum = 1;
 	}
 	acc /= max(wsum, 1e-4);
-	float4 current = valid ? float4(acc.rgb * kCosineNormalisation * Strength, saturate(acc.a)) : float4(0, 0, 0, 1);
+	float3 light = acc.rgb * kCosineNormalisation;
+	// Light from beyond the screen-space reach: the far layer around this pixel's own normal,
+	// darkened by the near layer's occlusion. Per pixel and unjittered, so it adds no noise.
+	if (valid && FarEnabled) {
+		const float3 N = DepthNormal[dtid.xy].yzw;
+		light += FarLight(WorkToViewPosition(dtid.xy + 0.5, viewZ), N) * saturate(acc.a);
+	}
+	float4 current = valid ? float4(light * Strength, saturate(acc.a)) : float4(0, 0, 0, 1);
 	gCurrent[gtid.y][gtid.x] = current;
 	GroupMemoryBarrierWithGroupSync();
 	if (!inside)
