@@ -6,6 +6,7 @@
 #include "TruePBR/BSLightingShaderMaterialPBR.h"
 #include "Utils/D3D.h"
 #include "Utils/FileSystem.h"
+#include "Utils/MathUtils.h"
 #include "Utils/Serialize.h"
 #include "Utils/UI.h"
 
