@@ -306,7 +306,7 @@ void SubsurfaceScattering::DrawSSS()
 		context->CSSetConstantBuffers(1, 1, buffer);
 		context->CSSetSamplers(0, 1, &globals::deferred->pointSampler);
 
-		// Consume the same active forward color target that SSGI composites into.
+		// Consume the same active forward color target the deferred composite writes.
 		auto main = renderer->GetRuntimeData().renderTargets[globals::deferred->forwardRenderTargets[0]];
 
 		auto mask = renderer->GetRuntimeData().renderTargets[MASKS];

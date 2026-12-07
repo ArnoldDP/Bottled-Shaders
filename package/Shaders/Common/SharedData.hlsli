@@ -436,16 +436,6 @@ namespace SharedData
 		uint3 _padding;
 	};
 
-	struct SSGISettings
-	{
-		uint Enabled;
-		uint EnableIL;
-		uint ReplaceAmbient;
-		float AOPower;
-		float ILSaturation;
-		float3 pad0;
-	};
-
 	struct SSRSettings
 	{
 		uint Enabled;
@@ -864,6 +854,13 @@ namespace SharedData
 		float2 pad;
 	};
 
+	struct RadianceCascadesSettings
+	{
+		uint ReplaceAmbient;
+		float AmbientKept;
+		float2 pad;
+	};
+
 	cbuffer FeatureData : register(b6)
 	{
 		GrassLightingSettings grassLightingSettings;
@@ -893,7 +890,6 @@ namespace SharedData
 		RainRefractionSettings rainRefractionSettings;
 		NightEyeSettings nightEyeSettings;
 		ProceduralNightSkySettings proceduralNightSkySettings;
-		SSGISettings ssgiSettings;
 		SSRSettings ssrSettings;
 		FireColorSettings fireColorSettings;
 		PhysSkyData physSkyData;
@@ -903,6 +899,7 @@ namespace SharedData
 		IceCoverSettings iceCoverSettings;
 		WaterEffectsSettings waterEffectsSettings;
 		MeshQualitySettings meshQualitySettings;
+		RadianceCascadesSettings radianceCascadesSettings;
 	};
 
 	Texture2D<float4> DepthTexture : register(t17);

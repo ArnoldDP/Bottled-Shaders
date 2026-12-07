@@ -55,6 +55,8 @@ struct ReverseZ : Feature
 
 	[[nodiscard]] bool IsActive() const { return activeThisBoot; }
 	[[nodiscard]] float GetViewportBiasScale() const;
+	[[nodiscard]] float GetNearPlaneRatio() const;
+	void SetSkinnedGeometry(bool a_skinned);
 	void ApplyNearPlane(const RE::NiCamera* a_camera);
 	void ClearSkyDepthBias();
 

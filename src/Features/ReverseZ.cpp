@@ -87,8 +87,10 @@ namespace
 	UINT g_requestedViewportCount = 0;
 	float g_viewportBiasOffset = 0.0f;
 	float g_viewportBaseMaxDepth = 1.0f;
+	bool g_skinnedGeometry = false;
 
 	constexpr float kMaxViewportBiasOffset = 1e-3f;
+	constexpr float kWorldDepthRangeThreshold = 0.5f;
 	constexpr float kRasterBiasUnitsPerDepth = 8388608.0f;
 
 	bool ShouldFlip()
@@ -141,9 +143,21 @@ namespace
 		return mirrored;
 	}
 
+	D3D11_VIEWPORT MapViewport(UINT a_index, const D3D11_VIEWPORT& a_viewport)
+	{
+		if (!ShouldFlip())
+			return a_viewport;
+		if (a_index != 0 || g_viewportBiasOffset <= 0.0f)
+			return MirrorViewportDepth(a_viewport, a_viewport.MaxDepth);
+		if (g_skinnedGeometry)
+			return MirrorViewportDepth(a_viewport, g_viewportBaseMaxDepth);
+		const float nearRatio = g_viewportBaseMaxDepth > kWorldDepthRangeThreshold ? globals::features::reverseZ.GetNearPlaneRatio() : 1.0f;
+		return MirrorViewportDepth(a_viewport, a_viewport.MaxDepth + g_viewportBiasOffset * (1.0f - nearRatio));
+	}
+
 	int GetRasterBias()
 	{
-		if (!ShouldFlip() || g_viewportBiasOffset <= 0.0f)
+		if (!ShouldFlip() || !g_skinnedGeometry || g_viewportBiasOffset <= 0.0f)
 			return 0;
 		return std::max(1, static_cast<int>(std::lround(g_viewportBiasOffset * kRasterBiasUnitsPerDepth * globals::features::reverseZ.GetViewportBiasScale())));
 	}
@@ -264,6 +278,13 @@ namespace
 float ReverseZ::GetViewportBiasScale() const
 {
 	return activeThisBoot && depthTargetsConverted ? std::ldexp(1.0f, -std::clamp(settings.ViewportBiasShift, 0, 8)) : 1.0f;
+}
+
+float ReverseZ::GetNearPlaneRatio() const
+{
+	if (!nearPlaneOverridden || !nearPlaneSetting || engineNearPlane <= 0.0f)
+		return 1.0f;
+	return std::clamp(nearPlaneSetting->GetFloat() / engineNearPlane, 0.0f, 1.0f);
 }
 
 void ReverseZ::ApplyNearPlane(const RE::NiCamera* a_camera)
@@ -802,12 +823,11 @@ namespace
 			}
 			D3D11_VIEWPORT requested[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
 			D3D11_VIEWPORT mapped[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-			const bool flip = ShouldFlip();
 			for (UINT i = 0; i < NumViewports; ++i)
 				requested[i] = CanonicalViewport(pViewports[i]);
 			g_viewportBiasOffset = GetViewportBiasOffset(requested[0], g_viewportBaseMaxDepth);
 			for (UINT i = 0; i < NumViewports; ++i)
-				mapped[i] = flip ? MirrorViewportDepth(requested[i], i == 0 ? g_viewportBaseMaxDepth : requested[i].MaxDepth) : requested[i];
+				mapped[i] = MapViewport(i, requested[i]);
 			std::memcpy(g_requestedViewports, requested, sizeof(D3D11_VIEWPORT) * NumViewports);
 			std::memcpy(g_mappedViewports, mapped, sizeof(D3D11_VIEWPORT) * NumViewports);
 			g_requestedViewportCount = NumViewports;
@@ -829,7 +849,7 @@ namespace
 			BindRasterState(This);
 		if (g_requestedViewportCount > 0) {
 			for (UINT i = 0; i < g_requestedViewportCount; ++i)
-				g_mappedViewports[i] = flip ? MirrorViewportDepth(g_requestedViewports[i], i == 0 ? g_viewportBaseMaxDepth : g_requestedViewports[i].MaxDepth) : g_requestedViewports[i];
+				g_mappedViewports[i] = MapViewport(i, g_requestedViewports[i]);
 			ID3D11DeviceContext_RSSetViewports::func(This, g_requestedViewportCount, g_mappedViewports);
 		}
 	}
@@ -982,6 +1002,22 @@ namespace
 
 }
 
+void ReverseZ::SetSkinnedGeometry(bool a_skinned)
+{
+	if (g_skinnedGeometry == a_skinned)
+		return;
+	g_skinnedGeometry = a_skinned;
+
+	auto* context = globals::d3d::context;
+	if (!context || !ShouldFlip() || g_viewportBiasOffset <= 0.0f || g_requestedViewportCount == 0)
+		return;
+
+	g_mappedViewports[0] = MapViewport(0, g_requestedViewports[0]);
+	ID3D11DeviceContext_RSSetViewports::func(context, g_requestedViewportCount, g_mappedViewports);
+	if (g_requestedRasterState && GetRasterBias() != g_boundRasterBias)
+		BindRasterState(context);
+}
+
 void ReverseZ::InstallRuntimeHooks()
 {
 	if (runtimeHooksInstalled || !activeThisBoot)
@@ -1040,10 +1076,11 @@ void ReverseZ::DrawSettings()
 
 		ImGui::SliderInt(T(TKEY("viewport_bias_shift"), "Depth Bias Reduction"), &settings.ViewportBiasShift, 0, 8, "%d", ImGuiSliderFlags_AlwaysClamp);
 		Util::HelpMarker(T(TKEY("viewport_bias_shift_tooltip"),
-			"Halves the depth offset of decals, body overlays and similar surfaces this many times.\n"
-			"The offset already grows with distance instead of distance squared, so overlays stay behind "
-			"clothing and thin geometry at range. Raise this only if they still show through.\n"
-			"Step back one if overlays start to flicker. 0 keeps the full offset."));
+			"Halves the depth offset of body overlays and other decals on skinned meshes this many times.\n"
+			"That offset already grows with distance instead of distance squared, so overlays stay behind "
+			"clothing at range. Raise this only if they still show through.\n"
+			"Step back one if overlays start to flicker. 0 keeps the full offset.\n"
+			"Decals on static meshes such as moss, hay and dirt always keep the game's own offset."));
 	}
 }
 

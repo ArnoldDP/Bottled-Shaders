@@ -401,8 +401,7 @@ are **blocked** rather than clobbering it, and unknown fields on an entry are pr
       `LUT` (`LUT::LoadSettings` rereads its texture from disk), DoF `HighlightShape`, Motion Blur
       `VelocityScale`, and the Color Grading tonemapper selection (`enableTonemap`, `useOpenDrt`,
       `currentTonemapper`, `tonemapParams`), which recompiles shaders.
-    - `ScreenSpaceGI`'s `HalfRes`, `QuarterRes`, `EnableGI` and `EnableREBLUR`, and
-      `ScreenSpaceReflections`' `Enabled`, `HalfRes` and `EnableREBLUR`: each is a shader define or a
+    - `ScreenSpaceReflections`' `Enabled`, `HalfRes` and `EnableREBLUR`: each is a shader define or a
       denoiser instance, so a change recompiles compute shaders or rebuilds REBLUR on the render thread
       and a location transition would hitch.
 - `kLocationFeatureWhitelist` (10) and `kTimeOfDayFeatureWhitelist` (11): which features those scene types

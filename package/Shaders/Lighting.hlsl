@@ -580,10 +580,6 @@ Texture2D<float4> TexSkinWetnessSampler : register(t74);
 Texture2D<float4> TexSkinSkSampler : register(t99);
 #	endif
 
-#	if !defined(DEFERRED)
-Texture2D<float4> ForwardSSGITexture : register(t75);
-#	endif
-
 cbuffer PerTechnique : register(b0)
 {
 	float4 FogColor : packoffset(c0);           // Color in xyz, invFrameBufferRange in w
@@ -2001,7 +1997,8 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	alpha = saturate(1.05 * alpha);
 #			endif  // DEPTH_WRITE_DECALS
 #			if defined(MESH_QUALITY) && !defined(LANDSCAPE) && !defined(DEPTH_WRITE_DECALS)
-	if (MeshQuality::CoverageAlpha(alpha, TexColorSampler, SampColorSampler, uvOriginal, SharedData::MipBias) - AlphaTestRefRS < 0) {
+	const float coverageAlpha = (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::NoAlphaCoverage) ? alpha : MeshQuality::CoverageAlpha(alpha, TexColorSampler, SampColorSampler, uvOriginal, SharedData::MipBias);
+	if (coverageAlpha - AlphaTestRefRS < 0) {
 		discard;
 	}
 #			else
@@ -3573,16 +3570,6 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	}
 #	endif
 
-	bool forwardSSGIAmbient = false;
-#	if !defined(DEFERRED)
-	[branch] if (IsEyeMaterial() && SharedData::ssgiSettings.ReplaceAmbient != 0 && inWorld && !inReflection)
-	{
-		uint forwardSSGIWidth, forwardSSGIHeight;
-		ForwardSSGITexture.GetDimensions(forwardSSGIWidth, forwardSSGIHeight);
-		forwardSSGIAmbient = forwardSSGIWidth > 0;
-	}
-#	endif
-
 	float characterLightFill = 0;
 	float3 characterLightIrradiance = 0;
 #	if !defined(LANDSCAPE)
@@ -3595,14 +3582,6 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		characterLightIrradiance = directionalAmbientColor * characterLightFill;
 		directionalAmbientColor *= 1.0 + characterLightFill;
 	}
-#	endif
-
-#	if defined(DEFERRED)
-	if (SharedData::ssgiSettings.ReplaceAmbient != 0 && !inReflection)
-		directionalAmbientColor = 0;
-#	else
-	if (forwardSSGIAmbient)
-		directionalAmbientColor = 0;
 #	endif
 
 	directionalAmbientColor += ShadowSampling::GetCloudScatterLighting(cloudScatterColor, cloudScatter, ambientNormal);
@@ -3806,17 +3785,6 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 #	if !defined(DEFERRED)
 	color.xyz = ColorManagement::SceneToLinear(color.xyz);
-	[branch] if (forwardSSGIAmbient)
-	{
-		const float4 forwardSSGI = ForwardSSGITexture.Load(int3(input.Position.xy, 0));
-		const float forwardSSGIAo = saturate(forwardSSGI.w);
-		const float3 forwardLinAlbedo = ColorManagement::SceneToLinear(outputAlbedo / Color::PBRLightingScale);
-		float3 forwardIL = max(0, Color::YCoCgToRGB(forwardSSGI.xyz));
-		forwardIL = max(lerp(Color::RGBToLuminance(forwardIL), forwardIL, SharedData::ssgiSettings.ILSaturation), 0.0);
-		forwardIL *= 1.0 + clamp(characterLightFill, 0.0, 8.0);
-		color.xyz = (color.xyz + forwardIL * forwardLinAlbedo) * sqrt(MultiBounceAO(forwardLinAlbedo, forwardSSGIAo));
-		indirectLobeWeights.specular *= SpecularAOLagarde(saturate(dot(worldNormal.xyz, viewDirection)), forwardSSGIAo, material.Roughness);
-	}
 	color.xyz += specularColor;
 	float3 specularNormal = worldNormal;
 #		if defined(TRUE_PBR)
@@ -3985,7 +3953,8 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	alpha = saturate(1.05 * alpha);
 #				endif  // DEPTH_WRITE_DECALS
 #				if defined(MESH_QUALITY) && !defined(LANDSCAPE) && !defined(DEPTH_WRITE_DECALS)
-	if (MeshQuality::CoverageAlpha(alpha, TexColorSampler, SampColorSampler, uvOriginal, SharedData::MipBias) - AlphaTestRefRS < 0) {
+	const float coverageAlpha = (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::NoAlphaCoverage) ? alpha : MeshQuality::CoverageAlpha(alpha, TexColorSampler, SampColorSampler, uvOriginal, SharedData::MipBias);
+	if (coverageAlpha - AlphaTestRefRS < 0) {
 		discard;
 	}
 #				else
@@ -4101,8 +4070,6 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		else
 	float masksZ = Color::RGBToYCoCg(directionalAmbientColor).x;
 #		endif
-	if (SharedData::ssgiSettings.ReplaceAmbient != 0 && !inReflection)
-		masksZ = characterLightFill;
 
 #		if defined(SSS) && defined(SKIN)
 	float skinSSSAmount = baseColor.a;
@@ -4128,7 +4095,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 	// Stored as 1 - vertexAO so the cleared default (0) means no occlusion
 	// for pixels that do not write to this RT (sky, water, grass, effects).
-	psout.Masks2 = float4(1.0 - vertexAO, 0, 0, psout.Diffuse.w);
+	psout.Masks2 = float4(1.0 - vertexAO, characterLightFill / (1.0 + characterLightFill), 0, psout.Diffuse.w);
 
 	// Additive layers (e.g. weapon blood sheen) only add light, so keep the normals and glossiness beneath them
 	const bool additiveLighting = Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::AdditiveLighting;

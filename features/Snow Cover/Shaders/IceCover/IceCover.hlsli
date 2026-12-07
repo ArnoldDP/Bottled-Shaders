@@ -480,9 +480,9 @@ namespace IceCover
 		int2 nearestCell = 0;
 		float2 nearestOffset = 0.0;
 		float best = 1e9;
-		[unroll] for (int y = -1; y <= 1; y++)
+		[loop] for (int y = -1; y <= 1; y++)
 		{
-			[unroll] for (int x = -1; x <= 1; x++)
+			[loop] for (int x = -1; x <= 1; x++)
 			{
 				const int2 cell = int2(x, y);
 				const float2 offset = float2(cell) + CrackPoint(base + cell, salt) - f;
@@ -497,9 +497,9 @@ namespace IceCover
 		float edge = 1e9;
 		float2 toEdge = 0.0;
 		float strength = 0.0;
-		[unroll] for (int j = -1; j <= 1; j++)
+		[loop] for (int j = -1; j <= 1; j++)
 		{
-			[unroll] for (int i = -1; i <= 1; i++)
+			[loop] for (int i = -1; i <= 1; i++)
 			{
 				const int2 cell = nearestCell + int2(i, j);
 				const float2 offset = float2(cell) + CrackPoint(base + cell, salt) - f;
@@ -546,7 +546,7 @@ namespace IceCover
 		float inner = 0.0;
 		float depthSum = 0.0;
 		const float2 warp = (DetailMap.Sample(wrapSampler, float3(position / OldCrackBendTile, 1.0)).xy - 0.5) * OldCrackBend + (DetailMap.Sample(wrapSampler, float3(position / OldCrackKinkTile, 1.0)).yx - 0.5) * OldCrackKink;
-		[unroll] for (int i = 0; i < 3; i++)
+		[loop] for (int i = 0; i < 3; i++)
 		{
 			const float fade = saturate(OldCrackCells[i] / (max(footprint, 1e-3) * OldCrackMinPixels) - 1.0);
 			[branch] if (fade > 0.0)
