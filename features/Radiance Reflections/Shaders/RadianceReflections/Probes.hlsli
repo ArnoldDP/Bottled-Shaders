@@ -213,13 +213,13 @@ float4 ProbeReflection(float3 P, float3 N, float3 R, bool march)
 
 // Rough reflection from Radiance Cascades' resolved GI at work uv: rgb the bounced light (irradiance
 // over pi is the radiance of a uniform hemisphere, which is what a lobe this wide sees), a the weight
-// left for the cubemap, RC's AO, the way RC scales the game's ambient for diffuse. Stable where the
-// world probes are not: RC's screen cascades and temporal resolve carry it, while the probes' surface
-// cache ages out whatever has left the screen.
+// left for the cubemap, whole because the composite applies RC's specular occlusion to the cubemap.
+// Stable where the world probes are not: RC's screen cascades and temporal resolve carry it, while the
+// probes' surface cache ages out whatever has left the screen.
 float4 RcRoughReflection(float2 uv)
 {
 	const float4 rc = RcLight.SampleLevel(samplerLinearClamp, uv * FullUVScale, 0);
-	return float4(max(rc.rgb, 0), saturate(rc.a));
+	return float4(max(rc.rgb, 0), 1);
 }
 
 #endif

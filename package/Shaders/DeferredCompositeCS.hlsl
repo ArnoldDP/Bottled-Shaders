@@ -89,18 +89,6 @@ float GetSpecularOcclusionFromAmbientOcclusion(float NdotV, float ao, float roug
 	return saturate(pow(abs(NdotV + ao), exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
 }
 
-#if defined(RADIANCE_CASCADES)
-// Radiance Cascades GI at full resolution: rgb irradiance / pi (linear), AO in w. Bound only while
-// it lights the scene; an unbound slot reports zero size, which turns the whole path off.
-Texture2D<float4> RcTexture : register(t15);
-
-bool RcActive()
-{
-	uint w, h;
-	RcTexture.GetDimensions(w, h);
-	return w > 0;
-}
-
 #if defined(RADIANCE_REFLECTIONS)
 // Radiance Reflections at full resolution: rgb traced specular radiance already weighted by its
 // confidence (linear), w the weight left for the cubemap (lowered where rays hit the back of a
@@ -114,6 +102,19 @@ bool RrActive()
 	return w > 0;
 }
 #endif
+
+#if defined(RADIANCE_CASCADES)
+// Radiance Cascades GI at full resolution: rgb irradiance / pi (linear), AO in w. Bound only while
+// it lights the scene; an unbound slot reports zero size, which turns the whole path off.
+Texture2D<float4> RcTexture : register(t15);
+
+bool RcActive()
+{
+	uint w, h;
+	RcTexture.GetDimensions(w, h);
+	return w > 0;
+}
+
 // Visibility of the game's ambient traced by Radiance Cascades; bound only while it stands in for the AO there.
 Texture2D<unorm float3> RcAmbientTexture : register(t9);
 
@@ -469,13 +470,6 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 			finalIrradiance = lerp(finalIrradiance * SharedData::ssrSettings.SpecCubemapMult, tracedSpecular, tracedAvailability);
 #	endif
 
-#	if defined(RADIANCE_REFLECTIONS)
-		if (RrActive()) {
-			const float4 rr = RrTexture[dispatchID.xy];
-			finalIrradiance = finalIrradiance * rr.a + rr.rgb;
-		}
-#	endif
-
 #	if defined(RADIANCE_CASCADES)
 		if (rcActive)
 			finalIrradiance *= GetSpecularOcclusionFromAmbientOcclusion(saturate(dot(normalWS, V)), ao, roughness);
@@ -485,6 +479,14 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 #		endif
 #	elif defined(CAPSULE_SHADOWS)
 		finalIrradiance *= capsuleVisibility.x;
+#	endif
+
+#	if defined(RADIANCE_REFLECTIONS)
+		// Traced and probe light carry their own visibility; only the cubemap share takes the occlusion above.
+		if (RrActive()) {
+			const float4 rr = RrTexture[dispatchID.xy];
+			finalIrradiance = finalIrradiance * rr.a + rr.rgb;
+		}
 #	endif
 
 		color += reflectance * finalIrradiance;

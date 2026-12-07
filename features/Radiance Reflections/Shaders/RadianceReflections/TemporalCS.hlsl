@@ -1,20 +1,4 @@
-// Denoiser, step 1: accumulates the traced reflection over frames on the half-resolution grid.
-// The trace advances its per-pixel step offset every frame while this runs, so averaging turns
-// step banding and the offset pattern into a smooth result, and a low step count stays clean.
-//
-// A reflection moves like an object behind the mirror, not like the surface, so smooth surfaces
-// take history from where their reflected hit was last frame (the hit pushed along the view ray
-// by its ray length); rough ones, whose blurred reflection barely shifts, use the surface's motion.
-//
-// Values are the trace's premultiplied output (rgb traced radiance x confidence, a cubemap
-// weight), which blend linearly. History is reprojected with the engine's motion vectors (the
-// surface's motion), dropped where depth changed (disocclusion), and clamped to the mean +-
-// kClampSigma standard deviations of the current 3x3 neighbourhood, widened by how much the pixel
-// itself has varied over time: tight enough that a stale value cannot linger, loose enough that the
-// noise itself is not clamped back in. The temporal term matters where the signal is smooth in space
-// but changes from frame to frame, such as the world probes refreshing under a rough surface: the
-// spatial spread there is near zero, so a spatial clamp alone would pin history to the current frame
-// and pass every refresh straight through. Mirrors the clamp in RadianceCascades/ResolveCS.hlsl.
+// Temporal accumulation; history matching mirrors RadianceCascades/ResolveCS.hlsl, plus reprojection of the reflected hit.
 
 #include "Common/Color.hlsli"
 #include "RadianceReflections/Common.hlsli"
@@ -26,59 +10,191 @@ Texture2D<float> Depth : register(t3);
 Texture2D<float> PrevDepth : register(t4);
 Texture2D<float> HitDist : register(t5);
 Texture2D<float4> NormalRough : register(t6);
-Texture2D<float2> PrevTemporalSigma : register(t7);  // luminance, cubemap weight
+Texture2D<float4> PrevStats : register(t7);  // frames accumulated, temporal sigma of luminance and of the cubemap weight
+Texture2D<float4> NormalWS : register(t8);
+Texture2D<float4> PrevNormalWS : register(t9);
 
 RWTexture2D<float4> OutHistory : register(u0);
-RWTexture2D<float2> OutTemporalSigma : register(u1);
+RWTexture2D<float4> OutStats : register(u1);
 
-static const float kClampSigma = 1.25;
+static const float kClampSigma = 1.5;
+static const float kWideConfidence = 0.5;
+static const float kMaxSlope = 0.2;
+
+struct Reprojection
+{
+	float4 value;
+	float3 stats;
+	float confidence;
+};
+
+float HistoryMatch(int2 tap, float expectZ, float stillZ, float3 nWS, float tolerance)
+{
+	float match = 0;
+	[branch] if (all(tap >= 0) && all(tap < (int2)WorkSize))
+	{
+		const float prevZ = PrevDepth[tap];
+		const float change = min(abs(prevZ - expectZ), abs(prevZ - stillZ));
+		match = saturate(1.0 - change / tolerance) * saturate((dot(PrevNormalWS[tap].xyz, nWS) - 0.5) / 0.3);
+	}
+	return match;
+}
+
+Reprojection Reproject(float2 prevPos, float expectZ, float stillZ, float3 nWS, float tolerance, float2 slope, bool search)
+{
+	Reprojection r = (Reprojection)0;
+	const int2 base = (int2)floor(prevPos);
+	const float2 f = prevPos - base;
+	[unroll] for (uint k = 0; k < 4; ++k)
+	{
+		const int2 tap = base + int2(k & 1, k >> 1);
+		float w = ((k & 1) ? f.x : 1 - f.x) * ((k >> 1) ? f.y : 1 - f.y);
+		w *= HistoryMatch(tap, expectZ, stillZ, nWS, tolerance + expectZ * abs(dot(slope, tap - prevPos)));
+		[branch] if (w > 0)
+		{
+			r.value += w * History[tap];
+			r.stats += w * PrevStats[tap].xyz;
+			r.confidence += w;
+		}
+	}
+	[branch] if (search && r.confidence < kWideConfidence)
+	{
+		const int2 centre = (int2)floor(prevPos + 0.5);
+		float4 value = 0;
+		float3 stats = 0;
+		float weight = 0;
+		[loop] for (uint k = 0; k < 25; ++k)
+		{
+			const int2 offset = (int2)uint2(k % 5u, k / 5u) - 2;
+			const int2 tap = centre + offset;
+			const float w = HistoryMatch(tap, expectZ, stillZ, nWS, tolerance + expectZ * abs(dot(slope, tap - prevPos))) * rcp(1.0 + dot(offset, offset));
+			[branch] if (w > 0)
+			{
+				value += w * History[tap];
+				stats += w * PrevStats[tap].xyz;
+				weight += w;
+			}
+		}
+		if (weight > 1e-3) {
+			r.value = value * (kWideConfidence / weight);
+			r.stats = stats * (kWideConfidence / weight);
+			r.confidence = kWideConfidence;
+		}
+	}
+	return r;
+}
+
+float SlopeAxis(float centre, float before, float after)
+{
+	const float forward = after - centre;
+	const float backward = centre - before;
+	const float slope = (abs(forward) < abs(backward) ? forward : backward) / max(centre, 1e-3);
+	return abs(slope) < kMaxSlope ? slope : 0.0;
+}
 
 [numthreads(8, 8, 1)] void main(uint3 dtid : SV_DispatchThreadID) {
 	if (any(dtid.xy >= WorkSize))
 		return;
 
-	const float4 current = Current[dtid.xy];
+	const int2 pixel = (int2)dtid.xy;
+	const int2 last = (int2)WorkSize - 1;
+	float4 current = Current[pixel];
+	const float viewZ = Depth[pixel];
+	const float4 nr = NormalRough[pixel];
+	const float3 nWS = NormalWS[pixel].xyz;
+	const float2 uv = (pixel + 0.5) * RcpWorkSize;
+	const float3 P = UVToViewPosition(uv, viewZ);
+
+	if (nr.w >= 1.0) {
+		OutHistory[pixel] = current;
+		OutStats[pixel] = 0;
+		return;
+	}
+
 	float4 m1 = 0, m2 = 0;
+	float count = 0;
+	float4 filtered = 0;
+	float filteredWeight = 0;
+	const float planeTolerance = max(viewZ * 0.05, 1.0);
 	[unroll] for (int y = -1; y <= 1; ++y)
 		[unroll] for (int x = -1; x <= 1; ++x)
 		{
-			const float4 c = Current[clamp((int2)dtid.xy + int2(x, y), 0, (int2)WorkSize - 1)];
+			const int2 q = clamp(pixel + int2(x, y), 0, last);
+			const float4 qnr = NormalRough[q];
+			if (qnr.w >= kSkipRoughness && any(int2(x, y) != 0))
+				continue;
+			const float4 c = Current[q];
 			m1 += c;
 			m2 += c * c;
+			count += 1.0;
+			const float3 Pq = UVToViewPosition((q + 0.5) * RcpWorkSize, Depth[q]);
+			const float w = exp(-abs(dot(Pq - P, nr.xyz)) / planeTolerance) * saturate(dot(qnr.xyz, nr.xyz));
+			filtered += w * c;
+			filteredWeight += w;
 		}
-	m1 /= 9.0;
-	const float4 sigma = sqrt(max(m2 / 9.0 - m1 * m1, 0));
+	m1 /= count;
+	const float4 spatialVariance = max(m2 / count - m1 * m1, 0);
+	const float glossy = saturate((nr.w - kMirrorRoughness) / max(RoughnessCutoff - kMirrorRoughness, 1e-3));
+	current = lerp(current, filtered / max(filteredWeight, 1e-6), glossy);
 
-	const float2 uv = (dtid.xy + 0.5) * RcpWorkSize;
-	const float2 prevUV = uv + MotionVectors.SampleLevel(samplerPointClamp, uv * FullUVScale, 0);
-	float weight = HistoryWeight;
-	if (any(prevUV < 0) || any(prevUV > 1))
-		weight = 0;
-	const uint2 prevPixel = min((uint2)(prevUV * WorkSize), WorkSize - 1);
-	const float viewZ = Depth[dtid.xy];
-	// Disocclusion is judged at the surface: the history is only valid where the surface was seen.
-	weight *= saturate(1.0 - abs(PrevDepth[prevPixel] - viewZ) / max(viewZ * 0.05, 1.0));
+	const float2 slope = float2(
+		SlopeAxis(viewZ, Depth[clamp(pixel - int2(1, 0), 0, last)], Depth[clamp(pixel + int2(1, 0), 0, last)]),
+		SlopeAxis(viewZ, Depth[clamp(pixel - int2(0, 1), 0, last)], Depth[clamp(pixel + int2(0, 1), 0, last)]));
+	const float tolerance = max(viewZ * 0.05, 1.0);
 
-	float2 historyUV = prevUV;
-	const float hitT = HitDist[dtid.xy];
-	[branch] if (hitT > 0)
+	const float3 prevWS = FrameBuffer::ViewToWorld(P) + FrameBuffer::CameraPosAdjust.xyz - FrameBuffer::CameraPreviousPosAdjust.xyz;
+	const float stillZ = mul(FrameBuffer::CameraPreviousViewProjUnjittered, float4(prevWS, 1)).w;
+
+	Reprojection history = (Reprojection)0;
+	[branch] if (HistoryWeight > 0)
 	{
-		const float3 P = UVToViewPosition(uv, viewZ);
-		const float2 virtualUV = ViewToPrevUV(P + normalize(P) * hitT);
-		const float mirror = 1 - saturate(NormalRough[dtid.xy].w / max(RoughnessCutoff, 1e-3));
-		if (all(virtualUV > 0) && all(virtualUV < 1))
-			historyUV = lerp(prevUV, virtualUV, mirror);
-	}
-	// The spread over time follows the history's reprojection, and starts over where history does.
-	const float2 temporalSigma = weight > 0 ? PrevTemporalSigma.SampleLevel(samplerLinearClamp, WorkToTexUV(historyUV), 0) : 0;
-	const float3 rgbSigma = temporalSigma.x * m1.rgb / max(Color::RGBToLuminance(m1.rgb), 1e-6);
-	const float4 clampSigma = sqrt(sigma * sigma + float4(rgbSigma * rgbSigma, temporalSigma.y * temporalSigma.y));
-	const float4 history = clamp(History.SampleLevel(samplerLinearClamp, WorkToTexUV(historyUV), 0), m1 - kClampSigma * clampSigma, m1 + kClampSigma * clampSigma);
-	const float4 result = lerp(current, history, weight);
-	OutHistory[dtid.xy] = result;
+		const float2 prevUV = uv + MotionVectors.SampleLevel(samplerPointClamp, uv * FullUVScale, 0);
+		history = Reproject(prevUV * WorkSize - 0.5, viewZ, stillZ, nWS, tolerance, slope, true);
 
-	// Exponential moving variance of how far each frame lands from the accumulated value.
-	const float alpha = 1 - weight;
-	const float2 delta = float2(Color::RGBToLuminance(current.rgb) - Color::RGBToLuminance(history.rgb), current.a - history.a);
-	OutTemporalSigma[dtid.xy] = sqrt(weight * (temporalSigma * temporalSigma + alpha * delta * delta));
+		// Reflected point seen through the reflecting plane from last frame's camera, which sits at the origin of prevWS.
+		const float hitT = HitDist[pixel];
+		const float mirror = 1 - glossy;
+		[branch] if (hitT > 0 && mirror > 0)
+		{
+			const float3 virtualWS = FrameBuffer::ViewToWorld(P + normalize(P) * hitT) + FrameBuffer::CameraPosAdjust.xyz - FrameBuffer::CameraPreviousPosAdjust.xyz;
+			const float along = dot(nWS, virtualWS);
+			const float scale = abs(along) > 1e-3 ? dot(nWS, prevWS) / along : -1.0;
+			[branch] if (scale > 0 && scale <= 1)
+			{
+				const float4 clip = mul(FrameBuffer::CameraPreviousViewProjUnjittered, float4(virtualWS * scale, 1));
+				const float2 virtualUV = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
+				const Reprojection reflected = Reproject(virtualUV * WorkSize - 0.5, clip.w, clip.w, nWS, tolerance, slope, false);
+				const float mix = history.confidence > 0 ? mirror * reflected.confidence : 1.0;
+				[branch] if (reflected.confidence > 0)
+				{
+					const float hs = rcp(max(history.confidence, 1e-6));
+					const float rs = rcp(reflected.confidence);
+					history.value = lerp(history.value * hs, reflected.value * rs, mix);
+					history.stats = lerp(history.stats * hs, reflected.stats * rs, mix);
+					history.confidence = lerp(history.confidence, reflected.confidence, mix);
+					history.value *= history.confidence;
+					history.stats *= history.confidence;
+				}
+			}
+		}
+	}
+
+	float4 result = current;
+	float4 stats = float4(1, 0, 0, 0);
+	[branch] if (history.confidence > 1e-3)
+	{
+		const float4 h = history.value / history.confidence;
+		const float3 s = history.stats / history.confidence;
+		const float3 rgbSigma = s.y * m1.rgb / max(Color::RGBToLuminance(m1.rgb), 1e-6);
+		const float4 sigma = sqrt(spatialVariance + float4(rgbSigma * rgbSigma, s.z * s.z));
+		const float4 clamped = clamp(h, m1 - kClampSigma * sigma, m1 + kClampSigma * sigma);
+
+		const float frames = min(s.x * history.confidence + 1.0, 1.0 / (1.0 - HistoryWeight));
+		const float alpha = 1.0 / frames;
+		const float2 delta = float2(Color::RGBToLuminance(current.rgb) - Color::RGBToLuminance(clamped.rgb), current.a - clamped.a);
+		result = lerp(clamped, current, alpha);
+		stats = float4(frames, sqrt((1.0 - alpha) * (s.yz * s.yz + alpha * delta * delta)), 0);
+	}
+	OutHistory[pixel] = result;
+	OutStats[pixel] = stats;
 }

@@ -48,7 +48,6 @@
 #include "Features/ScreenSpaceShadows.h"
 #include "Features/ScreenshotFeature.h"
 #include "Features/Skin.h"
-#include "Features/SoftBodyPhysics.h"
 #include "Features/SkySync.h"
 #include "Features/Skylighting.h"
 #include "Features/SnowCover.h"
@@ -273,7 +272,6 @@ const std::vector<Feature*>& Feature::GetFeatureList()
 		&globals::features::physicalSky,
 		&globals::features::postProcessing,
 		&globals::features::skin,
-		&globals::features::softBodyPhysics,
 		&globals::features::snowCover,
 		&globals::features::particleSim,
 		&globals::features::proceduralLightning,

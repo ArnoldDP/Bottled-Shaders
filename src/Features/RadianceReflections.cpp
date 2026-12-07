@@ -57,13 +57,13 @@ void RadianceReflections::SaveSettings(json& o_json)
 void RadianceReflections::ValidateSettings()
 {
 	settings.MaxDistance = std::clamp(settings.MaxDistance, 50.0f, 10000.0f);
-	settings.StepCount = std::clamp(settings.StepCount, 4, 64);
+	settings.StepCount = std::clamp(settings.StepCount, 16, 128);
 	settings.Thickness = std::clamp(settings.Thickness, 1.0f, 500.0f);
 	settings.RoughnessCutoff = std::clamp(settings.RoughnessCutoff, 0.05f, 1.0f);
 	settings.EdgeFade = std::clamp(settings.EdgeFade, 0.01f, 0.5f);
-	settings.Strength = std::clamp(settings.Strength, 0.0f, 4.0f);
+	settings.Strength = std::clamp(settings.Strength, 0.0f, 1.0f);
 	settings.Occlusion = std::clamp(settings.Occlusion, 0.0f, 1.0f);
-	settings.Temporal = std::clamp(settings.Temporal, 0.0f, 0.95f);
+	settings.Temporal = std::clamp(settings.Temporal, 0.0f, 0.97f);
 	settings.SpatialPasses = std::clamp(settings.SpatialPasses, 0, kMaxSpatialPasses);
 }
 
@@ -78,9 +78,9 @@ void RadianceReflections::DrawSettings()
 	ImGui::SliderFloat(T(TKEY("max_distance"), "Ray Length"), &settings.MaxDistance, 50.0f, 10000.0f, "%.0f");
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("max_distance_tooltip"), "Longest reflection ray, in game units. Longer reaches distant objects but spreads the samples thinner."));
-	ImGui::SliderInt(T(TKEY("step_count"), "Steps"), &settings.StepCount, 4, 64);
+	ImGui::SliderInt(T(TKEY("step_count"), "Steps"), &settings.StepCount, 16, 128);
 	if (auto _tt = Util::HoverTooltipWrapper())
-		ImGui::Text("%s", T(TKEY("step_count_tooltip"), "Depth samples per ray. The main cost control."));
+		ImGui::Text("%s", T(TKEY("step_count_tooltip"), "Most depth steps per ray. The main cost control."));
 	ImGui::SliderFloat(T(TKEY("thickness"), "Thickness"), &settings.Thickness, 1.0f, 500.0f, "%.0f");
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("thickness_tooltip"), "How deep surfaces on screen are assumed to be, in game units. Higher catches more hits but can reflect through thin objects."));
@@ -90,7 +90,7 @@ void RadianceReflections::DrawSettings()
 	ImGui::SliderFloat(T(TKEY("edge_fade"), "Edge Fade"), &settings.EdgeFade, 0.01f, 0.5f, "%.2f");
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("edge_fade_tooltip"), "How far from the screen borders reflections fade into the cubemap."));
-	ImGui::SliderFloat(T(TKEY("strength"), "Strength"), &settings.Strength, 0.0f, 4.0f, "%.2f");
+	ImGui::SliderFloat(T(TKEY("strength"), "Strength"), &settings.Strength, 0.0f, 1.0f, "%.2f");
 	ImGui::SliderFloat(T(TKEY("occlusion"), "Occlusion"), &settings.Occlusion, 0.0f, 1.0f, "%.2f");
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("occlusion_tooltip"), "Darkens cubemap reflections where rays run into the back of an object, so they do not shine through walls or from under furniture."));
@@ -99,9 +99,9 @@ void RadianceReflections::DrawSettings()
 		ImGui::Text("%s", T(TKEY("world_probes_tooltip"), "Where rays find nothing, and on surfaces too rough to trace, reflect Radiance Cascades GI's world probes instead of the cubemap: local, lit by the GI and shadowed. Needs Radiance Cascades GI."));
 
 	ImGui::SeparatorText(T(TKEY("denoiser"), "Denoiser"));
-	ImGui::SliderFloat(T(TKEY("temporal"), "Temporal Smoothing"), &settings.Temporal, 0.0f, 0.95f, "%.2f");
+	ImGui::SliderFloat(T(TKEY("temporal"), "Temporal Smoothing"), &settings.Temporal, 0.0f, 0.97f, "%.2f");
 	if (auto _tt = Util::HoverTooltipWrapper())
-		ImGui::Text("%s", T(TKEY("temporal_tooltip"), "How much of the previous frame is kept. Higher is smoother and lets fewer Steps look clean, but trails more in motion; 0 turns it off."));
+		ImGui::Text("%s", T(TKEY("temporal_tooltip"), "How many frames glossy reflections average over. Higher is smoother but trails more in motion; 0 turns it off."));
 	ImGui::SliderInt(T(TKEY("spatial_passes"), "Spatial Passes"), &settings.SpatialPasses, 0, kMaxSpatialPasses);
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("spatial_passes_tooltip"), "Edge-aware blur passes, each twice as wide as the last. Mirror-like surfaces stay sharp; rougher ones are smoothed more."));
@@ -170,8 +170,12 @@ void RadianceReflections::SetupResources()
 	texDepth[1] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R32_FLOAT, 1, "RadianceReflections::DepthB");
 	texHistory[0] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::HistoryA");
 	texHistory[1] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::HistoryB");
-	texTemporalSigma[0] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16_FLOAT, 1, "RadianceReflections::TemporalSigmaA");
-	texTemporalSigma[1] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16_FLOAT, 1, "RadianceReflections::TemporalSigmaB");
+	texStats[0] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::StatsA");
+	texStats[1] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::StatsB");
+	texNormalWS[0] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::NormalWSA");
+	texNormalWS[1] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::NormalWSB");
+	texRay = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R32G32B32A32_FLOAT, 1, "RadianceReflections::Ray");
+	texRayInfo = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16_FLOAT, 1, "RadianceReflections::RayInfo");
 	texFiltered[0] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::FilteredA");
 	texFiltered[1] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::FilteredB");
 	texNormalRough = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::NormalRough");
@@ -210,6 +214,26 @@ void RadianceReflections::SetupResources()
 	};
 	makeMipViews(texRadiance.get(), DXGI_FORMAT_R16G16B16A16_FLOAT, "Radiance", uavRadianceMips, srvRadianceMips);
 	makeMipViews(texMoments.get(), DXGI_FORMAT_R32G32_FLOAT, "Moments", uavMomentMips, srvMomentMips);
+	texHiZ = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R32_FLOAT, kHiZMips, "RadianceReflections::HiZ");
+	for (uint mip = 0; mip < kHiZMips; ++mip) {
+		D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {
+			.Format = DXGI_FORMAT_R32_FLOAT,
+			.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D,
+			.Texture2D = { .MipSlice = mip }
+		};
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
+			.Format = DXGI_FORMAT_R32_FLOAT,
+			.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+			.Texture2D = { .MostDetailedMip = mip, .MipLevels = 1 }
+		};
+		uavHiZMips[mip] = nullptr;
+		srvHiZMips[mip] = nullptr;
+		DX::ThrowIfFailed(device->CreateUnorderedAccessView(texHiZ->resource.get(), &uavDesc, uavHiZMips[mip].put()));
+		DX::ThrowIfFailed(device->CreateShaderResourceView(texHiZ->resource.get(), &srvDesc, srvHiZMips[mip].put()));
+		const std::string viewName = std::format("RadianceReflections::HiZ mip{}", mip);
+		Util::SetResourceName(uavHiZMips[mip].get(), (viewName + " UAV").c_str());
+		Util::SetResourceName(srvHiZMips[mip].get(), (viewName + " SRV").c_str());
+	}
 
 	D3D11_SAMPLER_DESC samplerDesc = {
 		.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT,
@@ -251,6 +275,8 @@ void RadianceReflections::CompileShaders()
 	captureCS = compile(L"Data\\Shaders\\RadianceReflections\\CaptureCS.hlsl");
 	prepCS = compile(L"Data\\Shaders\\RadianceReflections\\PrepCS.hlsl");
 	traceCS = compile(L"Data\\Shaders\\RadianceReflections\\TraceCS.hlsl");
+	resolveCS = compile(L"Data\\Shaders\\RadianceReflections\\ResolveCS.hlsl");
+	hizCS = compile(L"Data\\Shaders\\RadianceReflections\\HiZCS.hlsl");
 	temporalCS = compile(L"Data\\Shaders\\RadianceReflections\\TemporalCS.hlsl");
 	spatialCS = compile(L"Data\\Shaders\\RadianceReflections\\SpatialCS.hlsl");
 	packCS = compile(L"Data\\Shaders\\RadianceReflections\\PackCS.hlsl");
@@ -283,6 +309,25 @@ void RadianceReflections::BuildRadianceMips()
 	else
 		context->GenerateMips(texRadiance->srv.get());
 	chain(downsampleMomentsCS.get(), srvMomentMips, uavMomentMips);
+}
+
+void RadianceReflections::BuildHiZMips()
+{
+	auto context = globals::d3d::context;
+	context->CSSetShader(hizCS.get(), nullptr, 0);
+	ID3D11ShaderResourceView* nullSRV = nullptr;
+	ID3D11UnorderedAccessView* nullUAV = nullptr;
+	for (uint mip = 1; mip < kHiZMips; ++mip) {
+		const uint w = std::max(1u, (uint)texHiZ->desc.Width >> mip);
+		const uint h = std::max(1u, (uint)texHiZ->desc.Height >> mip);
+		ID3D11ShaderResourceView* source = srvHiZMips[mip - 1].get();
+		ID3D11UnorderedAccessView* output = uavHiZMips[mip].get();
+		context->CSSetShaderResources(0, 1, &source);
+		context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
+		context->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+		context->CSSetUnorderedAccessViews(0, 1, &nullUAV, nullptr);
+		context->CSSetShaderResources(0, 1, &nullSRV);
+	}
 }
 
 bool RadianceReflections::Reflects() const
@@ -362,6 +407,8 @@ void RadianceReflections::Draw()
 
 	auto* depth = texDepth[current].get();
 	auto* prevDepth = texDepth[current ^ 1].get();
+	auto* normalWS = texNormalWS[current].get();
+	auto* prevNormalWS = texNormalWS[current ^ 1].get();
 
 	ID3D11Buffer* cbs[] = { passCB->CB() };
 	ID3D11SamplerState* samplers[] = { pointSampler.get(), linearSampler.get(), wrapSampler.get() };
@@ -370,14 +417,14 @@ void RadianceReflections::Draw()
 	context->CSSetConstantBuffers(5, 1, &sharedData);
 	context->CSSetSamplers(0, 3, samplers);
 
-	ID3D11ShaderResourceView* nullSRVs[13] = {};
-	ID3D11UnorderedAccessView* nullUAVs[4] = {};
+	ID3D11ShaderResourceView* nullSRVs[15] = {};
+	ID3D11UnorderedAccessView* nullUAVs[6] = {};
 	auto unbind = [&]() {
-		context->CSSetShaderResources(0, 13, nullSRVs);
-		context->CSSetUnorderedAccessViews(0, 4, nullUAVs, nullptr);
+		context->CSSetShaderResources(0, 15, nullSRVs);
+		context->CSSetUnorderedAccessViews(0, 6, nullUAVs, nullptr);
 	};
 
-	// Prep: half-resolution depth, normal, roughness and radiance, then the radiance mips.
+	// Prep: half-resolution depth, normal, roughness and radiance, then the radiance and depth-pyramid mips.
 	{
 		TracyD3D11Zone(globals::state->tracyCtx, "RadianceReflections - Prep");
 		ProfilePass profilePass("RadianceReflections::Prep");
@@ -388,61 +435,84 @@ void RadianceReflections::Draw()
 			texPrevScene->srv.get(),
 			rts[RE::RENDER_TARGETS::kMOTION_VECTOR].SRV,
 			prevDepth->srv.get(),
+			prevNormalWS->srv.get(),
+			rts[REFLECTANCE].SRV,
 		};
-		ID3D11UnorderedAccessView* uavs[] = { depth->uav.get(), texNormalRough->uav.get(), uavRadianceMips[0].get(), uavMomentMips[0].get() };
-		context->CSSetShaderResources(0, 6, srvs);
-		context->CSSetUnorderedAccessViews(0, 4, uavs, nullptr);
+		ID3D11UnorderedAccessView* uavs[] = { depth->uav.get(), texNormalRough->uav.get(), uavRadianceMips[0].get(), uavMomentMips[0].get(), uavHiZMips[0].get(), normalWS->uav.get() };
+		context->CSSetShaderResources(0, ARRAYSIZE(srvs), srvs);
+		context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
 		// Under dynamic resolution only the top-left WorkSize region is written; clear the rest so
-		// its stale contents never reach the mip chain.
+		// its stale contents never reach the mip chains.
 		if (workW < outputSize[0] || workH < outputSize[1]) {
 			const float zero[4] = {};
+			const float farDepth[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 			context->ClearUnorderedAccessViewFloat(uavRadianceMips[0].get(), zero);
 			context->ClearUnorderedAccessViewFloat(uavMomentMips[0].get(), zero);
+			context->ClearUnorderedAccessViewFloat(uavHiZMips[0].get(), farDepth);
 		}
 		context->CSSetShader(prepCS.get(), nullptr, 0);
 		context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
 		unbind();
 		BuildRadianceMips();
+		BuildHiZMips();
 	}
 
-	// Trace one ray per work pixel.
+	// Trace one lobe-sampled ray per work pixel.
 	{
 		TracyD3D11Zone(globals::state->tracyCtx, "RadianceReflections - Trace");
 		ProfilePass profilePass("RadianceReflections::Trace");
+		ID3D11ShaderResourceView* srvs[] = { depth->srv.get(), texNormalRough->srv.get(), texHiZ->srv.get() };
+		ID3D11UnorderedAccessView* uavs[] = { texRay->uav.get(), texRayInfo->uav.get() };
+		context->CSSetShaderResources(0, ARRAYSIZE(srvs), srvs);
+		context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
+		context->CSSetShader(traceCS.get(), nullptr, 0);
+		context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
+		unbind();
+	}
+
+	// Resolve: reuse neighbouring rays under each pixel's own lobe, then the world probes for what no ray covered.
+	{
+		TracyD3D11Zone(globals::state->tracyCtx, "RadianceReflections - Resolve");
+		ProfilePass profilePass("RadianceReflections::Resolve");
 		ID3D11ShaderResourceView* srvs[] = {
 			depth->srv.get(), texNormalRough->srv.get(), texRadiance->srv.get(), texMoments->srv.get(),
 			probes.interiorFaces[0], probes.interiorFaces[1], probes.interiorFaces[2],
 			probes.interiorFaces[3], probes.interiorFaces[4], probes.interiorFaces[5],
-			probes.interiorInfo, probes.farLayer, rcLight
+			probes.interiorInfo, probes.farLayer, rcLight,
+			texRay->srv.get(), texRayInfo->srv.get()
 		};
 		ID3D11UnorderedAccessView* uavs[] = { texReflection->uav.get(), texHitDist->uav.get() };
-		context->CSSetShaderResources(0, 13, srvs);
-		context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
-		context->CSSetShader(traceCS.get(), nullptr, 0);
+		context->CSSetShaderResources(0, ARRAYSIZE(srvs), srvs);
+		context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
+		context->CSSetShader(resolveCS.get(), nullptr, 0);
 		context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
 		unbind();
 	}
 
 	// Denoise: temporal accumulation, then edge-aware a-trous passes with doubling steps.
 	Texture2D* result = texReflection.get();
+	auto* stats = texStats[current].get();
 	if (settings.Temporal > 0.0f) {
 		TracyD3D11Zone(globals::state->tracyCtx, "RadianceReflections - Temporal");
 		ProfilePass profilePass("RadianceReflections::Temporal");
 		auto* history = texHistory[current].get();
 		ID3D11ShaderResourceView* srvs[] = {
 			texReflection->srv.get(), texHistory[current ^ 1]->srv.get(), rts[RE::RENDER_TARGETS::kMOTION_VECTOR].SRV, depth->srv.get(), prevDepth->srv.get(),
-			texHitDist->srv.get(), texNormalRough->srv.get(), texTemporalSigma[current ^ 1]->srv.get()
+			texHitDist->srv.get(), texNormalRough->srv.get(), texStats[current ^ 1]->srv.get(), normalWS->srv.get(), prevNormalWS->srv.get()
 		};
-		ID3D11UnorderedAccessView* uavs[] = { history->uav.get(), texTemporalSigma[current]->uav.get() };
-		context->CSSetShaderResources(0, 8, srvs);
-		context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+		ID3D11UnorderedAccessView* uavs[] = { history->uav.get(), stats->uav.get() };
+		context->CSSetShaderResources(0, ARRAYSIZE(srvs), srvs);
+		context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
 		context->CSSetShader(temporalCS.get(), nullptr, 0);
 		context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
 		unbind();
 		result = history;
 		hasHistory = true;
-	} else
+	} else {
+		const float zero[4] = {};
+		context->ClearUnorderedAccessViewFloat(stats->uav.get(), zero);
 		hasHistory = false;
+	}
 
 	if (settings.SpatialPasses > 0) {
 		TracyD3D11Zone(globals::state->tracyCtx, "RadianceReflections - Spatial");
@@ -452,10 +522,10 @@ void RadianceReflections::Draw()
 			cb.SpatialStep = 1u << pass;
 			passCB->Update(&cb, sizeof(cb));
 			auto* target = texFiltered[pass & 1].get();
-			ID3D11ShaderResourceView* srvs[] = { result->srv.get(), depth->srv.get(), texNormalRough->srv.get(), texHitDist->srv.get() };
+			ID3D11ShaderResourceView* srvs[] = { result->srv.get(), depth->srv.get(), texNormalRough->srv.get(), texHitDist->srv.get(), stats->srv.get() };
 			ID3D11UnorderedAccessView* uavs[] = { target->uav.get() };
-			context->CSSetShaderResources(0, 4, srvs);
-			context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+			context->CSSetShaderResources(0, ARRAYSIZE(srvs), srvs);
+			context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
 			context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
 			unbind();
 			result = target;
