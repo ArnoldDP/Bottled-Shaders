@@ -50,6 +50,20 @@ struct RadianceCascades : public Feature
 	/** @brief Full-resolution visibility of the game's ambient for the deferred composite, or null while Traced Ambient is off. */
 	ID3D11ShaderResourceView* GetCompositeAmbientSRV() const;
 
+	/// World probe layers lit this frame; a layer that did not run has null views.
+	struct ProbeSources
+	{
+		ID3D11ShaderResourceView* interiorFaces[6] = {};  ///< World cache clipmap faces +X -X +Y -Y +Z -Z, toroidal, rgb radiance times validity.
+		ID3D11ShaderResourceView* interiorInfo = nullptr;  ///< Per probe: face reaches, validity and relocation (PackProbeState).
+		float interiorStrength = 1.0f;
+		ID3D11ShaderResourceView* farLayer = nullptr;  ///< Exterior far layer, six faces stacked along z.
+		uint farDims[3] = { 0, 0, 0 };
+		float farSky = 0.0f;
+	};
+
+	/** @brief The world probes this frame's Draw lit, for features that read them after it (Radiance Reflections). */
+	const ProbeSources& GetProbeSources() const { return probeSources; }
+
 	/// Mirrors SharedData::RadianceCascadesSettings.
 	struct CommonBufferData
 	{
@@ -318,6 +332,7 @@ private:
 	const void* albedoOwner = nullptr;                                    ///< Worldspace the albedo map was filled in; a change starts it over.
 	eastl::unique_ptr<Texture3D> texFar = nullptr;                        ///< Far layer ambient cubes, six faces stacked along z.
 	uint farDims[3] = { 0, 0, 0 };
+	ProbeSources probeSources;
 
 	// Interior layer; sizes mirror Interior.hlsli.
 	static constexpr uint kInteriorCacheLevels = 3;

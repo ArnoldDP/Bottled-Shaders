@@ -43,10 +43,12 @@
 #include "Features/Rainbows.h"
 #include "Features/ReverseZ.h"
 #include "Features/RadianceCascades.h"
+#include "Features/RadianceReflections.h"
 #include "Features/ScreenSpaceReflections.h"
 #include "Features/ScreenSpaceShadows.h"
 #include "Features/ScreenshotFeature.h"
 #include "Features/Skin.h"
+#include "Features/SoftBodyPhysics.h"
 #include "Features/SkySync.h"
 #include "Features/Skylighting.h"
 #include "Features/SnowCover.h"
@@ -237,6 +239,7 @@ const std::vector<Feature*>& Feature::GetFeatureList()
 		&globals::features::terrainShadows,
 		&globals::features::nrd,
 		&globals::features::radianceCascades,
+		&globals::features::radianceReflections,
 		&globals::features::screenSpaceReflections,
 		&globals::features::skylighting,
 		&globals::features::skySync,
@@ -270,6 +273,7 @@ const std::vector<Feature*>& Feature::GetFeatureList()
 		&globals::features::physicalSky,
 		&globals::features::postProcessing,
 		&globals::features::skin,
+		&globals::features::softBodyPhysics,
 		&globals::features::snowCover,
 		&globals::features::particleSim,
 		&globals::features::proceduralLightning,

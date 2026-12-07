@@ -101,6 +101,19 @@ bool RcActive()
 	return w > 0;
 }
 
+#if defined(RADIANCE_REFLECTIONS)
+// Radiance Reflections at full resolution: rgb traced specular radiance already weighted by its
+// confidence (linear), w the weight left for the cubemap (lowered where rays hit the back of a
+// surface). Bound only while it reflects (Screen Space Reflections off); an unbound slot reports zero size.
+Texture2D<float4> RrTexture : register(t27);
+
+bool RrActive()
+{
+	uint w, h;
+	RrTexture.GetDimensions(w, h);
+	return w > 0;
+}
+#endif
 // Visibility of the game's ambient traced by Radiance Cascades; bound only while it stands in for the AO there.
 Texture2D<unorm float3> RcAmbientTexture : register(t9);
 
@@ -454,6 +467,13 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 #	if defined(SSR)
 		if (SharedData::ssrSettings.Enabled != 0)
 			finalIrradiance = lerp(finalIrradiance * SharedData::ssrSettings.SpecCubemapMult, tracedSpecular, tracedAvailability);
+#	endif
+
+#	if defined(RADIANCE_REFLECTIONS)
+		if (RrActive()) {
+			const float4 rr = RrTexture[dispatchID.xy];
+			finalIrradiance = finalIrradiance * rr.a + rr.rgb;
+		}
 #	endif
 
 #	if defined(RADIANCE_CASCADES)
