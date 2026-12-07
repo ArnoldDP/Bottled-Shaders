@@ -1084,7 +1084,7 @@ void RadianceCascades::Draw()
 	if (interiorActive) {
 		for (int f = 0; f < 6; ++f)
 			probeSources.interiorFaces[f] = interiorFaces[f]->srv.get();
-		probeSources.interiorValidity = interiorValidity->srv.get();
+		probeSources.interiorInfo = interiorInfo->srv.get();
 		probeSources.interiorStrength = cb.InteriorStrength;
 	}
 	if (farActive) {

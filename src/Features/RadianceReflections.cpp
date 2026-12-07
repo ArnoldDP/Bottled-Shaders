@@ -354,7 +354,7 @@ void RadianceReflections::Draw()
 	// RC's resolved GI lights rough surfaces: stable, because RC's screen cascades and temporal resolve
 	// carry it, where the world probes alone drift as their surface cache ages out of view.
 	ID3D11ShaderResourceView* rcLight = settings.WorldProbes && rc.loaded ? rc.GetCompositeSRV() : nullptr;
-	cb.ProbeFlags = (probes.interiorValidity ? 1u : 0u) | (probes.farLayer && probes.farSky > 0.0f ? 2u : 0u) | (rcLight ? 4u : 0u);
+	cb.ProbeFlags = (probes.interiorInfo ? 1u : 0u) | (probes.farLayer && probes.farSky > 0.0f ? 2u : 0u) | (rcLight ? 4u : 0u);
 	std::copy(std::begin(probes.farDims), std::end(probes.farDims), cb.FarDims);
 	cb.FarSky = probes.farSky;
 	cb.InteriorStrength = probes.interiorStrength;
@@ -413,7 +413,7 @@ void RadianceReflections::Draw()
 			depth->srv.get(), texNormalRough->srv.get(), texRadiance->srv.get(), texMoments->srv.get(),
 			probes.interiorFaces[0], probes.interiorFaces[1], probes.interiorFaces[2],
 			probes.interiorFaces[3], probes.interiorFaces[4], probes.interiorFaces[5],
-			probes.interiorValidity, probes.farLayer, rcLight
+			probes.interiorInfo, probes.farLayer, rcLight
 		};
 		ID3D11UnorderedAccessView* uavs[] = { texReflection->uav.get(), texHitDist->uav.get() };
 		context->CSSetShaderResources(0, 13, srvs);

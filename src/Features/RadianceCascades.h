@@ -53,8 +53,8 @@ struct RadianceCascades : public Feature
 	/// World probe layers lit this frame; a layer that did not run has null views.
 	struct ProbeSources
 	{
-		ID3D11ShaderResourceView* interiorFaces[6] = {};  ///< World cache clipmap faces +X -X +Y -Y +Z -Z, toroidal, rgb radiance and a hit share.
-		ID3D11ShaderResourceView* interiorValidity = nullptr;
+		ID3D11ShaderResourceView* interiorFaces[6] = {};  ///< World cache clipmap faces +X -X +Y -Y +Z -Z, toroidal, rgb radiance times validity.
+		ID3D11ShaderResourceView* interiorInfo = nullptr;  ///< Per probe: face reaches, validity and relocation (PackProbeState).
 		float interiorStrength = 1.0f;
 		ID3D11ShaderResourceView* farLayer = nullptr;  ///< Exterior far layer, six faces stacked along z.
 		uint farDims[3] = { 0, 0, 0 };
