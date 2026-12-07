@@ -6,8 +6,8 @@
 // the next ring out when none of the four is).
 // A probe's directions are stored in Morton order, so those four are one filtered read.
 // The top cascade has no parent: the share its rays leave open is merged down, and cascade 0 fills it
-// from the world cache's probes (surfaces the camera has seen, indoors and out), and outdoors the share
-// they found nothing for from off-screen light the top probes store per world direction.
+// indoors from the interior layer's probes (surfaces the camera has seen), outdoors from off-screen
+// light the top probes store per world direction.
 // Outdoors the top probes store only the terrain they reach; directions that reach none take the far
 // layer at cascade 0's own probe, so the far layer is read at every pixel rather than at the sparse,
 // screen-anchored top probes.
@@ -27,15 +27,14 @@ Texture2D<float4> Parent : register(t2);  // merged output of cascade CascadeInd
 Texture2D<float2> DepthSlope : register(t3);
 Texture2D<float4> ParentMoment : register(t4);
 
-// World cache probe clipmap, one texture per ambient-cube face times validity (InteriorPublishCS),
-// toroidal: rgb radiance, a the share of the face's rays that reached a cached surface.
-Texture3D<float4> InteriorPX : register(t5);
-Texture3D<float4> InteriorNX : register(t6);
-Texture3D<float4> InteriorPY : register(t7);
-Texture3D<float4> InteriorNY : register(t8);
-Texture3D<float4> InteriorPZ : register(t9);
-Texture3D<float4> InteriorNZ : register(t10);
-Texture3D<float> InteriorValidity : register(t11);
+// Interior probe clipmap, one texture per ambient-cube face times validity (InteriorPublishCS), toroidal.
+Texture3D<float3> InteriorPX : register(t5);
+Texture3D<float3> InteriorNX : register(t6);
+Texture3D<float3> InteriorPY : register(t7);
+Texture3D<float3> InteriorNY : register(t8);
+Texture3D<float3> InteriorPZ : register(t9);
+Texture3D<float3> InteriorNZ : register(t10);
+Texture3D<uint4> InteriorInfo : register(t11);  // per probe: six face reaches as halves (xyz), validity and relocation (w, PackProbeState)
 SamplerState samplerLinearWrap : register(s2);
 Texture2D<float4> ParentEnv : register(t12);
 Texture3D<float3> FarRadiance : register(t14);  // exterior far layer, six ambient-cube faces stacked along z (FarUpdateCS)
@@ -85,26 +84,66 @@ float Elevation(float3 offset, float3 N, float minLength2)
 	return length2 > minLength2 ? 1.0 - dot(offset * rsqrt(length2), N) : 1.0;
 }
 
-// World cache probe radiance arriving along direction at view-space position P (rgb), and the share
-// of that direction the probes found surfaces for (a); the rest reached nothing they know of. Read half
-// a probe spacing in front of the surface so walls do not pull in probes on their far side; faded out
-// near the clipmap's edge.
-float4 InteriorRadiance(float3 P, float3 N, float3 direction)
+float3 InteriorFace(int3 t, float3 dWS)
+{
+	const float3 w = dWS * dWS;
+	const int4 at = int4(t, 0);
+	float3 L = w.x * (dWS.x >= 0 ? InteriorPX.Load(at) : InteriorNX.Load(at));
+	L += w.y * (dWS.y >= 0 ? InteriorPY.Load(at) : InteriorNY.Load(at));
+	L += w.z * (dWS.z >= 0 ? InteriorPZ.Load(at) : InteriorNZ.Load(at));
+	return L;
+}
+
+static const float kHiddenProbeWeight = 0.05;  // floor on a hidden probe's share, so a point no probe sees still gets light
+
+// Interior probe radiance arriving along direction at view-space position P.
+// Trilinear over the eight probes round a point half a probe spacing in front of the surface, less each
+// probe the further it sits behind the surface's plane: those see the surface, or what lies past it,
+// from behind. Faded out near the clipmap's edge.
+// Probes are tested at their relocated positions and mostly dropped when the point lies outside their reach box.
+float3 InteriorRadiance(float3 P, float3 N, float3 direction)
 {
 	const float3 nWS = normalize(FrameBuffer::ViewToWorld(N, false));
 	const float3 dWS = normalize(FrameBuffer::ViewToWorld(direction, false));
-	const float3 offsetWS = FrameBuffer::ViewToWorld(P) + nWS * kProbeSpacing * 0.5;
+	const float3 surfaceWS = FrameBuffer::ViewToWorld(P);
+	const float3 offsetWS = surfaceWS + nWS * kProbeSpacing * 0.5;
 	const float fade = InteriorClipmapFade(offsetWS);
-	if (fade <= 0)
-		return 0;
 
-	const float3 uvw = (offsetWS + FrameBuffer::CameraPosAdjust.xyz) / (kProbeSpacing * kProbeDim);
-	const float3 w = dWS * dWS;
-	float4 L = w.x * (dWS.x >= 0 ? InteriorPX.SampleLevel(samplerLinearWrap, uvw, 0) : InteriorNX.SampleLevel(samplerLinearWrap, uvw, 0));
-	L += w.y * (dWS.y >= 0 ? InteriorPY.SampleLevel(samplerLinearWrap, uvw, 0) : InteriorNY.SampleLevel(samplerLinearWrap, uvw, 0));
-	L += w.z * (dWS.z >= 0 ? InteriorPZ.SampleLevel(samplerLinearWrap, uvw, 0) : InteriorNZ.SampleLevel(samplerLinearWrap, uvw, 0));
-	L *= fade / max(InteriorValidity.SampleLevel(samplerLinearWrap, uvw, 0), 0.125);
-	return float4(L.rgb * InteriorStrength, saturate(L.a));
+	const float3 surfaceAbs = surfaceWS + FrameBuffer::CameraPosAdjust.xyz;
+	const float3 offsetAbs = offsetWS + FrameBuffer::CameraPosAdjust.xyz;
+	const float3 grid = offsetAbs / kProbeSpacing - 0.5;
+	const int3 base = (int3)floor(grid);
+	const float3 f = grid - base;
+	float3 sum = 0;
+	float validSum = 0;
+	float weightSum = 0;
+	[branch] if (fade > 0)
+	{
+		[unroll] for (uint corner = 0; corner < 8; ++corner)
+		{
+			const int3 o = int3(corner & 1, (corner >> 1) & 1, corner >> 2);
+			const int3 wi = base + o;
+			const int3 t = wi & (int)(kProbeDim - 1);
+			const uint4 info = InteriorInfo.Load(int4(t, 0));
+			float valid;
+			float3 relocation;
+			UnpackProbeState(info.w, valid, relocation);
+			const float3 probeAbs = (wi + 0.5) * kProbeSpacing + relocation;
+			const float3 tri = lerp(1.0 - f, f, (float3)o);
+			const float side = saturate(dot(probeAbs - surfaceAbs, nWS) / (0.5 * kProbeSpacing) + 0.5);
+			const float w = tri.x * tri.y * tri.z * side * side;
+			const float3 v = offsetAbs - probeAbs;
+			const float3 reach = f16tof32(v >= 0 ? info.xyz & 0xFFFF : info.xyz >> 16);
+			const float3 inside = saturate(1.0 - (abs(v) - reach) / (0.5 * kProbeSpacing));
+			const float visible = max(inside.x * inside.y * inside.z, kHiddenProbeWeight);
+			const float wv = w * visible * visible;
+			sum += wv * InteriorFace(t, dWS);
+			validSum += wv * valid;
+			weightSum += wv;
+		}
+	}
+	const float norm = weightSum > 1e-6 ? fade / max(validSum, 0.125 * weightSum) : 0.0;
+	return sum * norm * InteriorStrength;
 }
 
 // Skylighting's sun visibility at a camera-relative world position; 1 outside its volume or unbound.
@@ -169,22 +208,6 @@ float3 OffscreenRadiance(float3 P, float3 N, float3 direction, float coneAngle)
 	float3 L = terrain.rgb;
 	[branch] if (FarEnabled && terrain.a > 0)
 		L += terrain.a * FarLight(P, N, direction);
-	return L;
-}
-
-// Off-screen light the world cache knows along direction (the interior layer, and outdoors the same
-// cache of surfaces the camera has seen); missing is the share it found no surface for, which outdoors
-// the terrain and the far layer fill.
-float3 CachedLight(float3 P, float3 N, float3 direction, out float missing)
-{
-	missing = 1.0;
-	float3 L = 0;
-	[branch] if (InteriorEnabled)
-	{
-		const float4 cached = InteriorRadiance(P, N, direction);
-		L = cached.rgb;
-		missing = 1.0 - cached.a;
-	}
 	return L;
 }
 
@@ -506,10 +529,10 @@ float4 TopEnvironment(float3 P, float3 N, float3 rayStep, uint mask)
 			{
 				const float meanCosine = openCosine / openShare;
 				const float3 direction = meanCosine * N + sqrt(saturate(1.0 - meanCosine * meanCosine)) * SliceTangent(P, N, rayStep);
-				float missing = 1.0;
-				float3 L = CachedLight(P, N, direction, missing);
-				[branch] if (outdoorOffscreen && missing > 1e-3)
-					L += missing * OffscreenRadiance(P, N, direction, max(Math::TAU / dirCount, openShare * Math::HALF_PI));
+				float3 L;
+				[branch] if (InteriorEnabled)
+					L = InteriorRadiance(P, N, direction);
+				else L = OffscreenRadiance(P, N, direction, max(Math::TAU / dirCount, openShare * Math::HALF_PI));
 				merged += openCosine * L;
 				moment += float4(direction, 1.0) * (dot(L, kLuminance) * openShare);
 			}
@@ -528,15 +551,15 @@ float4 TopEnvironment(float3 P, float3 N, float3 rayStep, uint mask)
 	{
 		const float meanCosine = 0.5 * (1.0 + sqrt(saturate(1.0 - 2.0 * share)));
 		const float3 direction = meanCosine * N + sqrt(1.0 - meanCosine * meanCosine) * SliceTangent(P, N, rayStep);
-		float missing = 1.0;
-		float3 L = CachedLight(P, N, direction, missing);
-		[branch] if (outdoorOffscreen && missing > 1e-3)
+		float3 L = 0;
+		[branch] if (InteriorEnabled)
+			L = InteriorRadiance(P, N, direction);
+		else if (outdoorOffscreen)
 		{
 			const float4 field = OffscreenFieldAt(probePos, P, N, viewZ, direction);
-			float3 outdoor = field.rgb;
+			L = field.rgb;
 			[branch] if (FarEnabled && field.a > 1e-3)
-				outdoor += field.a * FarLight(P, N, direction);
-			L += missing * outdoor;
+				L += field.a * FarLight(P, N, direction);
 		}
 		merged += share * L;
 		moment += float4(direction, 1.0) * (dot(L, kLuminance) * 2.0 * share);

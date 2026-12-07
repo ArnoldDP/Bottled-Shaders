@@ -43,7 +43,6 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	ExteriorAmbient,
 	MultiBounce,
 	InteriorLayer,
-	OutdoorCache,
 	InteriorStrength,
 	InteriorBlend,
 	InteriorScreenReach,
@@ -347,9 +346,6 @@ void RadianceCascades::DrawSettings()
 	ImGui::Checkbox(T(TKEY("interior_enabled"), "Interior Layer"), &settings.InteriorLayer);
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("interior_enabled_tooltip"), "Indoors, remembers surfaces seen on screen and lights the scene from them after they leave view, through probes around the camera."));
-	ImGui::Checkbox(T(TKEY("outdoor_cache"), "Outdoor World Cache"), &settings.OutdoorCache);
-	if (auto _tt = Util::HoverTooltipWrapper())
-		ImGui::Text("%s", T(TKEY("outdoor_cache_tooltip"), "Outdoors, remembers surfaces seen on screen within about 1000 units of the camera, so a cliff or arch that leaves view keeps shading what is under it instead of letting sky and far light in. Light it has not seen still comes from the Far Layer and the terrain."));
 	ImGui::SliderFloat(T(TKEY("interior_strength"), "Interior Strength"), &settings.InteriorStrength, 0.0f, 10.0f, "%.2f");
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("interior_strength_tooltip"), "Brightness of light arriving from off screen indoors."));
@@ -518,7 +514,7 @@ void RadianceCascades::SetupInteriorResources()
 		uint words[12];
 		uint tag;
 		float valid;
-		uint pad[2];
+		uint offset[2];
 	};
 	static_assert(sizeof(Probe) == 64);
 
@@ -541,7 +537,7 @@ void RadianceCascades::SetupInteriorResources()
 		.Height = kInteriorProbeDim,
 		.Depth = kInteriorProbeDim,
 		.MipLevels = 1,
-		.Format = DXGI_FORMAT_R16G16B16A16_FLOAT,  // rgb radiance, a share of the face's rays that hit a surface
+		.Format = DXGI_FORMAT_R11G11B10_FLOAT,
 		.Usage = D3D11_USAGE_DEFAULT,
 		.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
 	};
@@ -564,10 +560,10 @@ void RadianceCascades::SetupInteriorResources()
 		interiorFaces[f]->CreateSRV(srvDesc);
 		interiorFaces[f]->CreateUAV(uavDesc);
 	}
-	desc.Format = srvDesc.Format = uavDesc.Format = DXGI_FORMAT_R8_UNORM;
-	interiorValidity = eastl::make_unique<Texture3D>(desc, "RadianceCascades::InteriorValidity");
-	interiorValidity->CreateSRV(srvDesc);
-	interiorValidity->CreateUAV(uavDesc);
+	desc.Format = srvDesc.Format = uavDesc.Format = DXGI_FORMAT_R32G32B32A32_UINT;
+	interiorInfo = eastl::make_unique<Texture3D>(desc, "RadianceCascades::InteriorProbeInfo");
+	interiorInfo->CreateSRV(srvDesc);
+	interiorInfo->CreateUAV(uavDesc);
 	interiorNeedsReset = true;
 }
 
@@ -734,8 +730,8 @@ bool RadianceCascades::DrawTracedAO(PassCB& cb)
 
 bool RadianceCascades::InteriorLayerActive() const
 {
-	return (Util::IsInterior() ? settings.InteriorLayer : settings.OutdoorCache) && interiorAgeCS && interiorInjectCS &&
-	       interiorProbeCS && interiorPublishCS && interiorKeys;
+	return settings.InteriorLayer && Util::IsInterior() && interiorAgeCS && interiorInjectCS && interiorProbeCS &&
+	       interiorPublishCS && interiorKeys;
 }
 
 void RadianceCascades::DrawInterior(PassCB& cb)
@@ -803,7 +799,7 @@ void RadianceCascades::DrawInterior(PassCB& cb)
 		ID3D11UnorderedAccessView* uavs[7];
 		for (int f = 0; f < 6; ++f)
 			uavs[f] = interiorFaces[f]->uav.get();
-		uavs[6] = interiorValidity->uav.get();
+		uavs[6] = interiorInfo->uav.get();
 		context->CSSetShaderResources(0, 1, srvs);
 		context->CSSetUnorderedAccessViews(0, 7, uavs, nullptr);
 		context->CSSetShader(interiorPublishCS.get(), nullptr, 0);
@@ -1072,17 +1068,14 @@ void RadianceCascades::Draw()
 		albedoMapValid = false;
 	const bool interiorActive = InteriorLayerActive();
 	cb.InteriorEnabled = interiorActive ? 1u : 0u;
-	// Interior Strength, Screen Reach and Ambient Bounce are interior settings; outdoors the cache
-	// lights at full strength and the screen trace keeps its whole reach.
-	const bool indoors = Util::IsInterior();
-	cb.InteriorStrength = indoors ? settings.InteriorStrength : 1.0f;
+	cb.InteriorStrength = settings.InteriorStrength;
 	cb.InteriorBlend = settings.InteriorBlend;
-	cb.InteriorReach = interiorActive && indoors ? settings.InteriorScreenReach : 0.0f;
+	cb.InteriorReach = interiorActive ? settings.InteriorScreenReach : 0.0f;
 	const bool replaceAmbient = settings.ReplaceAmbient && LightsScene();
 	if (replaceAmbient)
 		cb.AmbientBounce = Util::IsInterior() ? settings.InteriorAmbient : settings.ExteriorAmbient;
 	else
-		cb.AmbientBounce = interiorActive && indoors ? settings.InteriorAmbientBounce : 1.0f;
+		cb.AmbientBounce = interiorActive ? settings.InteriorAmbientBounce : 1.0f;
 	cb.MultiBounce = hasHistory ? settings.MultiBounce / std::max(settings.Strength, 1.0f) : 0.0f;
 	if (!interiorActive)
 		interiorNeedsReset = true;
@@ -1264,7 +1257,7 @@ void RadianceCascades::Draw()
 			if (interiorActive && (top || c == 0)) {
 				for (int f = 0; f < 6; ++f)
 					srvs[5 + f] = interiorFaces[f]->srv.get();
-				srvs[11] = interiorValidity->srv.get();
+				srvs[11] = interiorInfo->srv.get();
 			}
 			if (ambientActive && !top)
 				srvs[12] = texCascadeEnv[write ^ 1]->srv.get();
