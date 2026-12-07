@@ -9,9 +9,14 @@
 // Values are the trace's premultiplied output (rgb traced radiance x confidence, a cubemap
 // weight), which blend linearly. History is reprojected with the engine's motion vectors (the
 // surface's motion), dropped where depth changed (disocclusion), and clamped to the mean +-
-// kClampSigma standard deviations of the current 3x3 neighbourhood: tight enough that a stale
-// value cannot linger, loose enough that the noise itself is not clamped back in.
+// kClampSigma standard deviations of the current 3x3 neighbourhood, widened by how much the pixel
+// itself has varied over time: tight enough that a stale value cannot linger, loose enough that the
+// noise itself is not clamped back in. The temporal term matters where the signal is smooth in space
+// but changes from frame to frame, such as the world probes refreshing under a rough surface: the
+// spatial spread there is near zero, so a spatial clamp alone would pin history to the current frame
+// and pass every refresh straight through. Mirrors the clamp in RadianceCascades/ResolveCS.hlsl.
 
+#include "Common/Color.hlsli"
 #include "RadianceReflections/Common.hlsli"
 
 Texture2D<float4> Current : register(t0);
@@ -21,8 +26,10 @@ Texture2D<float> Depth : register(t3);
 Texture2D<float> PrevDepth : register(t4);
 Texture2D<float> HitDist : register(t5);
 Texture2D<float4> NormalRough : register(t6);
+Texture2D<float2> PrevTemporalSigma : register(t7);  // luminance, cubemap weight
 
 RWTexture2D<float4> OutHistory : register(u0);
+RWTexture2D<float2> OutTemporalSigma : register(u1);
 
 static const float kClampSigma = 1.25;
 
@@ -62,6 +69,16 @@ static const float kClampSigma = 1.25;
 		if (all(virtualUV > 0) && all(virtualUV < 1))
 			historyUV = lerp(prevUV, virtualUV, mirror);
 	}
-	const float4 history = clamp(History.SampleLevel(samplerLinearClamp, WorkToTexUV(historyUV), 0), m1 - kClampSigma * sigma, m1 + kClampSigma * sigma);
-	OutHistory[dtid.xy] = lerp(current, history, weight);
+	// The spread over time follows the history's reprojection, and starts over where history does.
+	const float2 temporalSigma = weight > 0 ? PrevTemporalSigma.SampleLevel(samplerLinearClamp, WorkToTexUV(historyUV), 0) : 0;
+	const float3 rgbSigma = temporalSigma.x * m1.rgb / max(Color::RGBToLuminance(m1.rgb), 1e-6);
+	const float4 clampSigma = sqrt(sigma * sigma + float4(rgbSigma * rgbSigma, temporalSigma.y * temporalSigma.y));
+	const float4 history = clamp(History.SampleLevel(samplerLinearClamp, WorkToTexUV(historyUV), 0), m1 - kClampSigma * clampSigma, m1 + kClampSigma * clampSigma);
+	const float4 result = lerp(current, history, weight);
+	OutHistory[dtid.xy] = result;
+
+	// Exponential moving variance of how far each frame lands from the accumulated value.
+	const float alpha = 1 - weight;
+	const float2 delta = float2(Color::RGBToLuminance(current.rgb) - Color::RGBToLuminance(history.rgb), current.a - history.a);
+	OutTemporalSigma[dtid.xy] = sqrt(weight * (temporalSigma * temporalSigma + alpha * delta * delta));
 }

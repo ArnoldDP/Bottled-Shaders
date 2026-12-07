@@ -170,6 +170,8 @@ void RadianceReflections::SetupResources()
 	texDepth[1] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R32_FLOAT, 1, "RadianceReflections::DepthB");
 	texHistory[0] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::HistoryA");
 	texHistory[1] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::HistoryB");
+	texTemporalSigma[0] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16_FLOAT, 1, "RadianceReflections::TemporalSigmaA");
+	texTemporalSigma[1] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16_FLOAT, 1, "RadianceReflections::TemporalSigmaB");
 	texFiltered[0] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::FilteredA");
 	texFiltered[1] = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::FilteredB");
 	texNormalRough = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::NormalRough");
@@ -349,7 +351,10 @@ void RadianceReflections::Draw()
 	const auto& rc = globals::features::radianceCascades;
 	const RadianceCascades::ProbeSources noProbes{};
 	const auto& probes = settings.WorldProbes && rc.loaded ? rc.GetProbeSources() : noProbes;
-	cb.ProbeFlags = (probes.interiorValidity ? 1u : 0u) | (probes.farLayer && probes.farSky > 0.0f ? 2u : 0u);
+	// RC's resolved GI lights rough surfaces: stable, because RC's screen cascades and temporal resolve
+	// carry it, where the world probes alone drift as their surface cache ages out of view.
+	ID3D11ShaderResourceView* rcLight = settings.WorldProbes && rc.loaded ? rc.GetCompositeSRV() : nullptr;
+	cb.ProbeFlags = (probes.interiorValidity ? 1u : 0u) | (probes.farLayer && probes.farSky > 0.0f ? 2u : 0u) | (rcLight ? 4u : 0u);
 	std::copy(std::begin(probes.farDims), std::end(probes.farDims), cb.FarDims);
 	cb.FarSky = probes.farSky;
 	cb.InteriorStrength = probes.interiorStrength;
@@ -365,10 +370,10 @@ void RadianceReflections::Draw()
 	context->CSSetConstantBuffers(5, 1, &sharedData);
 	context->CSSetSamplers(0, 3, samplers);
 
-	ID3D11ShaderResourceView* nullSRVs[12] = {};
+	ID3D11ShaderResourceView* nullSRVs[13] = {};
 	ID3D11UnorderedAccessView* nullUAVs[4] = {};
 	auto unbind = [&]() {
-		context->CSSetShaderResources(0, 12, nullSRVs);
+		context->CSSetShaderResources(0, 13, nullSRVs);
 		context->CSSetUnorderedAccessViews(0, 4, nullUAVs, nullptr);
 	};
 
@@ -408,10 +413,10 @@ void RadianceReflections::Draw()
 			depth->srv.get(), texNormalRough->srv.get(), texRadiance->srv.get(), texMoments->srv.get(),
 			probes.interiorFaces[0], probes.interiorFaces[1], probes.interiorFaces[2],
 			probes.interiorFaces[3], probes.interiorFaces[4], probes.interiorFaces[5],
-			probes.interiorValidity, probes.farLayer
+			probes.interiorValidity, probes.farLayer, rcLight
 		};
 		ID3D11UnorderedAccessView* uavs[] = { texReflection->uav.get(), texHitDist->uav.get() };
-		context->CSSetShaderResources(0, 12, srvs);
+		context->CSSetShaderResources(0, 13, srvs);
 		context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
 		context->CSSetShader(traceCS.get(), nullptr, 0);
 		context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
@@ -426,11 +431,11 @@ void RadianceReflections::Draw()
 		auto* history = texHistory[current].get();
 		ID3D11ShaderResourceView* srvs[] = {
 			texReflection->srv.get(), texHistory[current ^ 1]->srv.get(), rts[RE::RENDER_TARGETS::kMOTION_VECTOR].SRV, depth->srv.get(), prevDepth->srv.get(),
-			texHitDist->srv.get(), texNormalRough->srv.get()
+			texHitDist->srv.get(), texNormalRough->srv.get(), texTemporalSigma[current ^ 1]->srv.get()
 		};
-		ID3D11UnorderedAccessView* uavs[] = { history->uav.get() };
-		context->CSSetShaderResources(0, 7, srvs);
-		context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+		ID3D11UnorderedAccessView* uavs[] = { history->uav.get(), texTemporalSigma[current]->uav.get() };
+		context->CSSetShaderResources(0, 8, srvs);
+		context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
 		context->CSSetShader(temporalCS.get(), nullptr, 0);
 		context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
 		unbind();

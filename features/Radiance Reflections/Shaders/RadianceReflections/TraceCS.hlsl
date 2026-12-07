@@ -2,7 +2,7 @@
 // sampled stochastically: the hit is shaded from a radiance mip matched to the reflection cone's
 // footprint, so the result has no noise to denoise and stays stable from frame to frame.
 // Output, premultiplied so the upsample filters it linearly: rgb = traced radiance x confidence,
-// plus the world probes (Probes.hlsli) over the rest; a = weight left for the composite's cubemap,
+// plus the world probes (Probes.hlsli, read where the ray stays open in their grid) over the rest; a = weight left for the composite's cubemap,
 // (1 - confidence) x occlusion x the share the probes leave. A ray that runs into
 // the back of a surface lowers the occlusion term, so the cubemap does not shine through walls
 // and from under furniture. The composite computes cubemap x a + rgb.
@@ -45,12 +45,23 @@ float SceneZ(float2 uv)
 	const float3 P = UVToViewPosition(uv, viewZ);
 	const float3 N = nr.xyz;
 	const float3 R = reflect(normalize(P), N);
+	// The probes are read along the GGX lobe's dominant direction, which leans from the mirror
+	// direction toward the normal as roughness grows (Lagarde & de Rousiers, Moving Frostbite to PBR).
+	// Along the bare mirror direction a rough surface's probe light swings with the viewing angle, so
+	// an object darkens and brightens as it crosses the screen.
+	const float lobeAlpha = roughness * roughness;
+	const float3 probeDir = normalize(lerp(N, R, (1 - lobeAlpha) * (sqrt(1 - lobeAlpha) + lobeAlpha)));
 
-	// Surfaces too rough to trace take the world probes, and the cubemap what they do not cover;
-	// skipping the trace for them is what keeps matte scenes cheap.
+	// Surfaces too rough to trace take the world probes, or RC's resolved GI (Probes.hlsli), and the
+	// cubemap what they leave; skipping the trace for them is what keeps matte scenes cheap.
 	if (roughness >= RoughnessCutoff) {
-		const float4 probe = ProbeReflection(P, N, R);
-		OutReflection[dtid.xy] = float4(probe.rgb * Strength, 1 - probe.a);
+		const float4 probe = ProbeReflection(P, N, probeDir, false);
+		float4 result = float4(probe.rgb, 1 - probe.a);
+		// Past the cutoff the light hands over to RC's resolved GI, the directional probes fading out
+		// over the next quarter of the roughness range so the handover does not show as a line.
+		[branch] if (ProbeFlags & kProbeRcLight)
+			result = lerp(result, RcRoughReflection(uv), saturate((roughness - RoughnessCutoff) * 4.0));
+		OutReflection[dtid.xy] = float4(result.rgb * Strength, result.a);
 		OutHitDist[dtid.xy] = 0;
 		return;
 	}
@@ -108,7 +119,8 @@ float SceneZ(float2 uv)
 		prevT = t;
 	}
 
-	const float4 probe = ProbeReflection(P, N, R);
+	// Marched: whatever the screen ray could not show is read from probes near where it would land.
+	const float4 probe = ProbeReflection(P, N, probeDir, true);
 	if (hitT < 0) {
 		OutReflection[dtid.xy] = float4(probe.rgb * Strength, 1 - probe.a);
 		OutHitDist[dtid.xy] = 0;

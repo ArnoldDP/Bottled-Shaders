@@ -111,6 +111,7 @@ private:
 	eastl::unique_ptr<Texture2D> texReflection = nullptr;   ///< Half res traced reflection (premultiplied) and cubemap weight, this frame.
 	eastl::unique_ptr<Texture2D> texHistory[2] = { nullptr, nullptr };   ///< Half res temporal accumulation; this frame and last.
 	eastl::unique_ptr<Texture2D> texFiltered[2] = { nullptr, nullptr };  ///< Ping-pong targets of the spatial passes.
+	eastl::unique_ptr<Texture2D> texTemporalSigma[2] = { nullptr, nullptr };  ///< Half res spread of the history over time (luminance, cubemap weight); this frame and last.
 	int current = 0;  ///< Which of the history pairs is written this frame.
 	bool hasHistory = false;
 	eastl::unique_ptr<Texture2D> texHitDist = nullptr;   ///< Half res ray length to the hit, this frame.
