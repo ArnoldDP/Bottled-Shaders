@@ -106,7 +106,6 @@ struct RadianceCascades : public Feature
 		bool FarLayer = true;                ///< Outdoor far layer on Skylighting's grid; needs Skylighting.
 		float FarBounce = 0.2f;              ///< Albedo assumed for the surfaces the far layer bounces sunlight from.
 		bool InteriorLayer = true;           ///< Interior layer: world-space surface cache and probe clipmap.
-		bool OutdoorCache = true;            ///< Runs the same world cache outdoors; the far layer and terrain fill what it has not seen.
 		float InteriorStrength = 1.0f;       ///< Multiplier on interior-layer light.
 		float InteriorBlend = 0.2f;          ///< Share of a probe replaced per update; lower is steadier, higher reacts faster.
 		float InteriorScreenReach = 256.0f;  ///< Indoors, distance in game units past which screen rays leave light to the probes; 0 = whole screen.
@@ -214,7 +213,7 @@ private:
 	bool TerrainTraceActive() const;
 	/// Creates the interior layer's cache buffers, probe records and face textures.
 	void SetupInteriorResources();
-	/// Whether the world cache (the interior layer) runs this frame: Interior Layer indoors or Outdoor World Cache outdoors, shaders compiled.
+	/// Whether the interior layer runs this frame: indoors, enabled, shaders compiled.
 	bool InteriorLayerActive() const;
 	/// Ages, fills and gathers the interior layer; call after the prep pass and before the cascades.
 	void DrawInterior(PassCB& cb);

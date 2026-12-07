@@ -48,7 +48,7 @@ cbuffer RCPerPass : register(b1)
 	float AmbientAmount;  // share of the ambient's occlusion taken from the traced environment
 
 	int3 InteriorBase;       // world index of the clipmap's lowest probe this frame
-	uint InteriorEnabled;    // 1 when the world cache (interior layer, or Outdoor World Cache outdoors) ran this frame
+	uint InteriorEnabled;    // 1 when the interior layer ran this frame
 	float InteriorStrength;  // multiplier on interior-layer light
 	float InteriorBlend;     // share of a probe replaced by each of its updates
 	uint InteriorReset;      // 1 on the frame the interior caches start over (new cell, first use)

@@ -1,4 +1,4 @@
-// World cache shared definitions (the interior layer, also run outdoors): a sparse world-space surface
+// Interior layer shared definitions: a sparse world-space surface
 // cache kept in hash tables (one per cell size, six orientation bins per cell), and a camera-following
 // clipmap of probes that trace it. Mirrors the constants in RadianceCascades.h (kInterior*).
 
@@ -31,10 +31,10 @@ struct CacheBin
 	uint state;     // bits 0-15 frames since last seen, 16-23 slabs seen this generation, 24-31 slabs of the last one
 };
 
-// Six faces of three channels as halves, each face's hit fraction, and the world index the record belongs to.
+// Six faces of three channels as halves, and the world index the record belongs to.
 struct ProbeRecord
 {
-	uint4 a, b, c;  // faces +X -X +Y -Y +Z -Z: rgb halves 0-17, then the six hit fractions 18-23, two per uint
+	uint4 a, b, c;  // faces +X -X +Y -Y +Z -Z, rgb halves packed two per uint (18 of 24 halves used)
 	uint tag;       // packed world index + 1; 0 = never written
 	float valid;    // 0 when the probe sits behind surfaces
 	uint2 _pad;
@@ -123,12 +123,6 @@ float RecordHalf(ProbeRecord r, uint h)
 float3 RecordFace(ProbeRecord r, uint f)
 {
 	return float3(RecordHalf(r, f * 3), RecordHalf(r, f * 3 + 1), RecordHalf(r, f * 3 + 2));
-}
-
-// Share of face f's rays that reached a cached surface; the rest found nothing within reach.
-float RecordHits(ProbeRecord r, uint f)
-{
-	return RecordHalf(r, 18 + f);
 }
 
 #endif

@@ -43,7 +43,6 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	ExteriorAmbient,
 	MultiBounce,
 	InteriorLayer,
-	OutdoorCache,
 	InteriorStrength,
 	InteriorBlend,
 	InteriorScreenReach,
@@ -347,9 +346,6 @@ void RadianceCascades::DrawSettings()
 	ImGui::Checkbox(T(TKEY("interior_enabled"), "Interior Layer"), &settings.InteriorLayer);
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("interior_enabled_tooltip"), "Indoors, remembers surfaces seen on screen and lights the scene from them after they leave view, through probes around the camera."));
-	ImGui::Checkbox(T(TKEY("outdoor_cache"), "Outdoor World Cache"), &settings.OutdoorCache);
-	if (auto _tt = Util::HoverTooltipWrapper())
-		ImGui::Text("%s", T(TKEY("outdoor_cache_tooltip"), "Outdoors, remembers surfaces seen on screen within about 1000 units of the camera, so a cliff or arch that leaves view keeps shading what is under it instead of letting sky and far light in. Light it has not seen still comes from the Far Layer and the terrain."));
 	ImGui::SliderFloat(T(TKEY("interior_strength"), "Interior Strength"), &settings.InteriorStrength, 0.0f, 10.0f, "%.2f");
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("interior_strength_tooltip"), "Brightness of light arriving from off screen indoors."));
@@ -541,7 +537,7 @@ void RadianceCascades::SetupInteriorResources()
 		.Height = kInteriorProbeDim,
 		.Depth = kInteriorProbeDim,
 		.MipLevels = 1,
-		.Format = DXGI_FORMAT_R16G16B16A16_FLOAT,  // rgb radiance, a share of the face's rays that hit a surface
+		.Format = DXGI_FORMAT_R11G11B10_FLOAT,
 		.Usage = D3D11_USAGE_DEFAULT,
 		.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
 	};
@@ -734,8 +730,8 @@ bool RadianceCascades::DrawTracedAO(PassCB& cb)
 
 bool RadianceCascades::InteriorLayerActive() const
 {
-	return (Util::IsInterior() ? settings.InteriorLayer : settings.OutdoorCache) && interiorAgeCS && interiorInjectCS &&
-	       interiorProbeCS && interiorPublishCS && interiorKeys;
+	return settings.InteriorLayer && Util::IsInterior() && interiorAgeCS && interiorInjectCS && interiorProbeCS &&
+	       interiorPublishCS && interiorKeys;
 }
 
 void RadianceCascades::DrawInterior(PassCB& cb)
@@ -1071,17 +1067,14 @@ void RadianceCascades::Draw()
 		albedoMapValid = false;
 	const bool interiorActive = InteriorLayerActive();
 	cb.InteriorEnabled = interiorActive ? 1u : 0u;
-	// Interior Strength, Screen Reach and Ambient Bounce are interior settings; outdoors the cache
-	// lights at full strength and the screen trace keeps its whole reach.
-	const bool indoors = Util::IsInterior();
-	cb.InteriorStrength = indoors ? settings.InteriorStrength : 1.0f;
+	cb.InteriorStrength = settings.InteriorStrength;
 	cb.InteriorBlend = settings.InteriorBlend;
-	cb.InteriorReach = interiorActive && indoors ? settings.InteriorScreenReach : 0.0f;
+	cb.InteriorReach = interiorActive ? settings.InteriorScreenReach : 0.0f;
 	const bool replaceAmbient = settings.ReplaceAmbient && LightsScene();
 	if (replaceAmbient)
 		cb.AmbientBounce = Util::IsInterior() ? settings.InteriorAmbient : settings.ExteriorAmbient;
 	else
-		cb.AmbientBounce = interiorActive && indoors ? settings.InteriorAmbientBounce : 1.0f;
+		cb.AmbientBounce = interiorActive ? settings.InteriorAmbientBounce : 1.0f;
 	cb.MultiBounce = hasHistory ? settings.MultiBounce / std::max(settings.Strength, 1.0f) : 0.0f;
 	if (!interiorActive)
 		interiorNeedsReset = true;

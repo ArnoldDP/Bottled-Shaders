@@ -5,8 +5,7 @@
 // cache level whose cells match the width of the ray's cone there. A ray that reaches a surface from
 // behind returns nothing and counts against the probe's validity.
 // A probe whose texel now belongs to a different world position (the clipmap scrolled) starts over
-// instead of blending. Each face also keeps the share of its rays that reached a surface: outdoors the
-// cascades fill the rest from the far layer and the terrain.
+// instead of blending.
 
 #include "RadianceCascades/Common.hlsli"
 #include "RadianceCascades/Interior.hlsli"
@@ -183,7 +182,7 @@ uint Trace(float3 origin, float3 dir, out float3 radiance)
 	return kMiss;
 }
 
-ProbeRecord PackFaces(float3 faces[6], float hits[6], uint tag, float valid)
+ProbeRecord PackFaces(float3 faces[6], uint tag, float valid)
 {
 	uint words[12];
 	[unroll] for (uint i = 0; i < 12; ++i)
@@ -196,9 +195,6 @@ ProbeRecord PackFaces(float3 faces[6], float hits[6], uint tag, float valid)
 			const uint v = f32tof16(faces[f][k]);
 			words[h >> 1] |= (h & 1) ? (v << 16) : v;
 		}
-		const uint h = 18 + f;
-		const uint v = f32tof16(hits[f]);
-		words[h >> 1] |= (h & 1) ? (v << 16) : v;
 	}
 	ProbeRecord r;
 	r.a = uint4(words[0], words[1], words[2], words[3]);
@@ -231,7 +227,6 @@ ProbeRecord PackFaces(float3 faces[6], float hits[6], uint tag, float valid)
 	// bit-reversed order: an exact period, so the blended probe does not slowly rotate with the sequence.
 	const float spin = (reversebits((FrameIndex >> 3) & 7u) >> 29) / 8.0;
 	float3 faces[6] = { float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0) };
-	float hits[6] = { 0, 0, 0, 0, 0, 0 };
 	uint backHits = 0;
 	[loop] for (uint ray = 0; ray < 6 * kRaysPerFace; ++ray)
 	{
@@ -245,7 +240,6 @@ ProbeRecord PackFaces(float3 faces[6], float hits[6], uint tag, float valid)
 		float3 L;
 		const uint kind = Trace(originWS, normalize(n + kRingTilt[ring] * (cos(a) * tu + sin(a) * tv)), L);
 		faces[f] += L / kRaysPerFace;
-		hits[f] += kind != kMiss ? 1.0 / kRaysPerFace : 0.0;
 		backHits += kind == kBack ? 1u : 0u;
 	}
 
@@ -256,8 +250,7 @@ ProbeRecord PackFaces(float3 faces[6], float hits[6], uint tag, float valid)
 		[unroll] for (uint f = 0; f < 6; ++f)
 		{
 			faces[f] = lerp(RecordFace(old, f), faces[f], InteriorBlend);
-			hits[f] = lerp(RecordHits(old, f), hits[f], InteriorBlend);
 		}
 	}
-	Probes[index] = PackFaces(faces, hits, tag, valid);
+	Probes[index] = PackFaces(faces, tag, valid);
 }
