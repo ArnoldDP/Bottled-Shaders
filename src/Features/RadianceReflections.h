@@ -44,7 +44,7 @@ struct RadianceReflections : public Feature
 
 	struct Settings
 	{
-		bool Enabled = false;          ///< Off by default while the feature is in alpha.
+		bool Enabled = false;          ///< Off by default while the feature is in beta.
 		float MaxDistance = 1500.0f;   ///< Longest reflection ray, game units.
 		int StepCount = 48;            ///< Most depth-pyramid steps per ray; the main cost control.
 		float Thickness = 20.0f;       ///< Assumed depth of surfaces seen on screen, game units.
