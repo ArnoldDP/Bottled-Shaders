@@ -45,10 +45,12 @@
 #include "Features/RenderDoc.h"
 #include "Features/ReverseZ.h"
 #include "Features/RadianceCascades.h"
+#include "Features/RadianceReflections.h"
 #include "Features/ScreenSpaceReflections.h"
 #include "Features/ScreenSpaceShadows.h"
 #include "Features/ScreenshotFeature.h"
 #include "Features/Skin.h"
+#include "Features/SoftBodyPhysics.h"
 #include "Features/SkySync.h"
 #include "Features/Skylighting.h"
 #include "Features/SnowCover.h"
@@ -105,6 +107,7 @@ namespace globals
 		RainRefraction rainRefraction{};
 		NRD nrd{};
 		RadianceCascades radianceCascades{};
+		RadianceReflections radianceReflections{};
 		ScreenSpaceReflections screenSpaceReflections{};
 		ScreenSpaceShadows screenSpaceShadows{};
 		Skylighting skylighting{};
@@ -137,6 +140,7 @@ namespace globals
 		TruePBR truePBR{};
 		PostProcessing postProcessing{};
 		Skin skin{};
+		SoftBodyPhysics softBodyPhysics{};
 		SnowCover snowCover{};
 		ParticleSim particleSim{};
 		ProceduralLightning proceduralLightning{};

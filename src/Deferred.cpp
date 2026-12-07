@@ -12,6 +12,7 @@
 #include "Features/CSEditor.h"
 #include "Features/CapsuleShadows.h"
 #include "Features/RadianceCascades.h"
+#include "Features/RadianceReflections.h"
 #include "Features/DynamicCubemaps.h"
 #include "Features/Effects11.h"
 #include "Features/ExponentialHeightFog.h"
@@ -380,6 +381,10 @@ void Deferred::DeferredPasses()
 		radianceCascades.Draw();
 	}
 
+	auto& radianceReflections = globals::features::radianceReflections;
+	if (radianceReflections.loaded)
+		radianceReflections.Draw();
+
 	if (ssr.loaded)
 		ssr.DrawSSR();
 
@@ -405,6 +410,8 @@ void Deferred::DeferredPasses()
 	constexpr UINT SKYLIGHTING_COVERAGE_SLOT = 18;
 	auto& physSky = globals::features::physicalSky;
 	constexpr UINT PHYSICAL_SKY_SLOT = 20;
+	// Matches RrTexture in DeferredCompositeCS.hlsl.
+	constexpr UINT RADIANCE_REFLECTIONS_SLOT = 27;
 
 	// Deferred Composite
 	{
@@ -449,6 +456,8 @@ void Deferred::DeferredPasses()
 			physSky.loaded && physSky.texShadowVolume ? physSky.texShadowVolume->srv.get() : nullptr,
 		};
 		context->CSSetShaderResources(PHYSICAL_SKY_SLOT, ARRAYSIZE(physSkySrvs), physSkySrvs);
+		ID3D11ShaderResourceView* rrSrv = radianceReflections.loaded ? radianceReflections.GetCompositeSRV() : nullptr;
+		context->CSSetShaderResources(RADIANCE_REFLECTIONS_SLOT, 1, &rrSrv);
 		if (physSky.loaded) {
 			ID3D11SamplerState* skySampler = physSky.sampSv.get();
 			context->CSSetSamplers(1, 1, &skySampler);
@@ -487,6 +496,7 @@ void Deferred::DeferredPasses()
 		context->CSSetShaderResources(0, ARRAYSIZE(views), views);
 		context->CSSetShaderResources(SKYLIGHTING_COVERAGE_SLOT, 2, views);
 		context->CSSetShaderResources(PHYSICAL_SKY_SLOT, 5, views);
+		context->CSSetShaderResources(RADIANCE_REFLECTIONS_SLOT, 1, views);
 
 		ID3D11UnorderedAccessView* uavs[3]{ nullptr, nullptr, nullptr };
 		context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
@@ -503,6 +513,9 @@ void Deferred::DeferredPasses()
 
 		context->CSSetShader(nullptr, nullptr, 0);
 	}
+
+	// Keep the finished image for next frame's reflections.
+	radianceReflections.CaptureScene(radianceReflections.loaded ? main.SRV : nullptr);
 
 	if (dynamicCubemaps.loaded)
 		dynamicCubemaps.PostDeferred();
@@ -818,6 +831,9 @@ ID3D11ComputeShader* Deferred::GetComputeMainComposite()
 		if (globals::features::radianceCascades.loaded)
 			defines.push_back({ "RADIANCE_CASCADES", nullptr });
 
+		if (globals::features::radianceReflections.loaded)
+			defines.push_back({ "RADIANCE_REFLECTIONS", nullptr });
+
 		if (globals::features::capsuleShadows.loaded)
 			defines.push_back({ "CAPSULE_SHADOWS", nullptr });
 
@@ -856,6 +872,9 @@ ID3D11ComputeShader* Deferred::GetComputeMainCompositeInterior()
 
 		if (globals::features::radianceCascades.loaded)
 			defines.push_back({ "RADIANCE_CASCADES", nullptr });
+
+		if (globals::features::radianceReflections.loaded)
+			defines.push_back({ "RADIANCE_REFLECTIONS", nullptr });
 
 		if (globals::features::capsuleShadows.loaded)
 			defines.push_back({ "CAPSULE_SHADOWS", nullptr });

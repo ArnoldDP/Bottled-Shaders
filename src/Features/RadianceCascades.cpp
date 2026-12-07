@@ -962,6 +962,7 @@ void RadianceCascades::Draw()
 {
 	packedReady = false;
 	ambientReady = false;
+	probeSources = {};
 
 	auto& saoBlur = globals::game::imageSpaceManager->GetRuntimeData().BSImagespaceShaderISSAOBlurH;
 	if (saoBlur) {
@@ -1078,6 +1079,19 @@ void RadianceCascades::Draw()
 	cb.MultiBounce = hasHistory ? settings.MultiBounce / std::max(settings.Strength, 1.0f) : 0.0f;
 	if (!interiorActive)
 		interiorNeedsReset = true;
+
+	// What other features (Radiance Reflections) may read of the world probes this frame.
+	if (interiorActive) {
+		for (int f = 0; f < 6; ++f)
+			probeSources.interiorFaces[f] = interiorFaces[f]->srv.get();
+		probeSources.interiorInfo = interiorInfo->srv.get();
+		probeSources.interiorStrength = cb.InteriorStrength;
+	}
+	if (farActive) {
+		probeSources.farLayer = texFar->srv.get();
+		std::copy(std::begin(farDims), std::end(farDims), probeSources.farDims);
+		probeSources.farSky = settings.FarSky;
+	}
 
 	const auto& skylighting = globals::features::skylighting;
 	const auto& ibl = globals::features::ibl;
