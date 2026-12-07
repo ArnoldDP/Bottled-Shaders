@@ -171,16 +171,26 @@ void RadianceReflections::SetupResources()
 	texReflection = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::Reflection");
 	texPacked = makeTex(mainDesc.Width, mainDesc.Height, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::Packed");
 
-	// Radiance needs a render-target binding for GenerateMips, so its mip-0 UAV is made by hand.
+	// Radiance keeps its render-target binding for the GenerateMips fallback; per-mip views feed the downsample.
 	texRadiance = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, kRadianceMips, "RadianceReflections::Radiance", true);
-	{
+	for (uint mip = 0; mip < kRadianceMips; ++mip) {
 		D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {
 			.Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
 			.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D,
-			.Texture2D = { .MipSlice = 0 }
+			.Texture2D = { .MipSlice = mip }
 		};
-		DX::ThrowIfFailed(device->CreateUnorderedAccessView(texRadiance->resource.get(), &uavDesc, uavRadianceMip0.put()));
-		Util::SetResourceName(uavRadianceMip0.get(), "RadianceReflections::Radiance UAV mip0");
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
+			.Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+			.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+			.Texture2D = { .MostDetailedMip = mip, .MipLevels = 1 }
+		};
+		uavRadianceMips[mip] = nullptr;
+		srvRadianceMips[mip] = nullptr;
+		DX::ThrowIfFailed(device->CreateUnorderedAccessView(texRadiance->resource.get(), &uavDesc, uavRadianceMips[mip].put()));
+		DX::ThrowIfFailed(device->CreateShaderResourceView(texRadiance->resource.get(), &srvDesc, srvRadianceMips[mip].put()));
+		const std::string viewName = std::format("RadianceReflections::Radiance mip{}", mip);
+		Util::SetResourceName(uavRadianceMips[mip].get(), (viewName + " UAV").c_str());
+		Util::SetResourceName(srvRadianceMips[mip].get(), (viewName + " SRV").c_str());
 	}
 
 	D3D11_SAMPLER_DESC samplerDesc = {
@@ -221,6 +231,30 @@ void RadianceReflections::CompileShaders()
 	packCS = compile(L"Data\\Shaders\\RadianceReflections\\PackCS.hlsl");
 	if (!ShadersReady())
 		logger::warn("[RadianceReflections] A shader failed to compile; the feature stays inactive.");
+}
+
+void RadianceReflections::BuildRadianceMips()
+{
+	auto context = globals::d3d::context;
+	if (!downsampleCS) {
+		context->GenerateMips(texRadiance->srv.get());
+		return;
+	}
+	// Expects the linear clamp sampler at s1, as Draw binds it.
+	context->CSSetShader(downsampleCS.get(), nullptr, 0);
+	ID3D11ShaderResourceView* nullSRV = nullptr;
+	ID3D11UnorderedAccessView* nullUAV = nullptr;
+	for (uint mip = 1; mip < kRadianceMips; ++mip) {
+		const uint w = std::max(1u, (uint)texRadiance->desc.Width >> mip);
+		const uint h = std::max(1u, (uint)texRadiance->desc.Height >> mip);
+		ID3D11ShaderResourceView* source = srvRadianceMips[mip - 1].get();
+		ID3D11UnorderedAccessView* output = uavRadianceMips[mip].get();
+		context->CSSetShaderResources(0, 1, &source);
+		context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
+		context->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+		context->CSSetUnorderedAccessViews(0, 1, &nullUAV, nullptr);
+		context->CSSetShaderResources(0, 1, &nullSRV);
+	}
 }
 
 bool RadianceReflections::Reflects() const
@@ -310,19 +344,19 @@ void RadianceReflections::Draw()
 			rts[NORMALROUGHNESS].SRV,
 			rts[globals::deferred->forwardRenderTargets[0]].SRV,
 		};
-		ID3D11UnorderedAccessView* uavs[] = { depth->uav.get(), texNormalRough->uav.get(), uavRadianceMip0.get() };
+		ID3D11UnorderedAccessView* uavs[] = { depth->uav.get(), texNormalRough->uav.get(), uavRadianceMips[0].get() };
 		context->CSSetShaderResources(0, 3, srvs);
 		context->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
 		// Under dynamic resolution only the top-left WorkSize region is written; clear the rest so
 		// its stale contents never reach the mip chain.
 		if (workW < outputSize[0] || workH < outputSize[1]) {
 			const float zero[4] = {};
-			context->ClearUnorderedAccessViewFloat(uavRadianceMip0.get(), zero);
+			context->ClearUnorderedAccessViewFloat(uavRadianceMips[0].get(), zero);
 		}
 		context->CSSetShader(prepCS.get(), nullptr, 0);
 		context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
 		unbind();
-		context->GenerateMips(texRadiance->srv.get());
+		BuildRadianceMips();
 	}
 
 	// Trace one ray per work pixel.

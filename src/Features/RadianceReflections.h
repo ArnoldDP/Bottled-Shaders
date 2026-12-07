@@ -84,6 +84,8 @@ private:
 	static_assert(sizeof(PassCB) % 16 == 0, "PassCB must be 16-byte aligned");
 
 	void CompileShaders();
+	/// Builds the radiance mips from mip 0: tent-filtered when the downsample shader compiled, else GenerateMips.
+	void BuildRadianceMips();
 	/// Clamps settings read from disk or the menu into their valid ranges.
 	void ValidateSettings();
 	bool ShadersReady() const { return prepCS && traceCS && temporalCS && spatialCS && packCS; }
@@ -93,7 +95,8 @@ private:
 	eastl::unique_ptr<Texture2D> texDepth[2] = { nullptr, nullptr };  ///< Half res view z; this frame and last.
 	eastl::unique_ptr<Texture2D> texNormalRough = nullptr;  ///< Half res view normal and roughness.
 	eastl::unique_ptr<Texture2D> texRadiance = nullptr;     ///< Half res lit radiance with a mip chain.
-	winrt::com_ptr<ID3D11UnorderedAccessView> uavRadianceMip0 = nullptr;
+	winrt::com_ptr<ID3D11UnorderedAccessView> uavRadianceMips[kRadianceMips];  ///< One per mip, for the downsample.
+	winrt::com_ptr<ID3D11ShaderResourceView> srvRadianceMips[kRadianceMips];   ///< One per mip, for the downsample.
 	eastl::unique_ptr<Texture2D> texReflection = nullptr;   ///< Half res traced reflection (premultiplied) and cubemap weight, this frame.
 	eastl::unique_ptr<Texture2D> texHistory[2] = { nullptr, nullptr };   ///< Half res temporal accumulation; this frame and last.
 	eastl::unique_ptr<Texture2D> texFiltered[2] = { nullptr, nullptr };  ///< Ping-pong targets of the spatial passes.
@@ -108,5 +111,6 @@ private:
 	winrt::com_ptr<ID3D11ComputeShader> temporalCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> spatialCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> packCS = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> downsampleCS = nullptr;  ///< Tent-filtered radiance mips; GenerateMips stands in when it fails to compile.
 	uint outputSize[2] = { 0, 0 };
 };
