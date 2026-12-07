@@ -12,7 +12,7 @@ Texture2D<float3> SpecularTexture : register(t0);
 Texture2D<unorm float3> AlbedoTexture : register(t1);
 Texture2D<unorm float3> NormalRoughnessTexture : register(t2);
 Texture2D<float3> MasksTexture : register(t3);
-Texture2D<unorm float> Masks2Texture : register(t14);
+Texture2D<unorm float2> Masks2Texture : register(t14);  // x: 1 - vertex AO, y: share of the ambient term that is character light
 
 RWTexture2D<float4> MainRW : register(u0);
 RWTexture2D<float4> NormalTAAMaskSpecularMaskRW : register(u1);
@@ -72,7 +72,7 @@ float2 UpsampleCapsuleOcclusion(uint2 pixel)
 #	include "Skylighting/Skylighting.hlsli"
 #endif
 
-#if defined(SSGI) || defined(SSR)
+#if defined(SSR)
 #	include "NRD/NRDReblurSH.hlsli"
 #endif
 
@@ -89,11 +89,6 @@ float GetSpecularOcclusionFromAmbientOcclusion(float NdotV, float ao, float roug
 	return saturate(pow(abs(NdotV + ao), exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
 }
 
-bool IsSkinMask(float2 mask)
-{
-	return mask.x > 0.0 && mask.y < 1.5;
-}
-
 #if defined(RADIANCE_CASCADES)
 // Radiance Cascades GI at full resolution: rgb irradiance / pi (linear), AO in w. Bound only while
 // it lights the scene; an unbound slot reports zero size, which turns the whole path off.
@@ -105,7 +100,6 @@ bool RcActive()
 	RcTexture.GetDimensions(w, h);
 	return w > 0;
 }
-#endif
 
 #if defined(RADIANCE_REFLECTIONS)
 // Radiance Reflections at full resolution: rgb traced specular radiance already weighted by its
@@ -120,19 +114,27 @@ bool RrActive()
 	return w > 0;
 }
 #endif
-#if defined(SSGI)
-Texture2D<float4> SsgiTexture : register(t9);
+// Visibility of the game's ambient traced by Radiance Cascades; bound only while it stands in for the AO there.
+Texture2D<unorm float3> RcAmbientTexture : register(t9);
 
-float SampleSSGIAO(uint2 pixCoord)
+bool RcAmbientActive()
 {
-	return saturate(SsgiTexture[pixCoord].w);
+	uint w, h;
+	RcAmbientTexture.GetDimensions(w, h);
+	return w > 0;
 }
 
-float SampleSSGIAOSkin(uint2 pixCoord)
+bool IsSkinMask(float2 mask)
+{
+	return mask.x > 0.0 && mask.y < 1.5;
+}
+
+float4 SampleRcSkin(uint2 pixCoord, out float3 ambient)
 {
 	const int2 maxCoord = int2(SharedData::BufferDim.xy) - 1;
 	const float centerDepth = SharedData::GetScreenDepth(DepthTexture[pixCoord]);
-	float ao = 0.0;
+	float4 sum = 0.0;
+	ambient = 0.0;
 	float totalWeight = 0.0;
 	[unroll] for (int y = -3; y <= 3; y += 3)
 	{
@@ -141,11 +143,13 @@ float SampleSSGIAOSkin(uint2 pixCoord)
 			const int2 tap = clamp(int2(pixCoord) + int2(x, y), 0, maxCoord);
 			const float difference = abs(SharedData::GetScreenDepth(DepthTexture[tap]) - centerDepth) / max(centerDepth * 0.01, 1.0);
 			const float weight = exp2(-difference * difference) * (IsSkinMask(MasksTexture[tap].xy) ? 1.0 : 0.05);
-			ao += SampleSSGIAO(tap) * weight;
+			sum += RcTexture[tap] * weight;
+			ambient += RcAmbientTexture[tap] * weight;
 			totalWeight += weight;
 		}
 	}
-	return ao / max(totalWeight, EPSILON_DIVISION);
+	ambient /= max(totalWeight, EPSILON_DIVISION);
+	return sum / max(totalWeight, EPSILON_DIVISION);
 }
 #endif
 
@@ -241,14 +245,19 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 #	endif
 #endif
 
+	const bool notSky = abs(depth - FrameBuffer::FarPlaneDepth()) > 1e-6;
+#if defined(RADIANCE_CASCADES)
+	const bool rcActive = notSky && RcActive();
+#endif
+
 #if defined(SKYLIGHTING)
 	float3 positionMS = positionWS.xyz;
 	bool needsSkylighting = false;
 #	if defined(DYNAMIC_CUBEMAPS)
 	needsSkylighting = needsCubemapSpecular;
 #	endif
-#	if defined(SSGI) && defined(IBL)
-	if (SharedData::ssgiSettings.Enabled != 0 && SharedData::ssgiSettings.ReplaceAmbient == 0 && SharedData::iblSettings.EnableIBL)
+#	if defined(RADIANCE_CASCADES) && defined(IBL)
+	if (rcActive && SharedData::iblSettings.EnableIBL)
 		needsSkylighting = true;
 #	endif
 	sh2 skylightingSH = 0;
@@ -257,95 +266,87 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 		skylightingSH = Skylighting::Sample(positionMS, normalWS);
 #endif
 
-	float ssgiAo = 1.0;
-	// Which screen-space GI supplies AO this frame (Screen Space GI or Radiance Cascades; they do
-	// not run together), and whether its light replaces the directional ambient.
-	bool aoActive = false;
-	bool aoReplacesAmbient = false;
-	const bool notSky = abs(depth - FrameBuffer::FarPlaneDepth()) > 1e-6;
+	float ao = 1.0;
 
-#if defined(SSGI)
-	if (notSky && SharedData::ssgiSettings.Enabled != 0) {
-		aoActive = true;
-		aoReplacesAmbient = SharedData::ssgiSettings.ReplaceAmbient != 0;
-		ssgiAo = IsSkinMask(MasksTexture[dispatchID.xy].xy) ? SampleSSGIAOSkin(dispatchID.xy) : SampleSSGIAO(dispatchID.xy);
-		if (!aoReplacesAmbient)
-			ssgiAo = pow(max(ssgiAo, EPSILON_DIVISION), SharedData::ssgiSettings.AOPower);
-	}
-#endif
 #if defined(RADIANCE_CASCADES)
-	if (notSky && !aoActive && RcActive()) {
-		aoActive = true;
-		ssgiAo = RcTexture[dispatchID.xy].a;
-	}
-#endif
-
-#if defined(SSGI) || defined(RADIANCE_CASCADES)
-	if (aoActive) {
-		float3 multiBounceSSGIAo = 1.0;
+	float4 rc = float4(0.0, 0.0, 0.0, 1.0);
+	if (rcActive) {
+		float3 tracedAmbient = RcAmbientTexture[dispatchID.xy];
+		[branch] if (IsSkinMask(MasksTexture[dispatchID.xy].xy))
+			rc = SampleRcSkin(dispatchID.xy, tracedAmbient);
+		else
+			rc = RcTexture[dispatchID.xy];
 		float3 linAlbedo = ColorManagement::SceneToLinear(albedo / Color::PBRLightingScale);
-		float vertexAO = 1.0 - Masks2Texture[dispatchID.xy].x;
-		ssgiAo = saturate(ssgiAo / max(vertexAO, EPSILON_DIVISION));
+		const float2 masks2 = Masks2Texture[dispatchID.xy];
+		float vertexAO = 1.0 - masks2.x;
+		ao = saturate(rc.a / max(vertexAO, EPSILON_DIVISION));
 #	if defined(CAPSULE_SHADOWS)
-		ssgiAo *= capsuleVisibility.x;
+		ao *= capsuleVisibility.x;
 #	endif
-		multiBounceSSGIAo = MultiBounceAO(linAlbedo, ssgiAo);
+		float3 multiBounceAo = MultiBounceAO(linAlbedo, ao);
+		// Replace Ambient: the cascades supply the bounced light themselves, so the ambient gets the plain
+		// traced visibility and only the kept share of the game's term; the character light's share stays whole.
+		const bool replaceAmbient = SharedData::radianceCascadesSettings.ReplaceAmbient != 0;
+		float3 ambientVisibility = replaceAmbient ? ao : multiBounceAo;
+		[branch] if (RcAmbientActive())
+		{
+			float tracedLuminance = max(Color::RGBToLuminance(tracedAmbient), EPSILON_DIVISION);
+			float tracedVisibility = saturate(tracedLuminance / max(vertexAO, EPSILON_DIVISION));
+#	if defined(CAPSULE_SHADOWS)
+			tracedVisibility *= capsuleVisibility.x;
+#	endif
+			ambientVisibility = min(1.0, (replaceAmbient ? tracedVisibility : MultiBounceAO(linAlbedo, tracedVisibility)) * (tracedAmbient / tracedLuminance));
+		}
+		if (replaceAmbient)
+			ambientVisibility *= lerp(SharedData::radianceCascadesSettings.AmbientKept, 1.0, masks2.y);
 
-		if (aoReplacesAmbient) {
-			// IL replaces directional ambient in the deferred main view, so there is no ambient term to reconstruct here.
-			linDiffuseColor *= sqrt(multiBounceSSGIAo);
-#	if defined(CAPSULE_SHADOWS)
-			linDiffuseColor *= capsuleVisibility.y;
-#	endif
-		} else {
-			float3 directionalAmbientColor = 0;
+		float3 directionalAmbientColor = 0;
 
 #	if defined(IBL)
-			if (SharedData::iblSettings.EnableIBL) {
-				float3 vanillaDALC = Color::Ambient(max(0, SharedData::GetAmbient(normalWS)));
+		if (SharedData::iblSettings.EnableIBL) {
+			float3 vanillaDALC = Color::Ambient(max(0, SharedData::GetAmbient(normalWS)));
 
 #		if defined(SKYLIGHTING)
-				float skylightingDiffuse = Skylighting::EvaluateDiffuse(skylightingSH, normalWS, Skylighting::GetFadeOutFactor(positionMS));
-				directionalAmbientColor = ImageBasedLighting::GetDiffuseIBLOccluded(vanillaDALC, -normalWS, skylightingDiffuse, positionWS.xyz) * albedo;
+			float skylightingDiffuse = Skylighting::EvaluateDiffuse(skylightingSH, normalWS, Skylighting::GetFadeOutFactor(positionMS));
+			directionalAmbientColor = ImageBasedLighting::GetDiffuseIBLOccluded(vanillaDALC, -normalWS, skylightingDiffuse, positionWS.xyz) * albedo;
 #		else
-				directionalAmbientColor = ImageBasedLighting::GetDiffuseIBL(vanillaDALC, -normalWS, positionWS.xyz) * albedo;
+			directionalAmbientColor = ImageBasedLighting::GetDiffuseIBL(vanillaDALC, -normalWS, positionWS.xyz) * albedo;
 #		endif
 
-				directionalAmbientColor = Color::RGBToYCoCg(directionalAmbientColor);
-				directionalAmbientColor.x = MasksTexture[dispatchID.xy].z;
-				directionalAmbientColor = Color::YCoCgToRGB(directionalAmbientColor);
-				directionalAmbientColor = max(0, directionalAmbientColor);
-			} else
+			directionalAmbientColor = Color::RGBToYCoCg(directionalAmbientColor);
+			directionalAmbientColor.x = MasksTexture[dispatchID.xy].z;
+			directionalAmbientColor = Color::YCoCgToRGB(directionalAmbientColor);
+			directionalAmbientColor = max(0, directionalAmbientColor);
+		} else
 #	endif
-			{
-				directionalAmbientColor = Color::Ambient(max(0, SharedData::GetAmbient(normalWS)));
-				directionalAmbientColor *= albedo;
+		{
+			directionalAmbientColor = Color::Ambient(max(0, SharedData::GetAmbient(normalWS)));
+			directionalAmbientColor *= albedo;
 
-				directionalAmbientColor = Color::RGBToYCoCg(directionalAmbientColor);
-				directionalAmbientColor.x = MasksTexture[dispatchID.xy].z;
-				directionalAmbientColor = Color::YCoCgToRGB(directionalAmbientColor);
-				directionalAmbientColor = max(0, directionalAmbientColor);
-			}
-
-			float maxScale = 1.0;
-			if (directionalAmbientColor.x > 0.0)
-				maxScale = min(maxScale, diffuseColor.x / directionalAmbientColor.x);
-			if (directionalAmbientColor.y > 0.0)
-				maxScale = min(maxScale, diffuseColor.y / directionalAmbientColor.y);
-			if (directionalAmbientColor.z > 0.0)
-				maxScale = min(maxScale, diffuseColor.z / directionalAmbientColor.z);
-			directionalAmbientColor *= maxScale;
-
-			diffuseColor = max(0.0, diffuseColor - directionalAmbientColor);
-			diffuseColor = ColorManagement::SceneColor::ScaleByLinear(diffuseColor, sqrt(multiBounceSSGIAo));
-#	if defined(CAPSULE_SHADOWS)
-			diffuseColor = ColorManagement::SceneColor::ScaleByLinear(diffuseColor, capsuleVisibility.y);
-#	endif
-
-			directionalAmbientColor = ColorManagement::SceneColor::ScaleByLinear(directionalAmbientColor, multiBounceSSGIAo);
-			diffuseColor += directionalAmbientColor;
-			linDiffuseColor = ColorManagement::SceneToLinear(diffuseColor);
+			directionalAmbientColor = Color::RGBToYCoCg(directionalAmbientColor);
+			directionalAmbientColor.x = MasksTexture[dispatchID.xy].z;
+			directionalAmbientColor = Color::YCoCgToRGB(directionalAmbientColor);
+			directionalAmbientColor = max(0, directionalAmbientColor);
 		}
+
+		float maxScale = 1.0;
+		if (directionalAmbientColor.x > 0.0)
+			maxScale = min(maxScale, diffuseColor.x / directionalAmbientColor.x);
+		if (directionalAmbientColor.y > 0.0)
+			maxScale = min(maxScale, diffuseColor.y / directionalAmbientColor.y);
+		if (directionalAmbientColor.z > 0.0)
+			maxScale = min(maxScale, diffuseColor.z / directionalAmbientColor.z);
+		directionalAmbientColor *= maxScale;
+
+		diffuseColor = max(0.0, diffuseColor - directionalAmbientColor);
+		diffuseColor = ColorManagement::SceneColor::ScaleByLinear(diffuseColor, sqrt(multiBounceAo));
+#	if defined(CAPSULE_SHADOWS)
+		diffuseColor = ColorManagement::SceneColor::ScaleByLinear(diffuseColor, capsuleVisibility.y);
+#	endif
+
+		directionalAmbientColor = ColorManagement::SceneColor::ScaleByLinear(directionalAmbientColor, ambientVisibility);
+		diffuseColor += directionalAmbientColor;
+		linDiffuseColor = ColorManagement::SceneToLinear(diffuseColor);
 	}
 #	if defined(CAPSULE_SHADOWS)
 	else
@@ -357,8 +358,8 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 
 #if defined(RADIANCE_CASCADES)
 	// Radiance Cascades' indirect light, after the AO above: its trace already accounts for occlusion.
-	if (notSky && RcActive())
-		linDiffuseColor += RcTexture[dispatchID.xy].rgb * ColorManagement::SceneToLinear(albedo / Color::PBRLightingScale);
+	if (rcActive)
+		linDiffuseColor += rc.rgb * ColorManagement::SceneToLinear(albedo / Color::PBRLightingScale);
 #endif
 
 	float3 color = linDiffuseColor + specularColor;
@@ -475,11 +476,9 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 		}
 #	endif
 
-#	if defined(SSGI) || defined(RADIANCE_CASCADES)
-		if (aoActive) {
-			float ssgiSpecAo = GetSpecularOcclusionFromAmbientOcclusion(saturate(dot(normalWS, V)), ssgiAo, roughness);
-			finalIrradiance *= ssgiSpecAo;
-		}
+#	if defined(RADIANCE_CASCADES)
+		if (rcActive)
+			finalIrradiance *= GetSpecularOcclusionFromAmbientOcclusion(saturate(dot(normalWS, V)), ao, roughness);
 #		if defined(CAPSULE_SHADOWS)
 		else
 			finalIrradiance *= capsuleVisibility.x;
@@ -539,10 +538,8 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 		} else if (DebugView == 7) {
 			color = ColorManagement::LinearToScene(max(specularColor, 0));
 		} else if (DebugView == 8) {
-#	if defined(SSGI)
-			float normHitDist;
-			REBLUR_BackEnd_UnpackRadianceAndNormHitDist(SsgiTexture[dispatchID.xy], color, normHitDist);
-			color = ColorManagement::LinearToScene(max(color, 0));
+#	if defined(RADIANCE_CASCADES)
+			color = rcActive ? ColorManagement::LinearToScene(max(RcTexture[dispatchID.xy].rgb, 0)) : 0;
 #	else
 			color = 0;
 #	endif
@@ -563,7 +560,7 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 		} else if (DebugView == 11) {
 			color = ColorManagement::LinearToScene(max(debugDiffuseLighting, 0));
 		} else if (DebugView == 12) {
-			color = IsSkinMask(MasksTexture[dispatchID.xy].xy) ? float3(ssgiAo, ssgiAo * 0.85, ssgiAo * 0.85) : ssgiAo.xxx;
+			color = ao;
 		}
 	}
 

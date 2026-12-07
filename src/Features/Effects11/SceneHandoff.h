@@ -13,7 +13,7 @@ namespace E11Handoff
 		IBL,
 		CloudShadows,
 		HeightFog,
-		SSGI,
+		RadianceCascades,
 		SSR,
 		PhysicalSky,
 		Count

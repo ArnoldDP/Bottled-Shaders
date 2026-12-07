@@ -171,7 +171,7 @@ namespace
 		if (a_category == "IMAGEBASEDLIGHTING")
 			return { T("feature.effects11.category.imagebasedlighting", "Image Based Lighting"), T("feature.effects11.category.imagebasedlighting_desc", "Strength of image based lighting.") };
 		if (a_category == "SSAO_SSIL")
-			return { T("feature.effects11.category.ssao_ssil", "Ambient Occlusion and Indirect Lighting"), T("feature.effects11.category.ssao_ssil_desc", "Drives Screen Space GI while the preset owns it: AO and IL amounts, and whether indirect lighting is on.") };
+			return { T("feature.effects11.category.ssao_ssil", "Ambient Occlusion and Indirect Lighting"), T("feature.effects11.category.ssao_ssil_desc", "Drives Radiance Cascades GI while the preset owns it: AO and IL amounts, and whether indirect lighting is on.") };
 		if (a_category == "REFLECTION")
 			return { T("feature.effects11.category.reflection", "Reflections"), T("feature.effects11.category.reflection_desc", "Drives Screen Space Reflections while the preset owns it: strength outdoors and indoors.") };
 		if (a_category == "PARTICLE")

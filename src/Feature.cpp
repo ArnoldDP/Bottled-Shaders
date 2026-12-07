@@ -44,7 +44,6 @@
 #include "Features/ReverseZ.h"
 #include "Features/RadianceCascades.h"
 #include "Features/RadianceReflections.h"
-#include "Features/ScreenSpaceGI.h"
 #include "Features/ScreenSpaceReflections.h"
 #include "Features/ScreenSpaceShadows.h"
 #include "Features/ScreenshotFeature.h"
@@ -241,7 +240,6 @@ const std::vector<Feature*>& Feature::GetFeatureList()
 		&globals::features::nrd,
 		&globals::features::radianceCascades,
 		&globals::features::radianceReflections,
-		&globals::features::screenSpaceGI,
 		&globals::features::screenSpaceReflections,
 		&globals::features::skylighting,
 		&globals::features::skySync,

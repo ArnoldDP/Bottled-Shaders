@@ -25,8 +25,8 @@ void NRD::DrawSettings()
 	ImGui::TextWrapped("%s", T(TKEY("description_text"),
 								 "NRD provides shared denoising infrastructure for screen-space "
 								 "radiance signals. It is consumed by features such as Screen Space "
-								 "GI and Screen Space Reflections; toggle those features to control "
-								 "whether denoising actually runs."));
+								 "Reflections; toggle those features to control whether denoising "
+								 "actually runs."));
 
 	ImGui::Separator();
 	ImGui::Checkbox(T(TKEY("enabled"), "Enabled"), &settings.Enabled);
@@ -89,7 +89,7 @@ bool NRD::GetResourceExtent(uint32_t& a_width, uint32_t& a_height) const
 	return true;
 }
 
-void NRD::EnsureResourceExtent(bool a_fullExtent)
+void NRD::EnsureResourceExtent()
 {
 	auto mainTex = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
 	if (!mainTex.texture)
@@ -99,11 +99,9 @@ void NRD::EnsureResourceExtent(bool a_fullExtent)
 
 	uint32_t width = mainDesc.Width;
 	uint32_t height = mainDesc.Height;
-	if (!a_fullExtent) {
-		const float2 dynres = Util::ConvertToDynamic(float2{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight });
-		width = std::min(width, ((uint32_t)std::ceil(std::max(dynres.x, 1.0f)) + 15u) & ~15u);
-		height = std::min(height, ((uint32_t)std::ceil(std::max(dynres.y, 1.0f)) + 15u) & ~15u);
-	}
+	const float2 dynres = Util::ConvertToDynamic(float2{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight });
+	width = std::min(width, ((uint32_t)std::ceil(std::max(dynres.x, 1.0f)) + 15u) & ~15u);
+	height = std::min(height, ((uint32_t)std::ceil(std::max(dynres.y, 1.0f)) + 15u) & ~15u);
 	width = std::max(width, resourceExtent[0]);
 	height = std::max(height, resourceExtent[1]);
 	if (texNRDViewZ && width == resourceExtent[0] && height == resourceExtent[1])
@@ -175,11 +173,11 @@ void NRD::CompileComputeShaders()
 	guideShaderFailed = !prepareNRDGuidesCompute;
 }
 
-void NRD::PrepareGuides(bool a_requested, bool a_fullExtent)
+void NRD::PrepareGuides(bool a_requested)
 {
 	commonSettingsValidThisFrame = false;
 	guidesReadyThisFrame = false;
-	EnsureResourceExtent(a_fullExtent);
+	EnsureResourceExtent();
 
 	if (!a_requested || !settings.Enabled || !prepareNRDGuidesCompute || !texNRDViewZ || !texNRDNormalRoughness || !texNRDMV)
 		return;

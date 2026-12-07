@@ -13,8 +13,8 @@
  *
  * Owns the per-frame guide textures shared by every NRD-consuming feature
  * (motion vectors, viewZ, packed normal+roughness) and runs the guide
- * preparation compute pass once per frame. Other features (ScreenSpaceGI,
- * ScreenSpaceReflections, future denoising clients) construct their own
+ * preparation compute pass once per frame. Other features
+ * (ScreenSpaceReflections, future denoising clients) construct their own
  * NRDReblurIntegration instances and consume the guides published here.
  */
 struct NRD : Feature
@@ -30,8 +30,8 @@ struct NRD : Feature
 			std::string(T("feature.nrd.description",
 				"NVIDIA Real-Time Denoisers (NRD) integration. Provides the shared "
 				"viewZ / normal+roughness / motion-vector guide textures and the "
-				"REBLUR denoiser plumbing used by Screen Space GI, Screen Space "
-				"Reflections, and other features that produce noisy radiance signals.")),
+				"REBLUR denoiser plumbing used by Screen Space Reflections and "
+				"other features that produce noisy radiance signals.")),
 			std::vector<std::string>{
 				T("feature.nrd.key_feature_1", "Shared NRD guide textures"),
 				T("feature.nrd.key_feature_2", "REBLUR denoiser infrastructure"),
@@ -52,8 +52,8 @@ struct NRD : Feature
 	// Per-frame service entry point. Called once at the start of the deferred
 	// pass so every consumer sees consistent guides for this frame.
 	/** @brief Prepares this frame's guides; a_requested false only clears the per-frame state, so no consumer reads stale guides. */
-	void PrepareGuides(bool a_requested, bool a_fullExtent = false);
-	void EnsureResourceExtent(bool a_fullExtent);
+	void PrepareGuides(bool a_requested);
+	void EnsureResourceExtent();
 	bool GetResourceExtent(uint32_t& a_width, uint32_t& a_height) const;
 
 	// True when PrepareGuides has run successfully for this frame. Consumers
@@ -96,7 +96,7 @@ struct NRD : Feature
 	void ApplyReblurSettings(nrd::ReblurSettings& out, const REBLURSettings& in, nrd::CheckerboardMode checkerboard) const;
 
 	// Render an ImGui block for a REBLURSettings instance. Returns true if any
-	// value changed. Centralized so SSGI/SSR (and future consumers) all expose
+	// value changed. Centralized so SSR (and future consumers) all expose
 	// the same controls with the same labels and ranges.
 	bool DrawReblurSettings(REBLURSettings& s, bool showAdvanced, const char* tag);
 
@@ -141,7 +141,7 @@ struct NRD : Feature
 };
 
 // REBLURSettings is consumed by every feature that owns an NRDReblurIntegration
-// instance (ScreenSpaceGI, ScreenSpaceReflections, ...). Its serializer must be
+// instance (ScreenSpaceReflections, ...). Its serializer must be
 // visible in every such translation unit, so the macro lives here, not in NRD.cpp.
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	NRD::REBLURSettings,

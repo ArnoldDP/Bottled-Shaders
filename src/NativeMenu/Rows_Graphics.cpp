@@ -49,7 +49,7 @@ namespace NativeMenu
 		};
 
 		AppendRows(rows, HDRRows());
-		AppendRows(rows, SSGIRows());
+		AppendRows(rows, GIRows());
 		AppendRows(rows, UpscalingRows());
 
 		return rows;

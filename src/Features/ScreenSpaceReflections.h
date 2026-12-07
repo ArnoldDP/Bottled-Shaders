@@ -8,9 +8,8 @@
 
 /**
  * ScreenSpaceReflections: hierarchical Hi-Z screen-space specular ray-march
- * with GGX importance sampling and ReBLUR denoising. Completely standalone —
- * runs whether or not Screen Space GI is enabled, and owns its full pipeline
- * (Hi-Z depth pyramid, specular ray march, NRD specular denoiser instance).
+ * with GGX importance sampling and ReBLUR denoising. Completely standalone:
+ * it owns its full pipeline (Hi-Z depth pyramid, specular ray march, NRD specular denoiser instance).
  *
  * Denoising guides (viewZ, packed normal+roughness, motion vectors) come from
  * the global NRD service; ScreenSpaceReflections only owns its own SSR-specific
