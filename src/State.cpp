@@ -102,8 +102,7 @@ void State::UpdateLightingShaderPermutation(RE::BSShader* a_shader, RE::BSRender
 {
 	constexpr auto additiveLighting = static_cast<uint32_t>(ExtraShaderDescriptors::AdditiveLighting);
 	constexpr auto isEye = static_cast<uint32_t>(ExtraShaderDescriptors::IsEye);
-	constexpr auto noAlphaCoverage = static_cast<uint32_t>(ExtraShaderDescriptors::NoAlphaCoverage);
-	permutationData.ExtraShaderDescriptor &= ~(additiveLighting | isEye | noAlphaCoverage);
+	permutationData.ExtraShaderDescriptor &= ~(additiveLighting | isEye);
 
 	if (IsEyePass(a_shader, a_pass))
 		permutationData.ExtraShaderDescriptor |= isEye;
@@ -112,12 +111,9 @@ void State::UpdateLightingShaderPermutation(RE::BSShader* a_shader, RE::BSRender
 		return;
 
 	auto* alphaProperty = a_pass->geometry->GetGeometryRuntimeData().alphaProperty.get();
-	if (alphaProperty && alphaProperty->GetAlphaBlending()) {
-		auto* shadowState = globals::game::shadowState;
-		if (shadowState && shadowState->GetRuntimeData().depthStencilDepthMode != RE::BSGraphics::DepthStencilDepthMode::kTestEqual)
-			permutationData.ExtraShaderDescriptor |= noAlphaCoverage;
-		if (alphaProperty->GetDestBlendMode() == RE::NiAlphaProperty::AlphaFunction::kOne)
-			permutationData.ExtraShaderDescriptor |= additiveLighting;
+	if (alphaProperty && alphaProperty->GetAlphaBlending() &&
+		alphaProperty->GetDestBlendMode() == RE::NiAlphaProperty::AlphaFunction::kOne) {
+		permutationData.ExtraShaderDescriptor |= additiveLighting;
 	}
 }
 

@@ -843,13 +843,6 @@ namespace SharedData
 		row_major float4x4 ViewProjInverse;
 	};
 
-	struct MeshQualitySettings
-	{
-		float AlphaCoverageStrength;
-		float ShadowTerminatorStrength;
-		float2 pad;
-	};
-
 	struct RadianceCascadesSettings
 	{
 		uint ReplaceAmbient;
@@ -893,7 +886,6 @@ namespace SharedData
 		EyeShadingSettings eyeShadingSettings;
 		IceCoverSettings iceCoverSettings;
 		WaterEffectsSettings waterEffectsSettings;
-		MeshQualitySettings meshQualitySettings;
 		RadianceCascadesSettings radianceCascadesSettings;
 	};
 

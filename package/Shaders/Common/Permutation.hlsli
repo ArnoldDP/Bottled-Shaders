@@ -98,7 +98,6 @@ namespace Permutation
 		static const uint IsGalaxyLayer = (1 << 25);
 		static const uint PlacedEffect = (1 << 26);
 		static const uint CharacterLightEquipment = (1 << 27);
-		static const uint NoAlphaCoverage = (1 << 28);
 		static const uint SnowInactive = (1u << 29);
 	}
 
