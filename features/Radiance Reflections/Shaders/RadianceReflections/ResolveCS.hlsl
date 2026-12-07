@@ -9,34 +9,20 @@
 Texture2D<float> Depth : register(t0);
 Texture2D<float4> NormalRough : register(t1);
 Texture2D<float4> Radiance : register(t2);
-Texture2D<float2> Moments : register(t3);
-Texture2D<float4> Ray : register(t13);
-Texture2D<float2> RayInfo : register(t14);
+Texture2D<float4> Ray : register(t3);
+Texture2D<float2> RayInfo : register(t13);
 
 RWTexture2D<float4> OutReflection : register(u0);
 RWTexture2D<float> OutHitDist : register(u1);
 
 static const uint kReuseTaps = 8;
-static const float kMaxReuseRadius = 3.0;   // work pixels at the roughness cutoff
-static const float kSamplesPerCone = 8.0;   // samples one hit's cone of the lobe stands for
+static const float kMaxReuseRadius = 3.0;  // work pixels at the roughness cutoff
 static const float kMaxExposedLuminance = 16.0;
-static const uint kRadianceMips = 6;
 
-float3 HitRadiance(float2 hitUV, float footprint)
+// Point radiance at the hit: a screen-space cone blur pulls in bright neighbours at the hit's depth that the lobe never sees.
+float3 HitRadiance(float2 hitUV)
 {
-	const float2 hitTexUV = WorkToTexUV(hitUV);
-	const float hitZ = Depth.SampleLevel(samplerPointClamp, hitTexUV, 0);
-	float mip = clamp(log2(max(footprint, 1.0)), 0.0, kRadianceMips - 1.0);
-	// A coarse mip that straddles a depth edge mixes foreground into the hit: step finer until it fits.
-	[loop] for (uint k = 0; k < 2 && mip > 0; ++k)
-	{
-		const float2 m = Moments.SampleLevel(samplerLinearClamp, hitTexUV, mip);
-		const float sigma = sqrt(max(m.y - m.x * m.x, 0));
-		if (abs(hitZ - m.x) + sigma < Thickness + hitZ * 0.02 * (1 + mip))
-			break;
-		mip = max(mip - 1.0, 0.0);
-	}
-	const float3 radiance = Radiance.SampleLevel(samplerLinearClamp, hitTexUV, mip).rgb;
+	const float3 radiance = Radiance.SampleLevel(samplerLinearClamp, WorkToTexUV(hitUV), 0).rgb;
 	const float maxLuminance = kMaxExposedLuminance * PreExposure::InverseScale;
 	const float luminance = Color::RGBToLuminance(radiance);
 	return luminance > maxLuminance ? radiance * (maxLuminance / luminance) : radiance;
@@ -83,7 +69,6 @@ float3 HitRadiance(float2 hitUV, float footprint)
 	const float angle = 2.0 * Math::PI * ((h.x >> 16) / 65536.0 + 0.25 * (FrameIndex & 3));
 	const float2x2 rotation = float2x2(cos(angle), -sin(angle), sin(angle), cos(angle));
 	const float planeTolerance = max(viewZ * 0.02, 1.0);
-	const float pixelsPerUnit = WorkSize.y / abs(NDCToViewMul.y);
 
 	float3 radianceSum = 0;
 	float fallbackSum = 0;
@@ -110,8 +95,7 @@ float3 HitRadiance(float2 hitUV, float footprint)
 		}
 
 		const float4 ray = Ray[q];
-		[branch] if (ray.w <= 0 || geometry < 1e-3)
-			continue;
+		[branch] if (ray.w <= 0 || geometry < 1e-3) continue;
 		const float2 info = RayInfo[q];
 		const bool hit = info.x > 0;
 		const float3 toHit = ray.xyz - P;
@@ -128,12 +112,7 @@ float3 HitRadiance(float2 hitUV, float footprint)
 		[branch] if (hit)
 		{
 			const float distance = length(toHit);
-			float footprint = 0;
-			if (!mirror) {
-				const float solidAngle = 1.0 / (kSamplesPerCone * max(VndfReflectionPdf(alpha2, NdotV, NdotH), 1e-4));
-				footprint = 2.0 * distance * sqrt(solidAngle / Math::PI) * pixelsPerUnit / max(ray.z, 1.0);
-			}
-			radianceSum += w * info.x * HitRadiance(ViewPositionToUV(ray.xyz), footprint);
+			radianceSum += w * info.x * HitRadiance(ViewPositionToUV(ray.xyz));
 			hitDistSum += w * info.x * distance;
 			hitWeightSum += w * info.x;
 		}

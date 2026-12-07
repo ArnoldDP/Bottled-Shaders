@@ -1,5 +1,5 @@
-// Builds the half-resolution inputs: view depth, view normal + roughness, radiance (mip 0), depth
-// moments, the closest-depth pyramid's base level and the world normal kept for next frame's history tests.
+// Builds the half-resolution inputs: view depth, view normal + roughness, radiance, the closest-depth
+// pyramid's base level and the world normal kept for next frame's history tests.
 //
 // Radiance is last frame's composited scene (CaptureCS) reprojected to this frame, so reflections
 // carry the GI and specular the surfaces show on screen. Where it has no match (first frame,
@@ -28,9 +28,8 @@ Texture2D<float3> SrcReflectance : register(t7);
 RWTexture2D<float> OutDepth : register(u0);         // view z
 RWTexture2D<float4> OutNormalRough : register(u1);  // xyz view normal, w roughness
 RWTexture2D<float4> OutRadiance : register(u2);
-RWTexture2D<float2> OutMoments : register(u3);      // view z, view z^2; mip 0 of the depth moments
-RWTexture2D<float> OutHiZ : register(u4);           // closest standard depth of the 2x2 full-resolution pixels
-RWTexture2D<float4> OutNormalWS : register(u5);
+RWTexture2D<float> OutHiZ : register(u3);  // closest standard depth of the 2x2 full-resolution pixels
+RWTexture2D<float4> OutNormalWS : register(u4);
 
 static const float kMaxSlope = 0.2;
 
@@ -42,7 +41,6 @@ static const float kMaxSlope = 0.2;
 	const float depth = SrcDepth.SampleLevel(samplerPointClamp, fullUV, 0);
 	const float viewZ = SharedData::GetScreenDepth(depth);
 	OutDepth[dtid.xy] = viewZ;
-	OutMoments[dtid.xy] = float2(viewZ, viewZ * viewZ);
 
 	// The four full-resolution pixels under this work pixel (the dynamic-resolution region maps 2:1).
 	uint2 srcSize, depthSize;

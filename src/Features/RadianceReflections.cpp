@@ -136,7 +136,7 @@ void RadianceReflections::SetupResources()
 	outputSize[0] = std::max(1u, mainDesc.Width / 2);
 	outputSize[1] = std::max(1u, mainDesc.Height / 2);
 
-	auto makeTex = [&](uint w, uint h, DXGI_FORMAT fmt, uint mips, const char* name, bool rt = false) {
+	auto makeTex = [&](uint w, uint h, DXGI_FORMAT fmt, uint mips, const char* name) {
 		D3D11_TEXTURE2D_DESC desc = {
 			.Width = w,
 			.Height = h,
@@ -145,8 +145,7 @@ void RadianceReflections::SetupResources()
 			.Format = fmt,
 			.SampleDesc = { 1, 0 },
 			.Usage = D3D11_USAGE_DEFAULT,
-			.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS | (rt ? D3D11_BIND_RENDER_TARGET : 0u),
-			.MiscFlags = rt ? (UINT)D3D11_RESOURCE_MISC_GENERATE_MIPS : 0u,
+			.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
 		};
 		auto tex = eastl::make_unique<Texture2D>(desc, name);
 		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
@@ -155,14 +154,12 @@ void RadianceReflections::SetupResources()
 			.Texture2D = { .MostDetailedMip = 0, .MipLevels = mips }
 		};
 		tex->CreateSRV(srvDesc);
-		if (!rt) {
-			D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {
-				.Format = fmt,
-				.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D,
-				.Texture2D = { .MipSlice = 0 }
-			};
-			tex->CreateUAV(uavDesc);
-		}
+		D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {
+			.Format = fmt,
+			.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D,
+			.Texture2D = { .MipSlice = 0 }
+		};
+		tex->CreateUAV(uavDesc);
 		return tex;
 	};
 
@@ -185,35 +182,8 @@ void RadianceReflections::SetupResources()
 	texPrevScene = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::PrevScene");
 	prevSceneValid = false;
 
-	// Radiance keeps its render-target binding for the GenerateMips fallback; per-mip views feed the downsample.
-	texRadiance = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, kRadianceMips, "RadianceReflections::Radiance", true);
-	// Depth moments: float32, since z^2 in game units overflows half floats.
-	texMoments = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R32G32_FLOAT, kRadianceMips, "RadianceReflections::Moments");
+	texRadiance = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceReflections::Radiance");
 
-	auto makeMipViews = [&](Texture2D* tex, DXGI_FORMAT fmt, const char* name,
-							winrt::com_ptr<ID3D11UnorderedAccessView>* uavs, winrt::com_ptr<ID3D11ShaderResourceView>* srvs) {
-		for (uint mip = 0; mip < kRadianceMips; ++mip) {
-			D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {
-				.Format = fmt,
-				.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D,
-				.Texture2D = { .MipSlice = mip }
-			};
-			D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
-				.Format = fmt,
-				.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
-				.Texture2D = { .MostDetailedMip = mip, .MipLevels = 1 }
-			};
-			uavs[mip] = nullptr;
-			srvs[mip] = nullptr;
-			DX::ThrowIfFailed(device->CreateUnorderedAccessView(tex->resource.get(), &uavDesc, uavs[mip].put()));
-			DX::ThrowIfFailed(device->CreateShaderResourceView(tex->resource.get(), &srvDesc, srvs[mip].put()));
-			const std::string viewName = std::format("RadianceReflections::{} mip{}", name, mip);
-			Util::SetResourceName(uavs[mip].get(), (viewName + " UAV").c_str());
-			Util::SetResourceName(srvs[mip].get(), (viewName + " SRV").c_str());
-		}
-	};
-	makeMipViews(texRadiance.get(), DXGI_FORMAT_R16G16B16A16_FLOAT, "Radiance", uavRadianceMips, srvRadianceMips);
-	makeMipViews(texMoments.get(), DXGI_FORMAT_R32G32_FLOAT, "Moments", uavMomentMips, srvMomentMips);
 	texHiZ = makeTex(outputSize[0], outputSize[1], DXGI_FORMAT_R32_FLOAT, kHiZMips, "RadianceReflections::HiZ");
 	for (uint mip = 0; mip < kHiZMips; ++mip) {
 		D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {
@@ -270,8 +240,6 @@ void RadianceReflections::CompileShaders()
 			cs.attach(raw);
 		return cs;
 	};
-	downsampleCS = compile(L"Data\\Shaders\\RadianceReflections\\DownsampleCS.hlsl");
-	downsampleMomentsCS = compile(L"Data\\Shaders\\RadianceReflections\\DownsampleCS.hlsl", { { "MOMENTS", "" } });
 	captureCS = compile(L"Data\\Shaders\\RadianceReflections\\CaptureCS.hlsl");
 	prepCS = compile(L"Data\\Shaders\\RadianceReflections\\PrepCS.hlsl");
 	traceCS = compile(L"Data\\Shaders\\RadianceReflections\\TraceCS.hlsl");
@@ -282,33 +250,6 @@ void RadianceReflections::CompileShaders()
 	packCS = compile(L"Data\\Shaders\\RadianceReflections\\PackCS.hlsl");
 	if (!ShadersReady())
 		logger::warn("[RadianceReflections] A shader failed to compile; the feature stays inactive.");
-}
-
-void RadianceReflections::BuildRadianceMips()
-{
-	auto context = globals::d3d::context;
-	// Expects the linear clamp sampler at s1, as Draw binds it.
-	auto chain = [&](ID3D11ComputeShader* cs, winrt::com_ptr<ID3D11ShaderResourceView>* srvs, winrt::com_ptr<ID3D11UnorderedAccessView>* uavs) {
-		context->CSSetShader(cs, nullptr, 0);
-		ID3D11ShaderResourceView* nullSRV = nullptr;
-		ID3D11UnorderedAccessView* nullUAV = nullptr;
-		for (uint mip = 1; mip < kRadianceMips; ++mip) {
-			const uint w = std::max(1u, (uint)texRadiance->desc.Width >> mip);
-			const uint h = std::max(1u, (uint)texRadiance->desc.Height >> mip);
-			ID3D11ShaderResourceView* source = srvs[mip - 1].get();
-			ID3D11UnorderedAccessView* output = uavs[mip].get();
-			context->CSSetShaderResources(0, 1, &source);
-			context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
-			context->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
-			context->CSSetUnorderedAccessViews(0, 1, &nullUAV, nullptr);
-			context->CSSetShaderResources(0, 1, &nullSRV);
-		}
-	};
-	if (downsampleCS)
-		chain(downsampleCS.get(), srvRadianceMips, uavRadianceMips);
-	else
-		context->GenerateMips(texRadiance->srv.get());
-	chain(downsampleMomentsCS.get(), srvMomentMips, uavMomentMips);
 }
 
 void RadianceReflections::BuildHiZMips()
@@ -417,14 +358,14 @@ void RadianceReflections::Draw()
 	context->CSSetConstantBuffers(5, 1, &sharedData);
 	context->CSSetSamplers(0, 3, samplers);
 
-	ID3D11ShaderResourceView* nullSRVs[15] = {};
-	ID3D11UnorderedAccessView* nullUAVs[6] = {};
+	ID3D11ShaderResourceView* nullSRVs[14] = {};
+	ID3D11UnorderedAccessView* nullUAVs[5] = {};
 	auto unbind = [&]() {
-		context->CSSetShaderResources(0, 15, nullSRVs);
-		context->CSSetUnorderedAccessViews(0, 6, nullUAVs, nullptr);
+		context->CSSetShaderResources(0, 14, nullSRVs);
+		context->CSSetUnorderedAccessViews(0, 5, nullUAVs, nullptr);
 	};
 
-	// Prep: half-resolution depth, normal, roughness and radiance, then the radiance and depth-pyramid mips.
+	// Prep: half-resolution depth, normal, roughness and radiance, then the depth-pyramid mips.
 	{
 		TracyD3D11Zone(globals::state->tracyCtx, "RadianceReflections - Prep");
 		ProfilePass profilePass("RadianceReflections::Prep");
@@ -438,22 +379,18 @@ void RadianceReflections::Draw()
 			prevNormalWS->srv.get(),
 			rts[REFLECTANCE].SRV,
 		};
-		ID3D11UnorderedAccessView* uavs[] = { depth->uav.get(), texNormalRough->uav.get(), uavRadianceMips[0].get(), uavMomentMips[0].get(), uavHiZMips[0].get(), normalWS->uav.get() };
+		ID3D11UnorderedAccessView* uavs[] = { depth->uav.get(), texNormalRough->uav.get(), texRadiance->uav.get(), uavHiZMips[0].get(), normalWS->uav.get() };
 		context->CSSetShaderResources(0, ARRAYSIZE(srvs), srvs);
 		context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
 		// Under dynamic resolution only the top-left WorkSize region is written; clear the rest so
-		// its stale contents never reach the mip chains.
+		// stale depth never reaches the HiZ mips.
 		if (workW < outputSize[0] || workH < outputSize[1]) {
-			const float zero[4] = {};
 			const float farDepth[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
-			context->ClearUnorderedAccessViewFloat(uavRadianceMips[0].get(), zero);
-			context->ClearUnorderedAccessViewFloat(uavMomentMips[0].get(), zero);
 			context->ClearUnorderedAccessViewFloat(uavHiZMips[0].get(), farDepth);
 		}
 		context->CSSetShader(prepCS.get(), nullptr, 0);
 		context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
 		unbind();
-		BuildRadianceMips();
 		BuildHiZMips();
 	}
 
@@ -475,11 +412,10 @@ void RadianceReflections::Draw()
 		TracyD3D11Zone(globals::state->tracyCtx, "RadianceReflections - Resolve");
 		ProfilePass profilePass("RadianceReflections::Resolve");
 		ID3D11ShaderResourceView* srvs[] = {
-			depth->srv.get(), texNormalRough->srv.get(), texRadiance->srv.get(), texMoments->srv.get(),
+			depth->srv.get(), texNormalRough->srv.get(), texRadiance->srv.get(), texRay->srv.get(),
 			probes.interiorFaces[0], probes.interiorFaces[1], probes.interiorFaces[2],
 			probes.interiorFaces[3], probes.interiorFaces[4], probes.interiorFaces[5],
-			probes.interiorInfo, probes.farLayer, rcLight,
-			texRay->srv.get(), texRayInfo->srv.get()
+			probes.interiorInfo, probes.farLayer, rcLight, texRayInfo->srv.get()
 		};
 		ID3D11UnorderedAccessView* uavs[] = { texReflection->uav.get(), texHitDist->uav.get() };
 		context->CSSetShaderResources(0, ARRAYSIZE(srvs), srvs);

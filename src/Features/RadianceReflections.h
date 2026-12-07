@@ -58,8 +58,7 @@ struct RadianceReflections : public Feature
 	} settings;
 
 private:
-	static constexpr uint kRadianceMips = 6;  ///< Mirrors kRadianceMips in ResolveCS.hlsl.
-	static constexpr uint kHiZMips = 7;       ///< Mirrors kHiZMips in Common.hlsli.
+	static constexpr uint kHiZMips = 7;  ///< Mirrors kHiZMips in Common.hlsli.
 
 	struct alignas(16) PassCB
 	{
@@ -89,40 +88,33 @@ private:
 	static_assert(sizeof(PassCB) % 16 == 0, "PassCB must be 16-byte aligned");
 
 	void CompileShaders();
-	/// Builds the radiance and depth-moment mips from mip 0. Radiance falls back to GenerateMips if the tent shader failed.
-	void BuildRadianceMips();
 	void BuildHiZMips();
 	/// Clamps settings read from disk or the menu into their valid ranges.
 	void ValidateSettings();
-	bool ShadersReady() const { return prepCS && traceCS && resolveCS && hizCS && temporalCS && spatialCS && packCS && downsampleMomentsCS; }
+	bool ShadersReady() const { return prepCS && traceCS && resolveCS && hizCS && temporalCS && spatialCS && packCS; }
 	static constexpr int kMaxSpatialPasses = 3;
 
 	eastl::unique_ptr<ConstantBuffer> passCB = nullptr;
 	eastl::unique_ptr<Texture2D> texDepth[2] = { nullptr, nullptr };  ///< Half res view z; this frame and last.
-	eastl::unique_ptr<Texture2D> texNormalRough = nullptr;  ///< Half res view normal and roughness.
-	eastl::unique_ptr<Texture2D> texRadiance = nullptr;     ///< Half res lit radiance with a mip chain.
-	winrt::com_ptr<ID3D11UnorderedAccessView> uavRadianceMips[kRadianceMips];  ///< One per mip, for the downsample.
-	winrt::com_ptr<ID3D11ShaderResourceView> srvRadianceMips[kRadianceMips];   ///< One per mip, for the downsample.
-	eastl::unique_ptr<Texture2D> texMoments = nullptr;  ///< Half res view z and z^2 with the radiance's mip chain, so the trace can tell what each radiance mip averaged.
-	winrt::com_ptr<ID3D11UnorderedAccessView> uavMomentMips[kRadianceMips];  ///< One per mip, for the downsample.
-	winrt::com_ptr<ID3D11ShaderResourceView> srvMomentMips[kRadianceMips];   ///< One per mip, for the downsample.
-	eastl::unique_ptr<Texture2D> texHiZ = nullptr;  ///< Half res closest standard depth with mips, for the trace.
+	eastl::unique_ptr<Texture2D> texNormalRough = nullptr;            ///< Half res view normal and roughness.
+	eastl::unique_ptr<Texture2D> texRadiance = nullptr;               ///< Half res lit radiance the hits read.
+	eastl::unique_ptr<Texture2D> texHiZ = nullptr;                    ///< Half res closest standard depth with mips, for the trace.
 	winrt::com_ptr<ID3D11UnorderedAccessView> uavHiZMips[kHiZMips];
 	winrt::com_ptr<ID3D11ShaderResourceView> srvHiZMips[kHiZMips];
 	eastl::unique_ptr<Texture2D> texNormalWS[2] = { nullptr, nullptr };  ///< Half res world normal; this frame and last.
-	eastl::unique_ptr<Texture2D> texRay = nullptr;      ///< Per work pixel: hit position or ray direction, and pdf.
-	eastl::unique_ptr<Texture2D> texRayInfo = nullptr;  ///< Per work pixel: hit confidence and fallback visibility.
-	eastl::unique_ptr<Texture2D> texReflection = nullptr;   ///< Half res resolved reflection (premultiplied) and cubemap weight, this frame.
+	eastl::unique_ptr<Texture2D> texRay = nullptr;                       ///< Per work pixel: hit position or ray direction, and pdf.
+	eastl::unique_ptr<Texture2D> texRayInfo = nullptr;                   ///< Per work pixel: hit confidence and fallback visibility.
+	eastl::unique_ptr<Texture2D> texReflection = nullptr;                ///< Half res resolved reflection (premultiplied) and cubemap weight, this frame.
 	eastl::unique_ptr<Texture2D> texHistory[2] = { nullptr, nullptr };   ///< Half res temporal accumulation; this frame and last.
 	eastl::unique_ptr<Texture2D> texFiltered[2] = { nullptr, nullptr };  ///< Ping-pong targets of the spatial passes.
-	eastl::unique_ptr<Texture2D> texStats[2] = { nullptr, nullptr };  ///< Half res frames accumulated and spread over time (luminance, cubemap weight); this frame and last.
-	int current = 0;  ///< Which of the history pairs is written this frame.
+	eastl::unique_ptr<Texture2D> texStats[2] = { nullptr, nullptr };     ///< Half res frames accumulated and spread over time (luminance, cubemap weight); this frame and last.
+	int current = 0;                                                     ///< Which of the history pairs is written this frame.
 	bool hasHistory = false;
-	eastl::unique_ptr<Texture2D> texHitDist = nullptr;   ///< Half res ray length to the hit, this frame.
-	eastl::unique_ptr<Texture2D> texPrevScene = nullptr; ///< Half res composited scene of last frame, linear (CaptureCS).
-	bool prevSceneValid = false;  ///< Whether texPrevScene holds last frame's scene.
-	bool drawnThisFrame = false;  ///< Draw ran since the last capture, so the pass constants are this frame's.
-	eastl::unique_ptr<Texture2D> texPacked = nullptr;       ///< Full res reflection for the deferred composite.
+	eastl::unique_ptr<Texture2D> texHitDist = nullptr;    ///< Half res ray length to the hit, this frame.
+	eastl::unique_ptr<Texture2D> texPrevScene = nullptr;  ///< Half res composited scene of last frame, linear (CaptureCS).
+	bool prevSceneValid = false;                          ///< Whether texPrevScene holds last frame's scene.
+	bool drawnThisFrame = false;                          ///< Draw ran since the last capture, so the pass constants are this frame's.
+	eastl::unique_ptr<Texture2D> texPacked = nullptr;     ///< Full res reflection for the deferred composite.
 	bool packedReady = false;
 	winrt::com_ptr<ID3D11SamplerState> pointSampler = nullptr;
 	winrt::com_ptr<ID3D11SamplerState> linearSampler = nullptr;
@@ -134,9 +126,7 @@ private:
 	winrt::com_ptr<ID3D11ComputeShader> temporalCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> spatialCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> packCS = nullptr;
-	winrt::com_ptr<ID3D11ComputeShader> downsampleCS = nullptr;         ///< Tent-filtered radiance mips; GenerateMips stands in when it fails to compile.
-	winrt::com_ptr<ID3D11ComputeShader> downsampleMomentsCS = nullptr;  ///< The same tent over the depth moments; required.
-	winrt::com_ptr<ID3D11ComputeShader> captureCS = nullptr;            ///< Optional: without it reflections show the lit diffuse target.
+	winrt::com_ptr<ID3D11ComputeShader> captureCS = nullptr;  ///< Optional: without it reflections show the lit diffuse target.
 	uint outputSize[2] = { 0, 0 };
 	uint captureSize[2] = { 0, 0 };  ///< Work grid of the frame last traced, for the capture.
 };
