@@ -802,7 +802,8 @@ namespace SharedData
 		float CausticsDispersion;
 		float ParallaxStrength;
 		uint ParallaxQuality;
-		float2 pad0;
+		uint TracedReflections;
+		float pad0;
 	};
 
 	struct EyeShadingSettings

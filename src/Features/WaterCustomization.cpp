@@ -19,7 +19,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	CausticsSpeed,
 	CausticsDispersion,
 	ParallaxStrength,
-	ParallaxQuality)
+	ParallaxQuality,
+	TracedReflections)
 
 void WaterCustomization::Sanitize(Settings& a_settings)
 {
@@ -52,6 +53,9 @@ void WaterCustomization::DrawSettings()
 	ImGui::SliderFloat(T(TKEY("reflection_amount"), "Reflection Amount"), &settings.ReflectionAmount, 0.0f, kAmountMax, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("reflection_amount_tooltip"), "Scales environment, cubemap and screen-space reflections on water."));
+	ImGui::Checkbox(T(TKEY("traced_reflections"), "Traced Reflections"), &settings.TracedReflections);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("traced_reflections_tooltip"), "Traces each reflection through the depth buffer and reflects what is on screen, where the game's own water reflections are missing or blurred. Costs some GPU time on screens full of water."));
 	ImGui::SliderFloat(T(TKEY("refraction_amount"), "Refraction Amount"), &settings.RefractionAmount, 0.0f, kAmountMax, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("refraction_amount_tooltip"), "Scales the distortion applied to the scene viewed through water."));
@@ -132,6 +136,7 @@ WaterCustomization::PerFrame WaterCustomization::GetCommonBufferData() const
 		.CausticsDispersion = s.CausticsDispersion,
 		.ParallaxStrength = s.ParallaxStrength,
 		.ParallaxQuality = static_cast<uint>(s.ParallaxQuality),
+		.TracedReflections = loaded && s.TracedReflections ? 1u : 0u,
 		.pad0 = {},
 	};
 }

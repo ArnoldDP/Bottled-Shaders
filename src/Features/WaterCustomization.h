@@ -3,10 +3,7 @@
 #include "Buffer.h"
 #include "FeatureCategories.h"
 
-/**
- * @brief User controls for water reflections, refraction, tint, waves, caustics and parallax.
- * Every control is a multiplier or range that is neutral at its default, so the feature changes nothing until a slider moves.
- */
+/** @brief User controls for water reflections, refraction, tint, waves, caustics and parallax. */
 struct WaterCustomization : Feature
 {
 	virtual inline std::string GetName() override { return "Water Customization"; }
@@ -20,7 +17,8 @@ struct WaterCustomization : Feature
 			{ T("feature.water_customization.key_feature_1", "Brightness, reflection, refraction, sun highlight and wave strength"),
 				T("feature.water_customization.key_feature_2", "Fresnel range and water tint over the refracted scene"),
 				T("feature.water_customization.key_feature_3", "Caustics strength, tiling, speed and colour dispersion"),
-				T("feature.water_customization.key_feature_4", "Water parallax strength and quality") } };
+				T("feature.water_customization.key_feature_4", "Water parallax strength and quality"),
+				T("feature.water_customization.key_feature_5", "Traced screen-space reflections of the scene") } };
 	}
 
 	static constexpr float kBrightnessMax = 2.0f;
@@ -49,6 +47,7 @@ struct WaterCustomization : Feature
 		float CausticsDispersion = 1.0f;
 		float ParallaxStrength = 1.0f;
 		int ParallaxQuality = 16;
+		bool TracedReflections = true;
 	} settings;
 
 	/** @brief Feature buffer data, matching WaterCustomizationSettings in SharedData.hlsli. */
@@ -68,7 +67,8 @@ struct WaterCustomization : Feature
 		float CausticsDispersion;
 		float ParallaxStrength;
 		uint ParallaxQuality;
-		float2 pad0;
+		uint TracedReflections;
+		float pad0;
 	};
 	STATIC_ASSERT_ALIGNAS_16(PerFrame);
 
