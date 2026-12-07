@@ -454,9 +454,9 @@ void RadianceCascades::SetupResources()
 		Util::SetResourceName(uavGroundAlbedoMip0.get(), "RadianceCascades::GroundAlbedo UAV mip0");
 	}
 
-	// Albedo map: four fixed-point sums per world cell for the splat, and the ping-ponged running
+	// Albedo map: five fixed-point sums per world cell for the splat, and the ping-ponged running
 	// averages with one extra row for the screen-wide average.
-	texAlbedoSplat = MakeTexture(kAlbedoCells * 4, kAlbedoCells, DXGI_FORMAT_R32_UINT, 1, "RadianceCascades::AlbedoSplat");
+	texAlbedoSplat = MakeTexture(kAlbedoCells * 5, kAlbedoCells, DXGI_FORMAT_R32_UINT, 1, "RadianceCascades::AlbedoSplat");
 	texAlbedoMap[0] = MakeTexture(kAlbedoCells, kAlbedoCells + 1, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceCascades::AlbedoMapA");
 	texAlbedoMap[1] = MakeTexture(kAlbedoCells, kAlbedoCells + 1, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceCascades::AlbedoMapB");
 	albedoMapValid = false;

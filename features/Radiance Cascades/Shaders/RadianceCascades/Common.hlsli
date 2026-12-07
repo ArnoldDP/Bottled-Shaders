@@ -87,6 +87,8 @@ uint ProbeSpacing0() { return kProbeSpacing0; }
 static const int kAlbedoCells = 256;
 static const float kAlbedoCellSize = 64.0;  // game units; the map reaches past the terrain trace's 8000
 static const float kAlbedoSplatScale = 1024.0;
+static const float kAlbedoHistory = 20.0;   // frames of weight an albedo map cell averages over
+static const float kAlbedoConfident = 8.0;  // accumulated weight at which a cell no longer leans on the screen-wide average
 
 // Texel of the albedo map that holds world cell `cell`; kAlbedoCells is a power of two, so the mask
 // is a modulo that stays positive for negative cells.

@@ -320,7 +320,7 @@ private:
 	winrt::com_ptr<ID3D11ComputeShader> farCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> albedoSplatCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> albedoMapCS = nullptr;
-	eastl::unique_ptr<Texture2D> texAlbedoSplat = nullptr;                ///< Per-frame fixed-point albedo sums, four texels per map cell.
+	eastl::unique_ptr<Texture2D> texAlbedoSplat = nullptr;                ///< Per-frame fixed-point albedo sums, five texels per map cell.
 	eastl::unique_ptr<Texture2D> texAlbedoMap[2] = { nullptr, nullptr };  ///< Ping-pong top-down albedo per world cell, plus a row for the screen-wide average.
 	int albedoMapCurrent = 0;                                             ///< Which albedo map holds this frame's result.
 	int albedoOrigin[2] = { 0, 0 };                                       ///< World cell of the map's lowest corner when it was last updated.
