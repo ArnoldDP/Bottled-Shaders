@@ -436,14 +436,6 @@ namespace SharedData
 		uint3 _padding;
 	};
 
-	struct SSRSettings
-	{
-		uint Enabled;
-		float SpecularMult;
-		float SpecCubemapMult;
-		uint pad0;
-	};
-
 	struct FireColorSettings
 	{
 		float ColorPreservation;
@@ -894,7 +886,6 @@ namespace SharedData
 		RainRefractionSettings rainRefractionSettings;
 		NightEyeSettings nightEyeSettings;
 		ProceduralNightSkySettings proceduralNightSkySettings;
-		SSRSettings ssrSettings;
 		FireColorSettings fireColorSettings;
 		PhysSkyData physSkyData;
 		ViewAtmosphereSettings viewAtmosphereSettings;

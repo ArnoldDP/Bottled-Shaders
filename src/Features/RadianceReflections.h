@@ -2,7 +2,7 @@
 
 #include "Buffer.h"
 
-/// Screen-space reflections with GGX lobes from ray reuse and its own temporal and spatial filter. Reflects only while Screen Space Reflections is off.
+/// Screen-space reflections with GGX lobes from ray reuse and its own temporal and spatial filter.
 struct RadianceReflections : public Feature
 {
 	virtual inline std::string GetName() override { return "Radiance Reflections"; }
@@ -36,7 +36,7 @@ struct RadianceReflections : public Feature
 	/** @brief Keeps this frame's composited scene for the next frame's reflections. Called right after the deferred composite. */
 	void CaptureScene(ID3D11ShaderResourceView* composited);
 
-	/** @brief True when this frame's result reaches the composite: enabled, shaders compiled, and Screen Space Reflections off. */
+	/** @brief True when this frame's result reaches the composite: enabled, shaders compiled, and Dynamic Cubemaps loaded. */
 	bool Reflects() const;
 
 	/** @brief Full-resolution reflection (rgb) and confidence (a) for the deferred composite, or null when not reflecting this frame. */

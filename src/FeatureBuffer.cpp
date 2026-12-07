@@ -22,7 +22,6 @@
 #include "Features/ProceduralNightSky.h"
 #include "Features/RadianceCascades.h"
 #include "Features/RainRefraction.h"
-#include "Features/ScreenSpaceReflections.h"
 #include "Features/Skin.h"
 #include "Features/SnowCover.h"
 #include "Features/Skylighting.h"
@@ -88,7 +87,6 @@ std::pair<unsigned char*, size_t> GetFeatureBufferData(bool a_inWorld)
 		globals::features::rainRefraction.GetCommonBufferData(),
 		globals::features::nightEye.GetCommonBufferData(),
 		globals::features::proceduralNightSky.GetCommonBufferData(),
-		globals::features::screenSpaceReflections.GetCommonBufferData(),
 		globals::state->GetFireColorBufferData(),
 		globals::features::physicalSky.cbData,
 		globals::features::viewAtmosphere.settings,

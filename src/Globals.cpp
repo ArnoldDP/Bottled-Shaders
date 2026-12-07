@@ -31,7 +31,6 @@
 #include "Features/LightLimitFix.h"
 #include "Features/LinearLighting.h"
 #include "Features/MeshQuality.h"
-#include "Features/NRD.h"
 #include "Features/NightEye.h"
 #include "Features/ParticleSim.h"
 #include "Features/PerformanceOverlay.h"
@@ -46,7 +45,6 @@
 #include "Features/ReverseZ.h"
 #include "Features/RadianceCascades.h"
 #include "Features/RadianceReflections.h"
-#include "Features/ScreenSpaceReflections.h"
 #include "Features/ScreenSpaceShadows.h"
 #include "Features/ScreenshotFeature.h"
 #include "Features/Skin.h"
@@ -104,10 +102,8 @@ namespace globals
 		InteriorSun interiorSun{};
 		PhysicalSky physicalSky{};
 		RainRefraction rainRefraction{};
-		NRD nrd{};
 		RadianceCascades radianceCascades{};
 		RadianceReflections radianceReflections{};
-		ScreenSpaceReflections screenSpaceReflections{};
 		ScreenSpaceShadows screenSpaceShadows{};
 		Skylighting skylighting{};
 		TerrainVariation terrainVariation{};

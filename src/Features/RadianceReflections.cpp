@@ -3,7 +3,6 @@
 #include "Deferred.h"
 #include "Features/DynamicCubemaps.h"
 #include "Features/RadianceCascades.h"
-#include "Features/ScreenSpaceReflections.h"
 #include "Globals.h"
 #include "Profiler.h"
 #include "State.h"
@@ -73,12 +72,8 @@ void RadianceReflections::DrawSettings()
 	ImGui::Checkbox(T(TKEY("enabled"), "Enabled"), &settings.Enabled);
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("enabled_tooltip"), "Experimental low-cost reflections."));
-	if (settings.Enabled && !Reflects() && ShadersReady()) {
-		const char* reason = globals::features::dynamicCubemaps.loaded ?
-		                         T(TKEY("ssr_on"), "Not reflecting: turn off Screen Space Reflections, which provides its own reflections.") :
-		                         T(TKEY("needs_cubemaps"), "Not reflecting: needs Dynamic Cubemaps, whose reflections it refines.");
-		ImGui::TextColored(ImGui::GetStyle().Colors[ImGuiCol_PlotHistogram], "%s", reason);
-	}
+	if (settings.Enabled && !Reflects() && ShadersReady())
+		ImGui::TextColored(ImGui::GetStyle().Colors[ImGuiCol_PlotHistogram], "%s", T(TKEY("needs_cubemaps"), "Not reflecting: needs Dynamic Cubemaps, whose reflections it refines."));
 
 	ImGui::SliderFloat(T(TKEY("max_distance"), "Ray Length"), &settings.MaxDistance, 50.0f, 10000.0f, "%.0f");
 	if (auto _tt = Util::HoverTooltipWrapper())
@@ -278,9 +273,8 @@ void RadianceReflections::BuildHiZMips()
 
 bool RadianceReflections::Reflects() const
 {
-	const auto& ssr = globals::features::screenSpaceReflections;
 	// The deferred composite applies the result only within its Dynamic Cubemaps block.
-	return loaded && settings.Enabled && ShadersReady() && globals::features::dynamicCubemaps.loaded && !(ssr.loaded && ssr.settings.Enabled);
+	return loaded && settings.Enabled && ShadersReady() && globals::features::dynamicCubemaps.loaded;
 }
 
 ID3D11ShaderResourceView* RadianceReflections::GetCompositeSRV() const

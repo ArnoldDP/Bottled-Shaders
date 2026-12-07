@@ -14,7 +14,6 @@ namespace E11Handoff
 		CloudShadows,
 		HeightFog,
 		RadianceCascades,
-		SSR,
 		PhysicalSky,
 		Count
 	};

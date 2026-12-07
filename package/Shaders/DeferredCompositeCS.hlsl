@@ -72,10 +72,6 @@ float2 UpsampleCapsuleOcclusion(uint2 pixel)
 #	include "Skylighting/Skylighting.hlsli"
 #endif
 
-#if defined(SSR)
-#	include "NRD/NRDReblurSH.hlsli"
-#endif
-
 #if defined(DEBUG_VIEW)
 cbuffer DeferredDebugCB : register(b13)
 {
@@ -92,7 +88,7 @@ float GetSpecularOcclusionFromAmbientOcclusion(float NdotV, float ao, float roug
 #if defined(RADIANCE_REFLECTIONS)
 // Radiance Reflections at full resolution: rgb traced specular radiance already weighted by its
 // confidence (linear), w the weight left for the cubemap (lowered where rays hit the back of a
-// surface). Bound only while it reflects (Screen Space Reflections off); an unbound slot reports zero size.
+// surface). Bound only while it reflects; an unbound slot reports zero size.
 Texture2D<float4> RrTexture : register(t27);
 
 bool RrActive()
@@ -151,16 +147,6 @@ float4 SampleRcSkin(uint2 pixCoord, out float3 ambient)
 	}
 	ambient /= max(totalWeight, EPSILON_DIVISION);
 	return sum / max(totalWeight, EPSILON_DIVISION);
-}
-#endif
-
-#if defined(SSR)
-Texture2D<float4> SsrTexture : register(t13);
-
-void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out float normHitDist)
-{
-	float4 data = SsrTexture[pixCoord];
-	REBLUR_BackEnd_UnpackRadianceAndNormHitDist(data, specularRadiance, normHitDist);
 }
 #endif
 
@@ -232,18 +218,6 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 	float3 reflectance = ReflectanceTexture[dispatchID.xy];
 	const bool hasReflectance = any(reflectance > 0.0);
 	bool needsCubemapSpecular = hasReflectance;
-#	if defined(SSR)
-	float3 tracedSpecular = 0.0;
-	float tracedAvailability = 0.0;
-	if (hasReflectance && SharedData::ssrSettings.Enabled != 0) {
-		float specNormHitDist;
-		SampleSSRTracedSpecular(dispatchID.xy, tracedSpecular, specNormHitDist);
-		tracedAvailability = saturate(specNormHitDist / NRD_EPS);
-#		if !defined(DEBUG_VIEW)
-		needsCubemapSpecular = tracedAvailability < 1.0;
-#		endif
-	}
-#	endif
 #endif
 
 	const bool notSky = abs(depth - FrameBuffer::FarPlaneDepth()) > 1e-6;
@@ -469,11 +443,6 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 #	endif
 		}
 
-#	if defined(SSR)
-		if (SharedData::ssrSettings.Enabled != 0)
-			finalIrradiance = lerp(finalIrradiance * SharedData::ssrSettings.SpecCubemapMult, tracedSpecular, tracedAvailability);
-#	endif
-
 #	if defined(RADIANCE_CASCADES)
 		if (rcActive)
 			finalIrradiance *= GetSpecularOcclusionFromAmbientOcclusion(saturate(dot(normalWS, V)), ao, roughness);
@@ -550,10 +519,8 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 			color = 0;
 #	endif
 		} else if (DebugView == 9) {
-#	if defined(SSR)
-			float normHitDist;
-			REBLUR_BackEnd_UnpackRadianceAndNormHitDist(SsrTexture[dispatchID.xy], color, normHitDist);
-			color = ColorManagement::LinearToScene(max(color, 0));
+#	if defined(RADIANCE_REFLECTIONS)
+			color = RrActive() ? ColorManagement::LinearToScene(max(RrTexture[dispatchID.xy].rgb, 0)) : 0;
 #	else
 			color = 0;
 #	endif

@@ -69,10 +69,6 @@ namespace SceneSettingsPolicy
 		{ "PostProcessing", "Color Grading and Tone Mapping", "currentTonemapper" },
 		{ "PostProcessing", "Color Grading and Tone Mapping", "tonemapParams" },
 		{ "PostProcessing", "Motion Blur", "VelocityScale" },
-		// Shader defines or a denoiser instance: a change recompiles on the render thread.
-		{ "ScreenSpaceReflections", "Enabled" },
-		{ "ScreenSpaceReflections", "HalfRes" },
-		{ "ScreenSpaceReflections", "EnableREBLUR" },
 		{ "Upscaling", "streamlineLogLevel" },
 		{ "VolumetricLighting" },
 		{ "ViewAtmosphere" },
@@ -86,7 +82,6 @@ namespace SceneSettingsPolicy
 		{ "PhysicalSky" },
 		{ "PostProcessing" },
 		{ "RadianceCascades" },
-		{ "ScreenSpaceReflections" },
 		{ "ScreenSpaceShadows" },
 		{ "SubsurfaceScattering" },
 	};

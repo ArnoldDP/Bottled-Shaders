@@ -2,7 +2,7 @@
 
 #include "Features/DynamicCubemaps.h"
 #include "Features/RadianceCascades.h"
-#include "Features/ScreenSpaceReflections.h"
+#include "Features/RadianceReflections.h"
 #include "Globals.h"
 #include "I18n/I18n.h"
 
@@ -26,26 +26,19 @@ namespace
 		return !rc.appliedE11Overlay.active && NativeMenu::IsFeatureEditable(rc.GetShortName());
 	}
 
-	float __stdcall GetSSREnabled()
+	float __stdcall GetRadianceReflectionsEnabled()
 	{
-		return globals::features::screenSpaceReflections.settings.Enabled ? 1.0f : 0.0f;
+		return globals::features::radianceReflections.settings.Enabled ? 1.0f : 0.0f;
 	}
 
-	void __stdcall SetSSREnabled(float v)
+	void __stdcall SetRadianceReflectionsEnabled(float v)
 	{
-		auto& ssr = globals::features::screenSpaceReflections;
-		const bool enabled = v != 0.0f;
-		if (ssr.settings.Enabled == enabled)
-			return;
-		ssr.settings.Enabled = enabled;
-		ssr.userSettings.Enabled = enabled;
-		ssr.queuedEnabledChange = true;
+		globals::features::radianceReflections.settings.Enabled = v != 0.0f;
 	}
 
-	bool __stdcall IsSSREditable()
+	bool __stdcall IsRadianceReflectionsEditable()
 	{
-		auto& ssr = globals::features::screenSpaceReflections;
-		return !ssr.appliedE11Overlay.active && NativeMenu::IsFeatureEditable(ssr.GetShortName());
+		return NativeMenu::IsFeatureEditable(globals::features::radianceReflections.GetShortName());
 	}
 }
 
@@ -62,12 +55,12 @@ namespace NativeMenu
 				&IsRadianceCascadesEditable));
 		}
 
-		if (globals::features::screenSpaceReflections.loaded && globals::features::dynamicCubemaps.loaded) {
-			rows.push_back(Checkbox(T("feature.screen_space_reflections.name", "Screen Space Reflections"), &GetSSREnabled, &SetSSREnabled,
-				ScreenSpaceReflections::Settings{}.Enabled ? 1.0f : 0.0f,
-				T("feature.screen_space_reflections.native_menu_description",
+		if (globals::features::radianceReflections.loaded && globals::features::dynamicCubemaps.loaded) {
+			rows.push_back(Checkbox(T("feature.radiance_reflections.name", "Radiance Reflections"), &GetRadianceReflectionsEnabled, &SetRadianceReflectionsEnabled,
+				RadianceReflections::Settings{}.Enabled ? 1.0f : 0.0f,
+				T("feature.radiance_reflections.native_menu_description",
 					"Reflects nearby objects on screen in glossy surfaces, falling back to the dynamic cubemaps where rays leave the screen."),
-				&IsSSREditable));
+				&IsRadianceReflectionsEditable));
 		}
 		return rows;
 	}

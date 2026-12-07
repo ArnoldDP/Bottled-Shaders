@@ -35,7 +35,7 @@ struct RadianceCascades : public Feature
 	virtual void SetupResources() override;
 	virtual void ClearShaderCache() override;
 
-	/** @brief Runs the GI layers for this frame. Called from the deferred pass before Screen Space Reflections. */
+	/** @brief Runs the GI layers for this frame. Called from the deferred pass before Radiance Reflections. */
 	void Draw();
 
 	/** @brief Irradiance (rgb) and ambient visibility (a), or nullptr when the feature is off. */

@@ -15,7 +15,6 @@ namespace E11Handoff
 			"CloudShadows",
 			"ExponentialHeightFog",
 			"RadianceCascades",
-			"ScreenSpaceReflections",
 			"PhysicalSky"
 		};
 
@@ -34,8 +33,6 @@ namespace E11Handoff
 			E11Setting{ Feature::CloudShadows, "EFFECT", "EnableCloudShadows" },
 			E11Setting{ Feature::RadianceCascades, "SSAO_SSIL", {} },
 			E11Setting{ Feature::RadianceCascades, "EFFECT", "EnableAmbientOcclusion" },
-			E11Setting{ Feature::SSR, "REFLECTION", {} },
-			E11Setting{ Feature::SSR, "EFFECT", "EnableReflection" },
 			E11Setting{ Feature::HeightFog, "ENVIRONMENT", "FogColorMultiplier" },
 			E11Setting{ Feature::HeightFog, "ENVIRONMENT", "FogColorCurve" },
 			E11Setting{ Feature::HeightFog, "ENVIRONMENT", "FogAmountMultiplier" },

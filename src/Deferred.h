@@ -65,7 +65,7 @@ public:
 		Diffuse,
 		Specular,
 		IndirectLight,
-		SSR,
+		Reflections,
 		DynamicCubemaps,
 		DiffuseLighting,
 		AmbientOcclusion,
