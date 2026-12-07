@@ -94,6 +94,12 @@
 #define ICON_TI_RESTORE "\xef\xab\xbd"	// U+fafd
 #define ICON_TI_LOCK_OPEN_2 "\xef\xba\xa8"	// U+fea8
 #define ICON_TI_MOOD_SPARK "\xef\xbe\xb2"	// U+ffb2
+#define ICON_TI_DEVICE_DESKTOP "\xee\xaa\x89"	// U+ea89
+#define ICON_TI_SHADOW "\xee\xbb\x98"	// U+eed8
+#define ICON_TI_TEXTURE "\xef\x94\x9b"	// U+f51b
+#define ICON_TI_MOUNTAIN "\xee\xbe\x97"	// U+ef97
+#define ICON_TI_PLANT_2 "\xee\xb5\xbe"	// U+ed7e
+#define ICON_TI_SETTINGS_OFF "\xef\x86\x9f"	// U+f19f
 
 // Inclusive [min,max] pairs for ImFontAtlas::AddFontFromFileTTF glyphRanges (0-terminated).
 inline constexpr unsigned short ICON_TI_GLYPH_RANGES[] = {
@@ -113,6 +119,7 @@ inline constexpr unsigned short ICON_TI_GLYPH_RANGES[] = {
 	0xea74, 0xea74,
 	0xea76, 0xea76,
 	0xea7a, 0xea7a,
+	0xea89, 0xea89,
 	0xea95, 0xea95,
 	0xea97, 0xea97,
 	0xea99, 0xea99,
@@ -156,20 +163,25 @@ inline constexpr unsigned short ICON_TI_GLYPH_RANGES[] = {
 	0xed45, 0xed45,
 	0xed46, 0xed46,
 	0xed5f, 0xed5f,
+	0xed7e, 0xed7e,
 	0xede9, 0xede9,
+	0xeed8, 0xeed8,
 	0xeef7, 0xeef7,
 	0xef18, 0xef18,
+	0xef97, 0xef97,
 	0xf004, 0xf004,
 	0xf005, 0xf005,
 	0xf00b, 0xf00b,
 	0xf014, 0xf014,
 	0xf180, 0xf180,
+	0xf19f, 0xf19f,
 	0xf1f4, 0xf1f4,
 	0xf1f6, 0xf1f6,
 	0xf1ff, 0xf1ff,
 	0xf226, 0xf226,
 	0xf237, 0xf237,
 	0xf2b1, 0xf2b1,
+	0xf51b, 0xf51b,
 	0xf548, 0xf548,
 	0xf6d7, 0xf6d7,
 	0xf799, 0xf799,

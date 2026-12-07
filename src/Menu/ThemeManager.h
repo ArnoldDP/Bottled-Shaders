@@ -257,6 +257,10 @@ public:
 		static constexpr float FEATURE_ROW_CATEGORY_ICON_SCALE = 0.95f;  // Category icon edge in the Alphabetical list, relative to the line height
 		static constexpr float FEATURE_ROW_CATEGORY_ICON_ALPHA = 0.55f;  // ... and its dimming
 		static constexpr float FEATURE_ROW_PIN_SCALE = 0.75f;            // Pin glyph beside a pinned feature's name, as a share of the font size
+		static constexpr float FEATURE_ROW_EDIT_ALPHA = 0.38f;           // Outline alpha of a feature row with edits
+		static constexpr float FEATURE_ROW_EDIT_FADE_LIMIT = 0.20f;      // ... its fill ramps in over at most this share of the row width
+		static constexpr float NAV_PILL_MIN_CONTENT_SCALE = 0.7f;        // Smallest a nav pill shrinks its label before showing only the icon
+		static constexpr float NAV_PILL_OUTLINE_WIDTH = 1.0f;            // Outline of the selected nav pill (1080p baseline)
 
 		static constexpr float CENTERED_MENU_SIZE_RATIO = 0.8f;
 		static constexpr float SIDE_PANEL_WIDTH_RATIO = 0.34f;

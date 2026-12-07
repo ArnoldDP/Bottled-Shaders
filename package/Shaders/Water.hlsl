@@ -1652,7 +1652,11 @@ PS_OUTPUT main(PS_INPUT input)
 	}
 
 #						if defined(ICE_SURFACE)
-	IceCover::Apply(ice, input.WPosition.xyz, viewDirection, specularColor, dirShadow, Normals01Sampler, finalColorPreFog, waterOpacity);
+#							if defined(SKYLIGHTING)
+	IceCover::Apply(ice, input.WPosition.xyz, viewDirection, specularColor, dirShadow, skylightingDiffuse, Normals01Sampler, finalColorPreFog, waterOpacity);
+#							else
+	IceCover::Apply(ice, input.WPosition.xyz, viewDirection, specularColor, dirShadow, 1.0, Normals01Sampler, finalColorPreFog, waterOpacity);
+#							endif
 #						endif
 
 #						if defined(PHYSICAL_SKY)
