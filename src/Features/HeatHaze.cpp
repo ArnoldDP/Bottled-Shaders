@@ -1,7 +1,6 @@
 #include "HeatHaze.h"
 
 #include "Deferred.h"
-#include "Features/SnowCover.h"
 #include "Features/TerrainBlending.h"
 #include "Globals.h"
 #include "ShaderCache.h"
@@ -35,6 +34,67 @@ namespace
 	constexpr float kCopyBoundsPadding = 1.15f;
 	constexpr float kMaxSampleOffsetUV = 0.006f;
 	constexpr float kCopyMarginPixels = 2.0f;
+
+	bool IsWorldFireSource(RE::TESBoundObject* a_base)
+	{
+		if (!a_base)
+			return false;
+		switch (a_base->GetFormType()) {
+		case RE::FormType::Static:
+		case RE::FormType::MovableStatic:
+		case RE::FormType::Light:
+		case RE::FormType::Activator:
+		case RE::FormType::TalkingActivator:
+		case RE::FormType::Furniture:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	bool IsFireGeometry(RE::BSGeometry* a_geometry)
+	{
+		auto& data = a_geometry->GetGeometryRuntimeData();
+		auto* property = data.shaderProperty.get();
+		auto* alpha = data.alphaProperty.get();
+		if (!property || !alpha || property->GetRTTI() != globals::rtti::BSEffectShaderPropertyRTTI.get())
+			return false;
+		if ((alpha->alphaFlags & 0x1E0) != 0)
+			return false;
+		auto* material = static_cast<RE::BSEffectShaderMaterial*>(property->material);
+		if (!material)
+			return false;
+
+		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
+		if (property->flags.any(Flag::kSoftEffect))
+			return !material->greyscaleTexturePath.empty() && property->flags.all(Flag::kGrayscaleToPaletteColor, Flag::kGrayscaleToPaletteAlpha);
+
+		static REL::Relocation<const RE::NiRTTI*> stripParticlesRTTI{ RE::NiRTTI_BSStripParticleSystem };
+		auto* particles = a_geometry->AsParticlesGeom();
+		if (!particles || a_geometry->GetRTTI() == stripParticlesRTTI.get() || material->sourceTexturePath.empty())
+			return false;
+		auto* particleData = particles->GetParticlesRuntimeData().particleData.get();
+		return particleData && particleData->GetParticlesRuntimeData().subTextureOffsetsCount != 0;
+	}
+
+	void CollectFireGeometry(RE::NiAVObject* a_object, bool a_hidden, bool& a_hasFire, std::vector<RE::NiBound>& a_samples)
+	{
+		if (!a_object)
+			return;
+		const bool hidden = a_hidden || a_object->GetAppCulled();
+		if (auto* geometry = a_object->AsGeometry()) {
+			if (!IsFireGeometry(geometry))
+				return;
+			a_hasFire = true;
+			if (!hidden && geometry->worldBound.radius > 0.0f)
+				a_samples.push_back(geometry->worldBound);
+			return;
+		}
+		if (auto* node = a_object->AsNode()) {
+			for (auto& child : node->GetChildren())
+				CollectFireGeometry(child.get(), hidden, a_hasFire, a_samples);
+		}
+	}
 
 	struct BSShaderAccumulator_RenderEffects
 	{
@@ -253,7 +313,7 @@ void HeatHaze::ScanFires()
 		if (!a_ref || a_ref->IsDisabled() || a_ref->IsDeleted())
 			return RE::BSContainer::ForEachResult::kContinue;
 		auto* base = a_ref->GetBaseObject();
-		if (!SnowCover::IsWorldFireSource(base))
+		if (!IsWorldFireSource(base))
 			return RE::BSContainer::ForEachResult::kContinue;
 		const auto cached = fireBaseCache.find(base->GetFormID());
 		const bool known = cached != fireBaseCache.end();
@@ -265,7 +325,7 @@ void HeatHaze::ScanFires()
 
 		bool hasFire = false;
 		fireSamples.clear();
-		SnowCover::CollectFireGeometry(root, false, hasFire, fireSamples);
+		CollectFireGeometry(root, false, hasFire, fireSamples);
 		if (!known) {
 			fireBaseCache.emplace(base->GetFormID(), hasFire);
 			++classified;

@@ -185,7 +185,11 @@ void State::UpdateLightingVariant(RE::BSRenderPass* a_pass)
 	if (target == variant.full && variant.lite) {
 		constexpr auto noSnowCover = static_cast<uint>(SIE::ShaderCache::LightingShaderFlags::NoSnowCover);
 		constexpr auto noWetness = static_cast<uint>(SIE::ShaderCache::LightingShaderFlags::NoWetness);
-		const bool useLite = ((variant.liteDescriptor & noSnowCover) == 0 || globals::features::snowCover.IsSnowFree(a_pass, variant.descriptor, variant.vanillaDescriptor)) &&
+		// The lite variant drops SNOW_COVER, so it is only taken where the full shader would skip snow anyway.
+		const auto extra = permutationData.ExtraShaderDescriptor;
+		constexpr auto worldMaterial = static_cast<uint>(ExtraShaderDescriptors::InWorld) | static_cast<uint>(ExtraShaderDescriptors::IsReflections);
+		const bool snowSkipped = !globals::features::snowCover.perFrame.wsettings.EnableSnowCover || (extra & worldMaterial) == 0 || (extra & static_cast<uint>(ExtraShaderDescriptors::SnowInactive)) != 0;
+		const bool useLite = ((variant.liteDescriptor & noSnowCover) == 0 || snowSkipped) &&
 		                     ((variant.liteDescriptor & noWetness) == 0 || globals::features::wetnessEffects.IsDry(a_pass, variant.descriptor));
 		if (useLite)
 			target = variant.lite;
@@ -1553,14 +1557,6 @@ void State::ModifyShaderLookup(const RE::BSShader& a_shader, uint& a_vertexDescr
 											   (uint32_t)SIE::ShaderCache::LightingShaderFlags::RimLighting |
 											   (uint32_t)SIE::ShaderCache::LightingShaderFlags::BackLighting);
 
-					if (globals::features::snowCover.loaded &&
-						(a_pixelDescriptor & (uint32_t)SIE::ShaderCache::LightingShaderFlags::TruePbr) &&
-						!(a_pixelDescriptor & (uint32_t)SIE::ShaderCache::LightingShaderFlags::Skinned) &&
-						technique != SIE::ShaderCache::LightingShaderTechniques::Facegen &&
-						technique != SIE::ShaderCache::LightingShaderTechniques::FacegenRGBTint &&
-						technique != SIE::ShaderCache::LightingShaderTechniques::Hair &&
-						technique != SIE::ShaderCache::LightingShaderTechniques::Eye)
-						a_pixelDescriptor &= ~(uint32_t)SIE::ShaderCache::LightingShaderFlags::AnisoLighting;
 				}
 
 				if (a_pixelDescriptor & (uint32_t)SIE::ShaderCache::LightingShaderFlags::AdditionalAlphaMask) {

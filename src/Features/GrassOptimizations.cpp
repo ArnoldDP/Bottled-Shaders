@@ -1,4 +1,5 @@
 #include "GrassOptimizations.h"
+#include "Features/SnowCover.h"
 
 #include "Profiler.h"
 #include "State.h"
@@ -304,6 +305,7 @@ void GrassOptimizations::SetupOptimizedPass(const GrassBucket& b)
 
 	// Canopy heights use bucket constants, while shader flags stay shared.
 	globals::state->SetGrassFlags(b.drawResources.key.draw.sphereNormal, b.drawResources.key.draw.pbrMaterial);
+	globals::features::snowCover.UpdateGrassPassFlags(b.coarseBounds.lo, b.coarseBounds.hi, b.boundsPadding);
 
 	if (b.drawResources.key.draw.pbrMaterial) {
 		TruePBR::SetGrassPBRTextures(static_cast<const BSLightingShaderMaterialPBR*>(b.drawResources.material.get()));

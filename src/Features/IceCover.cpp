@@ -1,13 +1,12 @@
 #include "IceCover.h"
 
 #include "Globals.h"
+#include "GrassOptimizations/GrassMeshLibrary.h"
 #include "I18n/I18n.h"
 #include "SnowCover.h"
 #include "State.h"
 #include "Utils/D3D.h"
 #include "Utils/UI.h"
-
-#include <DirectXPackedVector.h>
 
 #define I18N_KEY_PREFIX "feature.ice_cover."
 
@@ -22,18 +21,16 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 namespace
 {
 	constexpr float FreezeSnowAmount = 0.5f;
+	// border ice reaches out over water up to the shore depth by midwinter, fast reaches keep a thin rim (IceCover.hlsli)
 	constexpr float MinShoreDepth = 16.0f;
 	constexpr float MaxShoreDepth = 512.0f;
 	constexpr float FastShelf = 0.35f;
-	constexpr float IceHeightSlack = 4.0f;
-	constexpr float NoLand = -1.0e6f;
-	constexpr float LandSpacing = 128.0f;
+	// placed water is traced four times finer than the land, matches WaterScale in IceCover.hlsli
 	constexpr uint32_t WaterScale = 4;
-	constexpr float WaterSpacing = LandSpacing / WaterScale;
-	constexpr float MinWaterArea = 1.0f;
-	constexpr uint32_t QuadVertices = 16;
-	constexpr uint32_t QuadRow = 17;
+	// a cell before the grid's first row or column, its block has no edge slope from it (IceCoverLandCS.hlsl)
+	constexpr uint32_t NoSlot = 0xFFFF;
 	constexpr float SeaHeightTolerance = 1.0f;
+	constexpr float LakeLevelTolerance = 1.0f;
 	constexpr float FlatBoundHeight = 10.0f;
 	constexpr float ActorMinRadius = 48.0f;
 	constexpr float ActorSurfaceReach = 8.0f;
@@ -47,19 +44,25 @@ namespace
 	constexpr uint32_t MaxCracksPerFrame = 4;
 	constexpr uint32_t LakeCrackCooldown = 3000;
 	constexpr float CrackSpread = 3.0f;
+	// under MinShardThreshold in IceCover.hlsli, so a walker cracks the ice and never opens a hole
 	constexpr float WalkerCrack = 0.7f;
 	constexpr float FireBreak = 1.0f;
 	constexpr float ThinIceBreak = 1.0f;
+	// actors this far over the ice still get probed, so a jump lands back on it
 	constexpr float FootingReach = 256.0f;
+	// a probe stands for its actor until they move this far from it, past that the readback is too old
 	constexpr float FootingDrift = 64.0f;
+	// seconds of running the drift allows for, a few frames of read back at low frame rates
 	constexpr float MaxFootingAge = 0.25f;
+	// the floor top sits on the lip IceCover.hlsli draws above the waterline (Freeboard)
 	constexpr float Freeboard = 0.6f;
 	constexpr float FloorHalfDepth = 8.0f;
+	// a walker this far under the sheet steps up onto it, deeper is wading under the ice
 	constexpr float FloorStep = 16.0f;
-	constexpr uint8_t KeyframedMotion = 4;
-	constexpr size_t BoxShapeSize = 0x28;
-	constexpr RE::FormID LakeCrackSound = 0x011B9A;
-	constexpr RE::FormID CrumbleSound = 0x03DDBC;
+	constexpr uint8_t KeyframedMotion = 4;  // hkpMotion::MotionType
+	constexpr size_t BoxShapeSize = 0x28;   // bhkBoxShape
+	constexpr RE::FormID LakeCrackSound = 0x011B9A;  // AMBrIceLakeCrackingSD, Dawnguard.esm
+	constexpr RE::FormID CrumbleSound = 0x03DDBC;    // AMBrDungeonIceCrumbleSD
 	constexpr std::array TexturePaths{ "textures\\dlc01\\landscape\\icelakesnowcracks.dds", "textures\\dlc01\\landscape\\icelakesurface.dds", "textures\\dlc01\\landscape\\icelakesurface_n.dds" };
 
 	enum BakeKernel : size_t
@@ -77,25 +80,56 @@ namespace
 		kKernelCount
 	};
 	constexpr std::array<const char*, kKernelCount> BakeKernels{ "Seed", "Spread", "Fill", "Sum", "FloodSeed", "Flood", "CrackDistance", "Finish", "Snow", "Ice" };
+
+	enum LandKernel : size_t
+	{
+		kClear,
+		kTrace,
+		kBox,
+		kResolve,
+		kLandKernelCount
+	};
+	constexpr std::array<const char*, kLandKernelCount> LandKernels{ "Clear", "Trace", "Box", "Resolve" };
 	constexpr uint32_t BakeUavs = 5;
 	constexpr uint32_t SpreadPasses = 64;
 	constexpr uint32_t FillPasses = 8;
 	constexpr uint32_t SumStride = 12;
 
-	void RunKernel(ID3D11DeviceContext* a_context, ID3D11ComputeShader* a_shader, uint32_t a_size)
+	// one dispatch of the bake, the jump flood step it reads and whether u1 and u2 swap after it
+	struct BakePass
 	{
-		a_context->CSSetShader(a_shader, nullptr, 0);
-		a_context->Dispatch(a_size / 8, a_size / 8, 1);
-	}
+		BakeKernel kernel;
+		uint32_t step;
+		bool swap;
+	};
 
-	void RunFlood(ID3D11DeviceContext* a_context, ID3D11ComputeShader* a_shader, ConstantBuffer& a_params, std::array<ID3D11UnorderedAccessView*, BakeUavs>& a_uavs, uint32_t a_size)
+	// jump flood ping pongs between u1 and u2 and leaves the result in u1
+	void AddFlood(std::vector<BakePass>& a_passes, uint32_t a_size)
 	{
 		for (uint32_t step = a_size / 2; step > 0; step /= 2) {
-			a_params.Update(IceCover::BakeParams{ step });
-			RunKernel(a_context, a_shader, a_size);
-			std::swap(a_uavs[1], a_uavs[2]);
-			a_context->CSSetUnorderedAccessViews(0, BakeUavs, a_uavs.data(), nullptr);
+			a_passes.push_back({ kFlood, step, true });
 		}
+	}
+
+	// seed leaves the crack art texels in u2, so the swap after sum floods from them first
+	std::vector<BakePass> MakeBakePasses(uint32_t a_size)
+	{
+		std::vector<BakePass> passes{ { kSeed, 0, false } };
+		for (uint32_t i = 0; i < SpreadPasses; ++i) {
+			passes.push_back({ kSpread, 0, false });
+		}
+		for (uint32_t i = 0; i < FillPasses; ++i) {
+			passes.push_back({ kFill, 0, false });
+		}
+		passes.push_back({ kSum, 0, true });
+		AddFlood(passes, a_size);
+		passes.push_back({ kCrackDistance, 0, false });
+		passes.push_back({ kFloodSeed, 0, false });
+		AddFlood(passes, a_size);
+		passes.push_back({ kFinish, 0, false });
+		passes.push_back({ kSnow, 0, false });
+		passes.push_back({ kIce, 0, false });
+		return passes;
 	}
 
 	bool IsFire(RE::MagicItem* a_magic)
@@ -119,39 +153,14 @@ namespace
 		return dx * dx + dy * dy;
 	}
 
-	float Gradient(float a_before, float a_here, float a_after)
+	// every vertex is stored above a base height, LoadedLandData::unk49C0, as TES::GetLandHeight (13198/13344) reads it
+	float LandBase(const RE::TESObjectLAND& a_land)
 	{
-		if (a_before != NoLand && a_after != NoLand) {
-			return (a_after - a_before) / (2.0f * LandSpacing);
-		}
-		if (a_after != NoLand) {
-			return (a_after - a_here) / LandSpacing;
-		}
-		if (a_before != NoLand) {
-			return (a_here - a_before) / LandSpacing;
-		}
-		return 0.0f;
+		return std::bit_cast<float>(static_cast<uint32_t>(a_land.loadedData->unk49C0));
 	}
 
-	constexpr int32_t CellVertices = 32;
-	constexpr int32_t BlockTexels = CellVertices * static_cast<int32_t>(WaterScale);
-	constexpr int32_t LandRing = CellVertices + 2;
-
-	float RingHeight(const std::vector<float>& a_heights, int32_t a_x, int32_t a_y)
-	{
-		return a_heights[static_cast<size_t>(a_y + 1) * LandRing + static_cast<size_t>(a_x + 1)];
-	}
-
-	float LandHeight(const RE::TESObjectLAND& a_land, uint32_t a_column, uint32_t a_row)
-	{
-		const auto& data = *a_land.loadedData;
-		const float base = std::bit_cast<float>(static_cast<uint32_t>(data.unk49C0));
-		const uint32_t quadX = std::min(a_column / QuadVertices, 1u);
-		const uint32_t quadY = std::min(a_row / QuadVertices, 1u);
-		return base + data.heights[quadX + quadY * 2][(a_row - quadY * QuadVertices) * QuadRow + a_column - quadX * QuadVertices];
-	}
-
-	constexpr uint8_t BuiltCellState = 3;
+	// a grid cell's land by the rule TES::GetLandHeight (13198/13344) reads heights with, built through attached, so the cells kept loaded through an interior count before they attach again
+	constexpr uint8_t BuiltCellState = 3;  // TESObjectCELL::CellState::kBuilding3D
 
 	const RE::TESObjectLAND* GetGridLand(const Util::ExteriorGrid& a_grid, uint32_t a_x, uint32_t a_y)
 	{
@@ -167,111 +176,39 @@ namespace
 		return land;
 	}
 
-	void SetBlockWater(std::vector<float4>& a_texels, const std::vector<float>& a_heights, int32_t a_x, int32_t a_y, float a_height)
+	// a raw view of the first bytes of an engine buffer, copied on the gpu
+	std::unique_ptr<Buffer> CopyBuffer(ID3D11Buffer& a_source, uint32_t a_bytes, const char* a_name)
 	{
-		const int32_t vertexX = a_x / static_cast<int32_t>(WaterScale);
-		const int32_t vertexY = a_y / static_cast<int32_t>(WaterScale);
-		const float h00 = RingHeight(a_heights, vertexX, vertexY);
-		const float h10 = RingHeight(a_heights, vertexX + 1, vertexY);
-		const float h01 = RingHeight(a_heights, vertexX, vertexY + 1);
-		const float h11 = RingHeight(a_heights, vertexX + 1, vertexY + 1);
-		if (h00 == NoLand || h10 == NoLand || h01 == NoLand || h11 == NoLand) {
-			return;
-		}
-		const float fx = static_cast<float>(a_x - vertexX * static_cast<int32_t>(WaterScale)) / WaterScale;
-		const float fy = static_cast<float>(a_y - vertexY * static_cast<int32_t>(WaterScale)) / WaterScale;
-		const float land = std::lerp(std::lerp(h00, h10, fx), std::lerp(h01, h11, fx), fy);
-		auto& texel = a_texels[static_cast<size_t>(a_y) * BlockTexels + static_cast<size_t>(a_x)];
-		if (a_height >= land && (texel.w == NoLand || a_height < texel.w)) {
-			texel.w = a_height;
-		}
+		D3D11_BUFFER_DESC desc{};
+		desc.ByteWidth = (a_bytes + 3) & ~3u;
+		desc.Usage = D3D11_USAGE_DEFAULT;
+		desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+		auto buffer = std::make_unique<Buffer>(desc, nullptr, a_name);
+
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+		srvDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+		srvDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+		srvDesc.BufferEx.NumElements = desc.ByteWidth / 4;
+		srvDesc.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+		buffer->CreateSRV(srvDesc);
+
+		const D3D11_BOX box{ 0, 0, 0, a_bytes, 1, 1 };
+		globals::d3d::context->CopySubresourceRegion(buffer->resource.get(), 0, 0, 0, 0, &a_source, 0, &box);
+		return buffer;
 	}
 
-	void TraceWaterTriangle(std::vector<float4>& a_texels, const std::vector<float>& a_heights, int32_t a_originX, int32_t a_originY, const RE::NiPoint3& a_a, const RE::NiPoint3& a_b, const RE::NiPoint3& a_c)
-	{
-		const float area = (a_b.x - a_a.x) * (a_c.y - a_a.y) - (a_b.y - a_a.y) * (a_c.x - a_a.x);
-		if (std::abs(area) < MinWaterArea) {
-			return;
-		}
-		const int32_t minX = std::max(static_cast<int32_t>(std::ceil(std::min({ a_a.x, a_b.x, a_c.x }) / WaterSpacing)) - a_originX, 0);
-		const int32_t minY = std::max(static_cast<int32_t>(std::ceil(std::min({ a_a.y, a_b.y, a_c.y }) / WaterSpacing)) - a_originY, 0);
-		const int32_t maxX = std::min(static_cast<int32_t>(std::floor(std::max({ a_a.x, a_b.x, a_c.x }) / WaterSpacing)) - a_originX, BlockTexels - 1);
-		const int32_t maxY = std::min(static_cast<int32_t>(std::floor(std::max({ a_a.y, a_b.y, a_c.y }) / WaterSpacing)) - a_originY, BlockTexels - 1);
-		for (int32_t y = minY; y <= maxY; ++y) {
-			const float py = static_cast<float>(a_originY + y) * WaterSpacing;
-			for (int32_t x = minX; x <= maxX; ++x) {
-				const float px = static_cast<float>(a_originX + x) * WaterSpacing;
-				const float wa = ((a_c.x - a_b.x) * (py - a_b.y) - (a_c.y - a_b.y) * (px - a_b.x)) / area;
-				const float wb = ((a_a.x - a_c.x) * (py - a_c.y) - (a_a.y - a_c.y) * (px - a_c.x)) / area;
-				const float wc = 1.0f - wa - wb;
-				if (wa < 0.0f || wb < 0.0f || wc < 0.0f) {
-					continue;
-				}
-				SetBlockWater(a_texels, a_heights, x, y, wa * a_a.z + wb * a_b.z + wc * a_c.z);
-			}
-		}
-	}
-
-	void TraceWaterBox(std::vector<float4>& a_texels, const std::vector<float>& a_heights, int32_t a_originX, int32_t a_originY, const float4& a_bounds, float a_height)
-	{
-		const int32_t minX = std::max(static_cast<int32_t>(std::floor(a_bounds.x / WaterSpacing)) - a_originX, 0);
-		const int32_t minY = std::max(static_cast<int32_t>(std::floor(a_bounds.y / WaterSpacing)) - a_originY, 0);
-		const int32_t maxX = std::min(static_cast<int32_t>(std::ceil(a_bounds.z / WaterSpacing)) - a_originX, BlockTexels - 1);
-		const int32_t maxY = std::min(static_cast<int32_t>(std::ceil(a_bounds.w / WaterSpacing)) - a_originY, BlockTexels - 1);
-		for (int32_t y = minY; y <= maxY; ++y) {
-			for (int32_t x = minX; x <= maxX; ++x) {
-				SetBlockWater(a_texels, a_heights, x, y, a_height);
-			}
-		}
-	}
-
-	std::shared_ptr<const std::vector<RE::NiPoint3>> DecodeWaterMesh(RE::BSTriShape& a_shape)
-	{
-		const auto* data = a_shape.GetGeometryRuntimeData().rendererData;
-		if (!data || !data->rawVertexData || !data->rawIndexData) {
-			return nullptr;
-		}
-		auto desc = data->vertexDesc;
-		const uint32_t stride = desc.GetSize();
-		const bool fullPrecision = desc.HasFlag(RE::BSGraphics::Vertex::Flags::VF_FULLPREC);
-		const auto& counts = a_shape.GetTrishapeRuntimeData();
-		std::vector<RE::NiPoint3> points(counts.vertexCount);
-		for (uint32_t i = 0; i < counts.vertexCount; ++i) {
-			const auto* vertex = data->rawVertexData + static_cast<size_t>(i) * stride;
-			RE::NiPoint3 local;
-			if (fullPrecision) {
-				const auto* position = reinterpret_cast<const float*>(vertex);
-				local = RE::NiPoint3(position[0], position[1], position[2]);
-			} else {
-				const auto* position = reinterpret_cast<const uint16_t*>(vertex);
-				local = RE::NiPoint3(DirectX::PackedVector::XMConvertHalfToFloat(position[0]), DirectX::PackedVector::XMConvertHalfToFloat(position[1]), DirectX::PackedVector::XMConvertHalfToFloat(position[2]));
-			}
-			points[i] = a_shape.world * local;
-		}
-		auto triangles = std::make_shared<std::vector<RE::NiPoint3>>();
-		triangles->reserve(static_cast<size_t>(counts.triangleCount) * 3);
-		for (uint32_t t = 0; t < counts.triangleCount; ++t) {
-			const uint16_t* triangle = data->rawIndexData + static_cast<size_t>(t) * 3;
-			if (triangle[0] >= counts.vertexCount || triangle[1] >= counts.vertexCount || triangle[2] >= counts.vertexCount) {
-				continue;
-			}
-			triangles->push_back(points[triangle[0]]);
-			triangles->push_back(points[triangle[1]]);
-			triangles->push_back(points[triangle[2]]);
-		}
-		return triangles;
-	}
-
+	// bhkRigidBodyCinfo, its hkpRigidBodyCinfo starts at 0x30 and the body ctor copies the filter and shape into it
 	struct alignas(16) RigidBodyCinfo
 	{
-		uint32_t collisionFilterInfo;
-		uint32_t pad04;
-		RE::hkReferencedObject* shape;
-		std::byte unk10[0x40];
-		RE::hkVector4 position;
-		std::byte unk60[0x9C];
-		uint8_t motionType;
-		std::byte unkFD[0x13];
+		uint32_t collisionFilterInfo;     // 00
+		uint32_t pad04;                   // 04
+		RE::hkReferencedObject* shape;    // 08
+		std::byte unk10[0x40];            // 10
+		RE::hkVector4 position;           // 50
+		std::byte unk60[0x9C];            // 60
+		uint8_t motionType;               // FC
+		std::byte unkFD[0x13];            // FD
 	};
 	static_assert(offsetof(RigidBodyCinfo, position) == 0x50);
 	static_assert(offsetof(RigidBodyCinfo, motionType) == 0xFC);
@@ -279,7 +216,7 @@ namespace
 
 	RE::bhkShape* CreateBoxShape(const RE::hkVector4& a_halfExtents)
 	{
-		static REL::Relocation<RE::bhkShape*(RE::bhkShape*, const RE::hkVector4&)> ctor{ RELOCATION_ID(19455, 19879) };
+		static REL::Relocation<RE::bhkShape*(RE::bhkShape*, const RE::hkVector4&)> ctor{ RELOCATION_ID(19455, 19879) };  // bhkBoxShape::bhkBoxShape
 		auto* shape = static_cast<RE::bhkShape*>(RE::malloc(BoxShapeSize));
 		if (!shape) {
 			return nullptr;
@@ -287,10 +224,11 @@ namespace
 		return ctor(shape, a_halfExtents);
 	}
 
+	// keyframed, so moving it under a walker each frame stays cheap
 	RE::bhkRigidBody* CreateFloorBody(RE::bhkShape& a_shape, const RE::hkVector4& a_position)
 	{
-		static REL::Relocation<RigidBodyCinfo*(RigidBodyCinfo*)> cinfoCtor{ RELOCATION_ID(76222, 78042) };
-		static REL::Relocation<RE::bhkRigidBody*(RE::bhkRigidBody*, RigidBodyCinfo*)> bodyCtor{ RELOCATION_ID(19457, 19880) };
+		static REL::Relocation<RigidBodyCinfo*(RigidBodyCinfo*)> cinfoCtor{ RELOCATION_ID(76222, 78042) };  // bhkRigidBodyCinfo::bhkRigidBodyCinfo
+		static REL::Relocation<RE::bhkRigidBody*(RE::bhkRigidBody*, RigidBodyCinfo*)> bodyCtor{ RELOCATION_ID(19457, 19880) };  // bhkRigidBody::bhkRigidBody
 		RigidBodyCinfo cinfo;
 		cinfoCtor(&cinfo);
 		cinfo.collisionFilterInfo = static_cast<uint32_t>(RE::COL_LAYER::kStatic);
@@ -310,7 +248,8 @@ namespace
 		if (!a_descriptor || !audio) {
 			return;
 		}
-		static REL::Relocation<bool(RE::BSSoundHandle*, float, float, float)> setPosition{ RELOCATION_ID(66370, 67631) };
+		// clib passes NiPoint3 by pointer, the engine reads x y z from xmm1-3
+		static REL::Relocation<bool(RE::BSSoundHandle*, float, float, float)> setPosition{ RELOCATION_ID(66370, 67631) };  // BSSoundHandle::SetPosition
 		RE::BSSoundHandle handle;
 		if (audio->GetSoundHandle(handle, a_descriptor, 0x10)) {
 			setPosition(&handle, a_position.x, a_position.y, a_position.z);
@@ -318,6 +257,7 @@ namespace
 		}
 	}
 
+	// the whole sheet booms on a fresh break, wading on through it only crumbles
 	void PlayCrack(RE::NiPoint3 a_position, bool a_lakeCrack)
 	{
 		if (!a_lakeCrack) {
@@ -342,6 +282,7 @@ struct IceCover::Hooks
 			auto& singleton = globals::features::snowCover.ice;
 			if (a_projectile && singleton.gathering.load(std::memory_order_relaxed)) {
 				const auto& data = a_projectile->GetProjectileRuntimeData();
+				// a blast also goes off where it lands, often the bed under deep water, so its flight is queued too
 				if (IsFire(data.spell)) {
 					singleton.QueueFire(a_position, a_velocity, data.explosion ? std::max(FireMinRadius, data.explosion->data.radius) : FireMinRadius);
 				}
@@ -391,6 +332,12 @@ struct IceCover::Hooks
 void IceCover::PostPostLoad()
 {
 	Hooks::Install();
+}
+
+void IceCover::DataLoaded()
+{
+	texturesLoaded = LoadTextures();
+	texturesFailed = !texturesLoaded;
 }
 
 void IceCover::SetupResources()
@@ -467,29 +414,60 @@ void IceCover::SetupResources()
 		DX::ThrowIfFailed(globals::d3d::device->CreateBuffer(&probeDesc, nullptr, staging.put()));
 		Util::SetResourceName(staging.get(), "IceCover::ProbeReadback");
 	}
+
+	landParams = std::make_unique<ConstantBuffer>(ConstantBufferDesc<LandParams>(), "IceCover::LandParams");
+
+	D3D11_BUFFER_DESC heightsDesc{};
+	heightsDesc.ByteWidth = sizeof(float) * LAND_CELL_HEIGHTS * MAX_LAND_BLOCKS;
+	heightsDesc.Usage = D3D11_USAGE_DEFAULT;
+	heightsDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+	landHeights = std::make_unique<Buffer>(heightsDesc, nullptr, "IceCover::LandHeights");
+
+	D3D11_SHADER_RESOURCE_VIEW_DESC heightsSrvDesc{};
+	heightsSrvDesc.Format = DXGI_FORMAT_R32_FLOAT;
+	heightsSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+	heightsSrvDesc.Buffer.NumElements = LAND_CELL_HEIGHTS * MAX_LAND_BLOCKS;
+	landHeights->CreateSRV(heightsSrvDesc);
 }
 
 void IceCover::ClearShaderCache()
 {
-	breakCS = nullptr;
-	probeCS = nullptr;
+	shaders.Cancel();
+	shadersQueued = false;
 	baked = false;
 	bakeFailed = false;
+	bakePass = 0;
+	bakeScratch = {};
+	bakeSums.reset();
+	bakeParams.reset();
+	bakeUavs = {};
+}
+
+// queued once, the ice stays open until the pool hands them over
+void IceCover::UpdateShaders()
+{
+	static_assert(BAKE_KERNELS == kKernelCount && BAKE_UAVS == BakeUavs && LAND_KERNELS == kLandKernelCount);
+	if (!shadersQueued) {
+		shadersQueued = true;
+		for (size_t i = 0; i < kKernelCount; ++i) {
+			shaders.Add(bakeKernels[i], L"Data\\Shaders\\IceCover\\IceCoverBakeCS.hlsl", {}, BakeKernels[i]);
+		}
+		shaders.Add(breakCS, L"Data\\Shaders\\IceCover\\IceCoverBreakCS.hlsl");
+		shaders.Add(probeCS, L"Data\\Shaders\\IceCover\\IceCoverProbeCS.hlsl", { { "SNOW_COVER", "" } });
+		for (size_t i = 0; i < kLandKernelCount; ++i) {
+			shaders.Add(landKernels[i], L"Data\\Shaders\\IceCover\\IceCoverLandCS.hlsl", {}, LandKernels[i]);
+		}
+	}
+	shaders.Publish();
 }
 
 ID3D11ComputeShader* IceCover::GetBreakCS()
 {
-	if (!breakCS) {
-		breakCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\IceCover\\IceCoverBreakCS.hlsl", {}, "cs_5_0")));
-	}
 	return breakCS.get();
 }
 
 ID3D11ComputeShader* IceCover::GetProbeCS()
 {
-	if (!probeCS) {
-		probeCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\IceCover\\IceCoverProbeCS.hlsl", { { "SNOW_COVER", "" } }, "cs_5_0")));
-	}
 	return probeCS.get();
 }
 
@@ -512,17 +490,8 @@ bool IceCover::LoadTextures()
 	return true;
 }
 
-bool IceCover::Bake()
+void IceCover::StartBake()
 {
-	std::array<winrt::com_ptr<ID3D11ComputeShader>, kKernelCount> kernels;
-	for (size_t i = 0; i < kKernelCount; ++i) {
-		kernels[i].attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\IceCover\\IceCoverBakeCS.hlsl", {}, "cs_5_0", BakeKernels[i])));
-		if (!kernels[i]) {
-			logger::error("[IceCover] Could not compile bake kernel {}", BakeKernels[i]);
-			return false;
-		}
-	}
-
 	D3D11_TEXTURE2D_DESC texDesc{};
 	texDesc.Width = DETAIL_SIZE;
 	texDesc.Height = DETAIL_SIZE;
@@ -537,8 +506,7 @@ bool IceCover::Bake()
 	uavDesc.Format = texDesc.Format;
 	uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
 
-	std::array<std::unique_ptr<Texture2D>, 3> scratch;
-	for (auto& texture : scratch) {
+	for (auto& texture : bakeScratch) {
 		texture = std::make_unique<Texture2D>(texDesc, "IceCover::Bake");
 		texture->CreateUAV(uavDesc);
 	}
@@ -555,39 +523,46 @@ bool IceCover::Bake()
 	sumsUavDesc.Buffer.NumElements = sumsDesc.ByteWidth / 4;
 	sumsUavDesc.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
 
-	Buffer sums(sumsDesc, nullptr, "IceCover::BakeSums");
-	sums.CreateUAV(sumsUavDesc);
+	bakeSums = std::make_unique<Buffer>(sumsDesc, nullptr, "IceCover::BakeSums");
+	bakeSums->CreateUAV(sumsUavDesc);
 
-	ConstantBuffer params(ConstantBufferDesc<BakeParams>(), "IceCover::BakeParams");
+	bakeParams = std::make_unique<ConstantBuffer>(ConstantBufferDesc<BakeParams>(), "IceCover::BakeParams");
+	bakeUavs = { bakeScratch[0]->uav.get(), bakeScratch[1]->uav.get(), bakeScratch[2]->uav.get(), bakeSums->uav.get(), detailMap->uav.get() };
+}
+
+// shards and snow drift are worked out once so the water shader only reads them, one dispatch a frame so no frame pays for the whole bake
+void IceCover::Bake()
+{
+	if (shaders.Pending()) {
+		return;
+	}
+	for (size_t i = 0; i < kKernelCount; ++i) {
+		if (!bakeKernels[i]) {
+			logger::error("[IceCover] Could not compile bake kernel {}", BakeKernels[i]);
+			bakeFailed = true;
+			return;
+		}
+	}
+	if (!bakeSums) {
+		StartBake();
+	}
+	static const auto passes = MakeBakePasses(DETAIL_SIZE);
+	const auto& pass = passes[bakePass];
 
 	auto context = globals::d3d::context;
 	ID3D11ShaderResourceView* nullSrv = nullptr;
 	context->PSSetShaderResources(DETAIL_SLOT, 1, &nullSrv);
 	std::array<ID3D11ShaderResourceView*, 3> sources{ textures[0]->rendererTexture->resourceView, textures[1]->rendererTexture->resourceView, textures[2]->rendererTexture->resourceView };
 	context->CSSetShaderResources(0, static_cast<UINT>(sources.size()), sources.data());
-	ID3D11Buffer* buffer = params.CB();
+	if (pass.kernel == kFlood) {
+		bakeParams->Update(BakeParams{ pass.step });
+	}
+	ID3D11Buffer* buffer = bakeParams->CB();
 	context->CSSetConstantBuffers(0, 1, &buffer);
-	std::array<ID3D11UnorderedAccessView*, BakeUavs> uavs{ scratch[0]->uav.get(), scratch[1]->uav.get(), scratch[2]->uav.get(), sums.uav.get(), detailMap->uav.get() };
-	context->CSSetUnorderedAccessViews(0, BakeUavs, uavs.data(), nullptr);
-
+	context->CSSetUnorderedAccessViews(0, BakeUavs, bakeUavs.data(), nullptr);
+	context->CSSetShader(bakeKernels[pass.kernel].get(), nullptr, 0);
 	globals::profiler->BeginPass("IceCover::Bake");
-	RunKernel(context, kernels[kSeed].get(), DETAIL_SIZE);
-	for (uint32_t i = 0; i < SpreadPasses; ++i) {
-		RunKernel(context, kernels[kSpread].get(), DETAIL_SIZE);
-	}
-	for (uint32_t i = 0; i < FillPasses; ++i) {
-		RunKernel(context, kernels[kFill].get(), DETAIL_SIZE);
-	}
-	RunKernel(context, kernels[kSum].get(), DETAIL_SIZE);
-	std::swap(uavs[1], uavs[2]);
-	context->CSSetUnorderedAccessViews(0, BakeUavs, uavs.data(), nullptr);
-	RunFlood(context, kernels[kFlood].get(), params, uavs, DETAIL_SIZE);
-	RunKernel(context, kernels[kCrackDistance].get(), DETAIL_SIZE);
-	RunKernel(context, kernels[kFloodSeed].get(), DETAIL_SIZE);
-	RunFlood(context, kernels[kFlood].get(), params, uavs, DETAIL_SIZE);
-	RunKernel(context, kernels[kFinish].get(), DETAIL_SIZE);
-	RunKernel(context, kernels[kSnow].get(), DETAIL_SIZE);
-	RunKernel(context, kernels[kIce].get(), DETAIL_SIZE);
+	context->Dispatch(DETAIL_SIZE / 8, DETAIL_SIZE / 8, 1);
 	globals::profiler->EndPass();
 
 	context->CSSetShader(nullptr, nullptr, 0);
@@ -597,8 +572,20 @@ bool IceCover::Bake()
 	context->CSSetShaderResources(0, static_cast<UINT>(nullSources.size()), nullSources.data());
 	ID3D11Buffer* nullBuffer = nullptr;
 	context->CSSetConstantBuffers(0, 1, &nullBuffer);
+
+	if (pass.swap) {
+		std::swap(bakeUavs[1], bakeUavs[2]);
+	}
+	if (++bakePass < passes.size()) {
+		return;
+	}
 	context->GenerateMips(detailMap->srv.get());
-	return true;
+	bakePass = 0;
+	bakeScratch = {};
+	bakeSums.reset();
+	bakeParams.reset();
+	bakeUavs = {};
+	baked = true;
 }
 
 void IceCover::GameLoaded()
@@ -615,6 +602,7 @@ void IceCover::QueueFire(const RE::NiPoint3& a_position, const RE::NiPoint3& a_v
 	}
 }
 
+// uploads first, so whichever prepass reads it first this frame matches the feature buffer
 ID3D11ShaderResourceView* IceCover::GetLandView()
 {
 	UploadLand();
@@ -622,6 +610,15 @@ ID3D11ShaderResourceView* IceCover::GetLandView()
 		return nullptr;
 	}
 	return landMap->srv.get();
+}
+
+// uploaded with the water, so it is read after GetLandView
+ID3D11ShaderResourceView* IceCover::GetLandVertexView() const
+{
+	if (!landVertexMap || perFrame.LandSize == 0) {
+		return nullptr;
+	}
+	return landVertexMap->srv.get();
 }
 
 void IceCover::ClearFootings()
@@ -649,6 +646,7 @@ void IceCover::QueueFloors()
 	}
 }
 
+// havok bodies only change on the main thread, outside the physics step
 void IceCover::UpdateFloors()
 {
 	floorQueued.store(false, std::memory_order_relaxed);
@@ -675,6 +673,7 @@ void IceCover::UpdateFloors()
 		auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
 		auto* cell = actor ? actor->GetParentCell() : nullptr;
 		auto* world = cell ? cell->GetbhkWorld() : nullptr;
+		// whoever broke through stays in the water
 		if (!world || !actor->Is3DLoaded() || actor->AsActorState()->IsSwimming()) {
 			RemoveFloor(id);
 			continue;
@@ -682,6 +681,7 @@ void IceCover::UpdateFloors()
 		const auto position = actor->GetPosition();
 		const float dx = position.x - footing.x;
 		const float dy = position.y - footing.y;
+		// a runner gets the ground it covered while the read back was on its way
 		RE::NiPoint3 velocity;
 		actor->GetLinearVelocity(velocity);
 		const float age = std::min(static_cast<float>(RE::GetDurationOfApplicationRunTime() - footing.time) / 1000.0f, MaxFootingAge);
@@ -773,13 +773,28 @@ void IceCover::UpdateFrame()
 	if (clearBreakMap) {
 		brokenCells.clear();
 	}
+	// no ice indoors, the land map is built again on the way back out
+	if (Util::IsInterior()) {
+		perFrame.FarIce = false;
+		perFrame.SeaHeight = -RE::NI_INFINITY;
+		perFrame.LandSize = 0;
+		lastHour = -1.0f;
+		landGrid = {};
+		landMeshes.clear();
+		DrainFires();
+		gathering.store(false, std::memory_order_relaxed);
+		ClearFootings();
+		return;
+	}
 	const auto* calendar = globals::game::calendar;
 	auto* waterSystem = RE::TESWaterSystem::GetSingleton();
 	auto* player = globals::game::player;
 	const bool outside = calendar && waterSystem && player && !Util::IsInterior();
+	// the season comes from snow cover: a lake freezes once its seasonal snow line covers it
 	const bool active = (settings.Enabled || settings.Rivers) && outside;
 	peakWinter = globals::features::snowCover.IsPeakWinter();
-	perFrame.FarIce = active && globals::features::snowCover.SeasonalSnowAt(player->GetPosition()).has_value() ? (settings.Enabled ? FarLakes : 0u) | (settings.Rivers ? FarRivers : 0u) : 0u;
+	// water past the loaded cells is not in the water system, the shader freezes it from the same snow line (IceCover.hlsli)
+	perFrame.FarIce = active && settings.Enabled && globals::features::snowCover.SeasonalSnowAt(player->GetPosition()).has_value();
 	perFrame.SeaHeight = active && waterSystem->worldSpace ? waterSystem->worldSpace->GetDefaultWaterHeight() : -RE::NI_INFINITY;
 	perFrame.Opacity = settings.Opacity;
 	if (active) {
@@ -792,12 +807,14 @@ void IceCover::UpdateFrame()
 		landGrid = {};
 		landMeshes.clear();
 	} else {
+		// the map follows the player, the render camera jumps around while menus draw
 		auto* worldSpace = player->GetWorldspace();
 		if (active && worldSpace != lastWorldSpace) {
 			lastWorldSpace = worldSpace;
 			clearBreakMap = true;
 		}
 		const auto anchor = player->GetPosition();
+		// placed water is gathered even when nothing freezes, snow fades under it
 		GatherLakes(*waterSystem, anchor, active);
 		UpdateLand();
 		if (!lakes.empty()) {
@@ -823,6 +840,7 @@ void IceCover::UpdateFrame()
 	}
 }
 
+// terrain heights and placed water of the loaded cells, each cell's block is built on the land worker from copies read here, so a cell crossing never stalls the frame
 void IceCover::UpdateLand()
 {
 	const auto grid = Util::GetExteriorGrid();
@@ -853,24 +871,21 @@ void IceCover::UpdateLand()
 	QueueCells();
 }
 
+// a new worldspace or grid size, or the first frame back outside, every block is built again
 void IceCover::ResetLand(RE::TESWorldSpace* a_worldSpace)
 {
 	landWorldSpace = a_worldSpace;
-	++landGeneration;
-	{
-		std::scoped_lock lock(landLock);
-		landJobs.clear();
-		landBlocks.clear();
-	}
+	landUploads.clear();
+	landBuilds.clear();
 	const size_t count = static_cast<size_t>(landGrid.width) * landGrid.width;
 	slotCells.assign(count, { std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::min() });
 	landCells.assign(count, nullptr);
 	dirtyCells.assign(count, 0);
-	queuedCells.assign(count, 0);
 	landMeshes.clear();
 	std::ranges::fill(perFrame.ValidBlocks, 0u);
 }
 
+// the map wraps around the world, a cell keeps its block while the grid moves and only the cells coming in need one
 void IceCover::AssignSlots()
 {
 	for (uint32_t y = 0; y < landGrid.width; ++y) {
@@ -883,13 +898,13 @@ void IceCover::AssignSlots()
 			slotCells[slot] = cell;
 			landCells[slot] = nullptr;
 			dirtyCells[slot] = 1;
-			queuedCells[slot] = 0;
 			perFrame.ValidBlocks[slot / 32] &= ~(1u << (slot % 32));
 			cellsDirty = true;
 		}
 	}
 }
 
+// placed water that came, went or moved marks the cells under it, the gpu traces it with the transform it had then
 void IceCover::UpdateLandMeshes()
 {
 	std::vector<LandMesh> meshes;
@@ -898,17 +913,22 @@ void IceCover::UpdateLandMeshes()
 		if (!mesh.shape) {
 			continue;
 		}
+		const auto& bound = mesh.shape->worldBound;
+		const float4 bounds(bound.center.x - bound.radius, bound.center.y - bound.radius, bound.center.x + bound.radius, bound.center.y + bound.radius);
 		const auto known = std::ranges::find(landMeshes, mesh.shape, &LandMesh::shape);
 		if (known != landMeshes.end()) {
+			if (known->world != mesh.shape->world) {
+				MarkCellsUnder(known->bounds);
+				MarkCellsUnder(bounds);
+				known->bounds = bounds;
+				known->world = mesh.shape->world;
+			}
 			meshes.push_back(std::move(*known));
 			continue;
 		}
-		const auto& bound = mesh.shape->worldBound;
-		LandMesh added{ mesh.shape, float4(bound.center.x - bound.radius, bound.center.y - bound.radius, bound.center.x + bound.radius, bound.center.y + bound.radius), DecodeWaterMesh(*mesh.shape) };
-		if (!added.triangles) {
-			for (size_t i = mesh.firstBox; i < mesh.firstBox + mesh.boxCount; ++i) {
-				added.boxes.push_back(waterBoxes[i]);
-			}
+		LandMesh added{ mesh.shape, bounds, mesh.shape->world };
+		for (size_t i = mesh.firstBox; i < mesh.firstBox + mesh.boxCount; ++i) {
+			added.boxes.push_back(waterBoxes[i]);
 		}
 		MarkCellsUnder(added.bounds);
 		meshes.push_back(std::move(added));
@@ -921,6 +941,7 @@ void IceCover::UpdateLandMeshes()
 	landMeshes = std::move(meshes);
 }
 
+// a cell whose land loaded, unloaded or changed since it was last read
 void IceCover::CheckLandCells()
 {
 	for (uint32_t y = 0; y < landGrid.width; ++y) {
@@ -934,6 +955,12 @@ void IceCover::CheckLandCells()
 				continue;
 			}
 			known = data;
+			// the heights as the engine keeps them, the gpu builds the block from them
+			if (land) {
+				auto& upload = landUploads.emplace_back(LandUpload{ LandSlot(cellX, cellY) });
+				std::memcpy(upload.heights.data(), land->loadedData->heights, sizeof(land->loadedData->heights));
+				upload.heights.back() = LandBase(*land);
+			}
 			MarkCellsAround(cellX, cellY);
 		}
 	}
@@ -957,6 +984,7 @@ void IceCover::MarkCell(int32_t a_x, int32_t a_y)
 	cellsDirty = true;
 }
 
+// the cell's own block and the three whose ring reads its last row or column
 void IceCover::MarkCellsAround(int32_t a_x, int32_t a_y)
 {
 	MarkCell(a_x, a_y);
@@ -979,152 +1007,43 @@ void IceCover::MarkCellsUnder(const float4& a_bounds)
 	}
 }
 
+// every dirty cell with land is built on the gpu at the next prepass, one without loses its block
 void IceCover::QueueCells()
 {
 	if (!cellsDirty) {
 		return;
 	}
 	cellsDirty = false;
-	std::vector<LandJob> jobs;
-	const auto width = static_cast<int32_t>(landGrid.width);
-	const int32_t center = width / 2;
-	for (int32_t ring = 0; ring <= center; ++ring) {
-		for (int32_t y = 0; y < width; ++y) {
-			for (int32_t x = 0; x < width; ++x) {
-				if (std::max(std::abs(x - center), std::abs(y - center)) != ring) {
-					continue;
-				}
-				const uint32_t slot = LandSlot(landGrid.originX + x, landGrid.originY + y);
-				if (!dirtyCells[slot] || queuedCells[slot]) {
-					continue;
-				}
-				dirtyCells[slot] = 0;
-				if (!landCells[slot]) {
-					perFrame.ValidBlocks[slot / 32] &= ~(1u << (slot % 32));
-					continue;
-				}
-				queuedCells[slot] = 1;
-				jobs.push_back(MakeLandJob(static_cast<uint32_t>(x), static_cast<uint32_t>(y)));
-			}
-		}
-	}
-	if (jobs.empty()) {
-		return;
-	}
-	{
-		std::scoped_lock lock(landLock);
-		for (auto& job : jobs) {
-			landJobs.push_back(std::move(job));
-		}
-	}
-	if (!landWorker.joinable()) {
-		landWorker = std::jthread(std::bind_front(&IceCover::RunLandWorker, this));
-	}
-	landWake.notify_one();
-}
-
-IceCover::LandJob IceCover::MakeLandJob(uint32_t a_x, uint32_t a_y) const
-{
-	LandJob job{ landGrid.originX + static_cast<int32_t>(a_x), landGrid.originY + static_cast<int32_t>(a_y), landGeneration };
-	const std::array<const RE::TESObjectLAND*, 4> lands{ GetGridLand(landGrid, a_x, a_y), a_x > 0 ? GetGridLand(landGrid, a_x - 1, a_y) : nullptr, a_y > 0 ? GetGridLand(landGrid, a_x, a_y - 1) : nullptr, a_x > 0 && a_y > 0 ? GetGridLand(landGrid, a_x - 1, a_y - 1) : nullptr };
-	job.heights.assign(static_cast<size_t>(LandRing) * LandRing, NoLand);
-	for (int32_t row = -1; row <= CellVertices; ++row) {
-		for (int32_t column = -1; column <= CellVertices; ++column) {
-			const auto* land = lands[static_cast<size_t>(column < 0) + 2 * static_cast<size_t>(row < 0)];
-			if (!land) {
+	for (uint32_t y = 0; y < landGrid.width; ++y) {
+		for (uint32_t x = 0; x < landGrid.width; ++x) {
+			const uint32_t slot = LandSlot(landGrid.originX + static_cast<int32_t>(x), landGrid.originY + static_cast<int32_t>(y));
+			if (!dirtyCells[slot]) {
 				continue;
 			}
-			job.heights[static_cast<size_t>(row + 1) * LandRing + static_cast<size_t>(column + 1)] = LandHeight(*land, static_cast<uint32_t>(column < 0 ? CellVertices - 1 : column), static_cast<uint32_t>(row < 0 ? CellVertices - 1 : row));
-		}
-	}
-	const float minX = static_cast<float>(job.cellX) * Util::ExteriorCellSize;
-	const float minY = static_cast<float>(job.cellY) * Util::ExteriorCellSize;
-	const float maxX = minX + Util::ExteriorCellSize;
-	const float maxY = minY + Util::ExteriorCellSize;
-	for (const auto& mesh : landMeshes) {
-		if (mesh.bounds.z < minX || mesh.bounds.x > maxX || mesh.bounds.w < minY || mesh.bounds.y > maxY) {
-			continue;
-		}
-		if (mesh.triangles) {
-			job.meshes.push_back(mesh.triangles);
-			continue;
-		}
-		job.boxes.insert(job.boxes.end(), mesh.boxes.begin(), mesh.boxes.end());
-	}
-	return job;
-}
-
-IceCover::LandBlock IceCover::BuildLandBlock(const LandJob& a_job)
-{
-	static_assert(CellVertices == LAND_CELL_VERTICES && BlockTexels == LAND_BLOCK_TEXELS);
-	LandBlock block{ a_job.cellX, a_job.cellY, a_job.generation };
-	block.texels.assign(static_cast<size_t>(BlockTexels) * BlockTexels, float4(NoLand, 0.0f, 0.0f, NoLand));
-	float lowest = std::numeric_limits<float>::max();
-	for (const float height : a_job.heights) {
-		if (height != NoLand) {
-			lowest = std::min(lowest, height);
-		}
-	}
-	for (int32_t y = 0; y < CellVertices; ++y) {
-		for (int32_t x = 0; x < CellVertices; ++x) {
-			const float height = RingHeight(a_job.heights, x, y);
-			if (height == NoLand) {
+			dirtyCells[slot] = 0;
+			if (!landCells[slot]) {
+				perFrame.ValidBlocks[slot / 32] &= ~(1u << (slot % 32));
 				continue;
 			}
-			auto& vertex = block.texels[static_cast<size_t>(y * BlockTexels + x) * WaterScale];
-			vertex.x = height;
-			vertex.y = Gradient(RingHeight(a_job.heights, x - 1, y), height, RingHeight(a_job.heights, x + 1, y));
-			vertex.z = Gradient(RingHeight(a_job.heights, x, y - 1), height, RingHeight(a_job.heights, x, y + 1));
+			landBuilds.push_back(MakeLandBuild(x, y));
 		}
 	}
-	const int32_t originX = a_job.cellX * BlockTexels;
-	const int32_t originY = a_job.cellY * BlockTexels;
-	for (const auto& mesh : a_job.meshes) {
-		const auto& points = *mesh;
-		for (size_t i = 0; i + 2 < points.size(); i += 3) {
-			if (std::max({ points[i].z, points[i + 1].z, points[i + 2].z }) < lowest) {
-				continue;
-			}
-			TraceWaterTriangle(block.texels, a_job.heights, originX, originY, points[i], points[i + 1], points[i + 2]);
-		}
-	}
-	for (const auto& box : a_job.boxes) {
-		if (box.height < lowest) {
-			continue;
-		}
-		TraceWaterBox(block.texels, a_job.heights, originX, originY, box.bounds, box.height);
-	}
-	return block;
 }
 
-bool IceCover::HasLandJobs() const
+// the slot of this cell's block and of the cells before it in x and in y, their last column and row give its edge slopes
+std::array<uint32_t, 4> IceCover::MakeLandBuild(uint32_t a_x, uint32_t a_y) const
 {
-	return !landJobs.empty();
+	const int32_t cellX = landGrid.originX + static_cast<int32_t>(a_x);
+	const int32_t cellY = landGrid.originY + static_cast<int32_t>(a_y);
+	const uint32_t left = a_x > 0 && landCells[LandSlot(cellX - 1, cellY)] ? LandSlot(cellX - 1, cellY) : NoSlot;
+	const uint32_t below = a_y > 0 && landCells[LandSlot(cellX, cellY - 1)] ? LandSlot(cellX, cellY - 1) : NoSlot;
+	return { LandSlot(cellX, cellY), std::bit_cast<uint32_t>(cellX), std::bit_cast<uint32_t>(cellY), left | (below << 16) };
 }
 
-void IceCover::RunLandWorker(std::stop_token a_stop)
-{
-	while (!a_stop.stop_requested()) {
-		LandJob job;
-		{
-			std::unique_lock lock(landLock);
-			if (!landWake.wait(lock, a_stop, std::bind_front(&IceCover::HasLandJobs, this))) {
-				return;
-			}
-			job = std::move(landJobs.front());
-			landJobs.pop_front();
-		}
-		auto block = BuildLandBlock(job);
-		{
-			std::scoped_lock lock(landLock);
-			landBlocks.push_back(std::move(block));
-		}
-		landReady.store(true, std::memory_order_release);
-	}
-}
-
+// heights that came in go to their slots, then each queued block is built from them and the water meshes over it, a block whose cell left the grid meanwhile is dropped
 void IceCover::UploadLand()
 {
+	static_assert(LAND_CELL_VERTICES * WaterScale == LAND_BLOCK_TEXELS);
 	if (perFrame.LandSize == 0) {
 		return;
 	}
@@ -1135,45 +1054,203 @@ void IceCover::UploadLand()
 		texDesc.Height = size;
 		texDesc.MipLevels = 1;
 		texDesc.ArraySize = 1;
-		texDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+		// traced as ordered uints, read as floats
+		texDesc.Format = DXGI_FORMAT_R32_TYPELESS;
 		texDesc.SampleDesc.Count = 1;
 		texDesc.Usage = D3D11_USAGE_DEFAULT;
-		texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
 
 		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-		srvDesc.Format = texDesc.Format;
+		srvDesc.Format = DXGI_FORMAT_R32_FLOAT;
 		srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
 		srvDesc.Texture2D.MipLevels = 1;
 
+		D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+		uavDesc.Format = DXGI_FORMAT_R32_UINT;
+		uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+
 		landMap = std::make_unique<Texture2D>(texDesc, "IceCover::LandMap");
 		landMap->CreateSRV(srvDesc);
+		landMap->CreateUAV(uavDesc);
+
+		texDesc.Width = perFrame.LandSize;
+		texDesc.Height = perFrame.LandSize;
+		texDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+		srvDesc.Format = texDesc.Format;
+		uavDesc.Format = texDesc.Format;
+
+		landVertexMap = std::make_unique<Texture2D>(texDesc, "IceCover::LandVertexMap");
+		landVertexMap->CreateSRV(srvDesc);
+		landVertexMap->CreateUAV(uavDesc);
 	}
-	if (!landReady.exchange(false, std::memory_order_acquire)) {
+	auto context = globals::d3d::context;
+	for (const auto& upload : landUploads) {
+		const auto offset = static_cast<UINT>(upload.slot * sizeof(upload.heights));
+		const D3D11_BOX box{ offset, 0, 0, offset + static_cast<UINT>(sizeof(upload.heights)), 1, 1 };
+		context->UpdateSubresource(landHeights->resource.get(), 0, &box, upload.heights.data(), 0, 0);
+	}
+	landUploads.clear();
+	if (landBuilds.empty()) {
 		return;
 	}
-	std::vector<LandBlock> blocks;
-	{
-		std::scoped_lock lock(landLock);
-		blocks.swap(landBlocks);
+	// the kernels are still compiling, the blocks wait for them
+	if (std::ranges::any_of(landKernels, std::logical_not{})) {
+		if (!shadersQueued || shaders.Pending()) {
+			return;
+		}
+		landBuilds.clear();
+		return;
 	}
-	for (const auto& block : blocks) {
-		if (block.generation != landGeneration) {
-			continue;
+	std::vector<std::array<uint32_t, 4>> builds;
+	for (const auto& build : landBuilds) {
+		if (slotCells[build[0]] == std::array{ std::bit_cast<int32_t>(build[1]), std::bit_cast<int32_t>(build[2]) }) {
+			builds.push_back(build);
 		}
-		const uint32_t slot = LandSlot(block.cellX, block.cellY);
-		if (slotCells[slot] != std::array{ block.cellX, block.cellY }) {
-			continue;
-		}
-		queuedCells[slot] = 0;
-		cellsDirty = true;
-		const uint32_t left = slot % landGrid.width * LAND_BLOCK_TEXELS;
-		const uint32_t top = slot / landGrid.width * LAND_BLOCK_TEXELS;
-		const D3D11_BOX box{ left, top, 0, left + LAND_BLOCK_TEXELS, top + LAND_BLOCK_TEXELS, 1 };
-		globals::d3d::context->UpdateSubresource(landMap->resource.get(), 0, &box, block.texels.data(), LAND_BLOCK_TEXELS * sizeof(float4), 0);
-		perFrame.ValidBlocks[slot / 32] |= 1u << (slot % 32);
+	}
+	landBuilds.clear();
+	if (builds.empty()) {
+		return;
+	}
+
+	// a uav on the map takes it off the lighting slots, they are put back after
+	std::array<ID3D11ShaderResourceView*, 1> waterView{};
+	std::array<ID3D11ShaderResourceView*, 1> vertexView{};
+	context->PSGetShaderResources(LAND_SLOT, 1, waterView.data());
+	context->PSGetShaderResources(LAND_VERTEX_SLOT, 1, vertexView.data());
+
+	LandParams params{};
+	params.Width = landGrid.width;
+	ID3D11ShaderResourceView* heightsView = landHeights->srv.get();
+	context->CSSetShaderResources(0, 1, &heightsView);
+	std::array<ID3D11UnorderedAccessView*, 2> uavs{ landMap->uav.get(), landVertexMap->uav.get() };
+	context->CSSetUnorderedAccessViews(0, static_cast<UINT>(uavs.size()), uavs.data(), nullptr);
+	ID3D11Buffer* buffer = landParams->CB();
+	context->CSSetConstantBuffers(0, 1, &buffer);
+	globals::profiler->BeginPass("IceCover::Land");
+
+	params.CellCount = static_cast<uint>(builds.size());
+	for (size_t i = 0; i < builds.size(); ++i) {
+		std::ranges::copy(builds[i], params.Cells[i]);
+	}
+	landParams->Update(params);
+	context->CSSetShader(landKernels[kClear].get(), nullptr, 0);
+	context->Dispatch(LAND_CELL_VERTICES / 8, LAND_CELL_VERTICES / 8, params.CellCount);
+
+	for (auto& mesh : landMeshes) {
+		TraceMesh(mesh, params, builds);
+	}
+
+	params.CellCount = static_cast<uint>(builds.size());
+	for (size_t i = 0; i < builds.size(); ++i) {
+		std::ranges::copy(builds[i], params.Cells[i]);
+	}
+	landParams->Update(params);
+	context->CSSetShader(landKernels[kResolve].get(), nullptr, 0);
+	context->Dispatch(LAND_BLOCK_TEXELS / 8, LAND_BLOCK_TEXELS / 8, params.CellCount);
+
+	globals::profiler->EndPass();
+	context->CSSetShader(nullptr, nullptr, 0);
+	std::array<ID3D11UnorderedAccessView*, 2> nullUavs{};
+	context->CSSetUnorderedAccessViews(0, static_cast<UINT>(nullUavs.size()), nullUavs.data(), nullptr);
+	std::array<ID3D11ShaderResourceView*, 3> nullSrvs{};
+	context->CSSetShaderResources(0, static_cast<UINT>(nullSrvs.size()), nullSrvs.data());
+	ID3D11Buffer* nullBuffer = nullptr;
+	context->CSSetConstantBuffers(0, 1, &nullBuffer);
+	context->PSSetShaderResources(LAND_SLOT, 1, waterView.data());
+	context->PSSetShaderResources(LAND_VERTEX_SLOT, 1, vertexView.data());
+	if (waterView[0]) {
+		waterView[0]->Release();
+	}
+	if (vertexView[0]) {
+		vertexView[0]->Release();
+	}
+	for (const auto& build : builds) {
+		perFrame.ValidBlocks[build[0] / 32] |= 1u << (build[0] % 32);
 	}
 }
 
+// the engine draws a BSTriShape with BSGraphics::Renderer::DrawTriShape: its index buffer as R16 from the start, its vertex buffer from the start at the stride in the low nibble of its vertex desc, three indices to a triangle
+bool IceCover::CopyMesh(LandMesh& a_mesh)
+{
+	if (a_mesh.vertices) {
+		return true;
+	}
+	auto& shape = *a_mesh.shape;
+	const auto* data = shape.GetGeometryRuntimeData().rendererData;
+	// a dynamic shape keeps its positions out of the vertex buffer
+	if (shape.AsDynamicTriShape() || !data || !data->vertexBuffer || !data->indexBuffer) {
+		return false;
+	}
+	auto* vertexBuffer = reinterpret_cast<ID3D11Buffer*>(data->vertexBuffer);
+	auto* indexBuffer = reinterpret_cast<ID3D11Buffer*>(data->indexBuffer);
+	D3D11_BUFFER_DESC vertexDesc{};
+	vertexBuffer->GetDesc(&vertexDesc);
+	D3D11_BUFFER_DESC indexDesc{};
+	indexBuffer->GetDesc(&indexDesc);
+	// clib's VertexDesc::GetSize counts every position as full precision, the engine reads the stride from the desc
+	const uint32_t stride = VertexStrideFromDesc(std::bit_cast<uint64_t>(data->vertexDesc));
+	if (stride == 0) {
+		return false;
+	}
+	const auto& counts = shape.GetTrishapeRuntimeData();
+	const uint32_t vertexCount = std::min<uint32_t>(counts.vertexCount, vertexDesc.ByteWidth / stride);
+	const uint32_t triangleCount = std::min<uint32_t>(counts.triangleCount, indexDesc.ByteWidth / (3 * sizeof(uint16_t)));
+	if (vertexCount == 0 || triangleCount == 0) {
+		return false;
+	}
+	a_mesh.vertices = CopyBuffer(*vertexBuffer, vertexCount * stride, "IceCover::WaterVertices");
+	a_mesh.indices = CopyBuffer(*indexBuffer, triangleCount * 3 * static_cast<uint32_t>(sizeof(uint16_t)), "IceCover::WaterIndices");
+	a_mesh.vertexCount = vertexCount;
+	a_mesh.triangleCount = triangleCount;
+	a_mesh.vertexStride = stride;
+	return true;
+}
+
+// the blocks built this frame that lie under the mesh, traced from its triangles with the transform its cells were marked with, or from its boxes where the engine holds no buffers for it
+void IceCover::TraceMesh(LandMesh& a_mesh, LandParams& a_params, const std::vector<std::array<uint32_t, 4>>& a_builds)
+{
+	if (!a_mesh.shape) {
+		return;
+	}
+	a_params.CellCount = 0;
+	for (const auto& build : a_builds) {
+		const float minX = static_cast<float>(std::bit_cast<int32_t>(build[1])) * Util::ExteriorCellSize;
+		const float minY = static_cast<float>(std::bit_cast<int32_t>(build[2])) * Util::ExteriorCellSize;
+		if (a_mesh.bounds.z < minX || a_mesh.bounds.x > minX + Util::ExteriorCellSize || a_mesh.bounds.w < minY || a_mesh.bounds.y > minY + Util::ExteriorCellSize) {
+			continue;
+		}
+		std::ranges::copy(build, a_params.Cells[a_params.CellCount++]);
+	}
+	if (a_params.CellCount == 0) {
+		return;
+	}
+	auto context = globals::d3d::context;
+	if (CopyMesh(a_mesh)) {
+		a_params.TriangleCount = a_mesh.triangleCount;
+		a_params.VertexCount = a_mesh.vertexCount;
+		a_params.VertexStride = a_mesh.vertexStride;
+		a_params.Scale = a_mesh.world.scale;
+		for (size_t i = 0; i < 3; ++i) {
+			a_params.Rotate[i] = float4(a_mesh.world.rotate.entry[i][0], a_mesh.world.rotate.entry[i][1], a_mesh.world.rotate.entry[i][2], 0.0f);
+		}
+		a_params.Translate = float4(a_mesh.world.translate.x, a_mesh.world.translate.y, a_mesh.world.translate.z, 0.0f);
+		landParams->Update(a_params);
+		std::array<ID3D11ShaderResourceView*, 2> views{ a_mesh.vertices->srv.get(), a_mesh.indices->srv.get() };
+		context->CSSetShaderResources(1, static_cast<UINT>(views.size()), views.data());
+		context->CSSetShader(landKernels[kTrace].get(), nullptr, 0);
+		context->Dispatch(a_mesh.triangleCount, 1, a_params.CellCount);
+		return;
+	}
+	context->CSSetShader(landKernels[kBox].get(), nullptr, 0);
+	for (const auto& box : a_mesh.boxes) {
+		a_params.BoxBounds = box.bounds;
+		a_params.BoxHeight = box.height;
+		landParams->Update(a_params);
+		context->Dispatch(LAND_BLOCK_TEXELS / 8, LAND_BLOCK_TEXELS / 8, a_params.CellCount);
+	}
+}
+
+// a river only freezes along its banks, where the bed is shallower than the shelf
 bool IceCover::IsOnIce(const Lake& a_lake, float a_x, float a_y, float a_shelfScale) const
 {
 	if (a_lake.shelf < 0.0f) {
@@ -1192,14 +1269,15 @@ void IceCover::GatherLakes(RE::TESWaterSystem& a_waterSystem, const RE::NiPoint3
 	waterMeshes.clear();
 	const auto* worldSpace = a_waterSystem.worldSpace;
 	const float seaHeight = worldSpace ? worldSpace->GetDefaultWaterHeight() : -RE::NI_INFINITY;
+	std::vector<bool> rivers;
 	{
 		RE::BSSpinLockGuard guard(a_waterSystem.lock);
 		for (const auto& object : a_waterSystem.waterObjects) {
 			if (!object || !object->shape || !object->waterType) {
 				continue;
 			}
+			// flowmap water is a river, it only freezes along the banks
 			const bool river = object->waterType->flags.any(RE::TESWaterForm::Flag::kEnableFlowmap);
-			const bool freeze = a_freeze && (river ? settings.Rivers : settings.Enabled);
 			const auto& bound = object->shape->worldBound;
 			if (std::abs(bound.center.z - seaHeight) < SeaHeightTolerance) {
 				continue;
@@ -1207,21 +1285,71 @@ void IceCover::GatherLakes(RE::TESWaterSystem& a_waterSystem, const RE::NiPoint3
 			waterMeshes.push_back({ object->shape, waterBoxes.size(), 0 });
 			if (object->multiBounds.empty()) {
 				waterBoxes.push_back({ float4(bound.center.x - bound.radius, bound.center.y - bound.radius, bound.center.x + bound.radius, bound.center.y + bound.radius), bound.center.z });
-				waterMeshes.back().boxCount = 1;
-				if (freeze) {
-					AddLake(waterBoxes.back(), a_eye, river);
-				}
+				rivers.push_back(river);
 				continue;
 			}
 			for (const auto& multiBound : object->multiBounds) {
 				if (multiBound && multiBound->size.z <= FlatBoundHeight) {
 					waterBoxes.push_back({ float4(multiBound->center.x - multiBound->size.x, multiBound->center.y - multiBound->size.y, multiBound->center.x + multiBound->size.x, multiBound->center.y + multiBound->size.y), multiBound->center.z, multiBound->size.z });
+					rivers.push_back(river);
 					waterMeshes.back().boxCount++;
-					if (freeze) {
-						AddLake(waterBoxes.back(), a_eye, river);
-					}
 				}
 			}
+		}
+	}
+	if (a_freeze) {
+		// water at one level that touches is one lake
+		std::vector<size_t> lakeOf(waterBoxes.size());
+		for (size_t i = 0; i < waterBoxes.size(); ++i) {
+			lakeOf[i] = i;
+		}
+		for (size_t i = 0; i < waterBoxes.size(); ++i) {
+			const auto& box = waterBoxes[i];
+			for (size_t j = 0; j < i; ++j) {
+				const auto& other = waterBoxes[j];
+				if (std::abs(box.height - other.height) >= LakeLevelTolerance || box.bounds.x > other.bounds.z || other.bounds.x > box.bounds.z || box.bounds.y > other.bounds.w || other.bounds.y > box.bounds.w) {
+					continue;
+				}
+				size_t root = i;
+				while (lakeOf[root] != root) {
+					root = lakeOf[root];
+				}
+				size_t otherRoot = j;
+				while (lakeOf[otherRoot] != otherRoot) {
+					otherRoot = lakeOf[otherRoot];
+				}
+				lakeOf[std::max(root, otherRoot)] = std::min(root, otherRoot);
+			}
+		}
+		// a lake cell can carry a flowing water type, at the level of still water it touches it freezes with that lake
+		std::vector<bool> river(waterBoxes.size(), true);
+		for (size_t i = 0; i < waterBoxes.size(); ++i) {
+			while (lakeOf[lakeOf[i]] != lakeOf[i]) {
+				lakeOf[i] = lakeOf[lakeOf[i]];
+			}
+			if (!rivers[i]) {
+				river[lakeOf[i]] = false;
+			}
+		}
+		const auto& snowCover = globals::features::snowCover;
+		for (size_t i = 0; i < waterBoxes.size(); ++i) {
+			const auto& box = waterBoxes[i];
+			const size_t lake = lakeOf[i];
+			if (!(river[lake] ? settings.Rivers : settings.Enabled)) {
+				continue;
+			}
+			const RE::NiPoint3 center((box.bounds.x + box.bounds.z) * 0.5f, (box.bounds.y + box.bounds.w) * 0.5f, box.height);
+			const auto boxSnow = snowCover.SeasonalSnowAt(center);
+			const auto boxSummer = snowCover.SummerSnowAt(center);
+			if (!boxSnow || !boxSummer) {
+				break;
+			}
+			// the shader freezes each pixel by its own snow line, a box the line reaches nowhere stays out
+			const auto boxMaximum = snowCover.SeasonalSnowMaximum(box.bounds.x, box.bounds.y, box.bounds.z, box.bounds.w, box.height);
+			if (boxMaximum && *boxMaximum < FreezeSnowAmount) {
+				continue;
+			}
+			AddLake(box, a_eye, river[lake], *boxSnow, *boxSummer);
 		}
 	}
 	if (lakes.size() > MAX_LAKES) {
@@ -1230,23 +1358,21 @@ void IceCover::GatherLakes(RE::TESWaterSystem& a_waterSystem, const RE::NiPoint3
 	}
 }
 
-void IceCover::AddLake(const WaterBox& a_box, const RE::NiPoint3& a_eye, bool a_river)
+void IceCover::AddLake(const WaterBox& a_box, const RE::NiPoint3& a_eye, bool a_river, float a_snow, float a_summer)
 {
-	const auto snow = globals::features::snowCover.SeasonalSnowAt(RE::NiPoint3((a_box.bounds.x + a_box.bounds.z) * 0.5f, (a_box.bounds.y + a_box.bounds.w) * 0.5f, a_box.height));
-	if (!snow || *snow < FreezeSnowAmount) {
-		return;
-	}
-	const float shelf = a_river ? settings.ShoreDepth * std::clamp((*snow - FreezeSnowAmount) / (1.0f - FreezeSnowAmount), 0.0f, 1.0f) : -1.0f;
+	// the shelf grows out from the banks as the winter deepens past the point where lakes freeze
+	const float shelf = a_river ? settings.ShoreDepth * std::clamp((a_snow - FreezeSnowAmount) / (1.0f - FreezeSnowAmount), 0.0f, 1.0f) : -1.0f;
 	if (a_river && shelf <= 0.0f) {
 		return;
 	}
-	const auto summer = globals::features::snowCover.SummerSnowAt(RE::NiPoint3((a_box.bounds.x + a_box.bounds.z) * 0.5f, (a_box.bounds.y + a_box.bounds.w) * 0.5f, a_box.height));
-	const bool permanent = summer && *summer >= FreezeSnowAmount;
+	const bool permanent = a_summer >= FreezeSnowAmount;
 	lakes.push_back({ a_box.bounds, a_box.height, BoundDistanceSq(a_box.bounds.x, a_box.bounds.y, a_box.bounds.z, a_box.bounds.w, a_eye), shelf, a_box.level, permanent });
 }
 
+// where water overlaps, the lake nearest in height, as IceCover.hlsli picks by level
 std::optional<float> IceCover::GetIceHeight(float a_x, float a_y, float a_z) const
 {
+	constexpr float IceHeightSlack = 4.0f;
 	const auto* lake = FindLake(a_x, a_y, a_z);
 	if (!lake || std::abs(a_z - lake->height) > lake->level + IceHeightSlack || !IsOnIce(*lake, a_x, a_y, FastShelf)) {
 		return std::nullopt;
@@ -1265,9 +1391,17 @@ const IceCover::Lake* IceCover::FindLake(float a_x, float a_y, float a_z) const
 			found = &lake;
 		}
 	}
+	// open past its snow line, as IceCover.hlsli tests each pixel
+	if (found) {
+		const auto snow = globals::features::snowCover.SeasonalSnowAt(RE::NiPoint3(a_x, a_y, found->height));
+		if (!snow || *snow < FreezeSnowAmount) {
+			return nullptr;
+		}
+	}
 	return found;
 }
 
+// a projectile goes on through the water to the bed, the ice it hit is where its flight crossed the lowest surface above it
 RE::NiPoint3 IceCover::GetFireHit(const Fire& a_fire) const
 {
 	auto hit = a_fire.position;
@@ -1293,6 +1427,7 @@ RE::NiPoint3 IceCover::GetFireHit(const Fire& a_fire) const
 
 void IceCover::GatherActors(const RE::NiPoint3& a_eye)
 {
+	// the player first, so a crowd never pushes them out of the probes
 	AddActor(globals::game::player, a_eye);
 	if (const auto processLists = RE::ProcessLists::GetSingleton()) {
 		for (auto& handle : processLists->highActorHandles) {
@@ -1311,8 +1446,10 @@ void IceCover::AddActor(RE::Actor* a_actor, const RE::NiPoint3& a_eye)
 	if (!lake || position.z > lake->height + FootingReach || position.z + a_actor->GetHeight() < lake->height) {
 		return;
 	}
+	// thin ice holds nobody up and breaks under whoever wades or swims through it
 	const bool thin = !lake->permanent && !peakWinter;
 	if (!thin) {
+		// a swimmer is never held up and leaves the ice as it is
 		if (a_actor->AsActorState()->IsSwimming()) {
 			return;
 		}
@@ -1325,6 +1462,7 @@ void IceCover::AddActor(RE::Actor* a_actor, const RE::NiPoint3& a_eye)
 	const auto boundMax = a_actor->GetBoundMax();
 	const float width = std::max(ActorMinRadius, std::max(boundMax.x - boundMin.x, boundMax.y - boundMin.y));
 	AddStamp(position.x, position.y, width, thin ? ThinIceBreak : WalkerCrack);
+	// past the thin rim of a fast reach the shader may show open water, so it stays quiet there
 	if (IsOnIce(*lake, position.x, position.y, FastShelf)) {
 		Crack(RE::NiPoint3(position.x, position.y, lake->height));
 	}
@@ -1361,10 +1499,12 @@ void IceCover::AddFooting(const RE::Actor& a_actor, const Lake& a_lake, const RE
 void IceCover::AddStamp(float a_x, float a_y, float a_radius, float a_strength)
 {
 	if (stamps.size() < MAX_STAMPS) {
+		// cracks run out past the hole, the water shader only opens the inner part
 		stamps.emplace_back(a_x / BREAK_TEXEL_SIZE - static_cast<float>(perFrame.Origin[0]), a_y / BREAK_TEXEL_SIZE - static_cast<float>(perFrame.Origin[1]), a_radius * CrackSpread / BREAK_TEXEL_SIZE, a_strength);
 	}
 }
 
+// a sound only where the ice was still whole, so standing in a hole stays quiet
 void IceCover::Crack(const RE::NiPoint3& a_position)
 {
 	const float hours = globals::game::calendar->GetHoursPassed();
@@ -1391,21 +1531,20 @@ void IceCover::Prepass()
 	if (!globals::features::snowCover.loaded) {
 		return;
 	}
+	// lighting reads the placed water under its snow even when nothing is frozen
 	ID3D11ShaderResourceView* landView = GetLandView();
 	globals::d3d::context->PSSetShaderResources(LAND_SLOT, 1, &landView);
+	ID3D11ShaderResourceView* vertexView = GetLandVertexView();
+	globals::d3d::context->PSSetShaderResources(LAND_VERTEX_SLOT, 1, &vertexView);
+	UpdateShaders();
 	if (perFrame.LakeCount == 0 && !perFrame.FarIce) {
 		return;
-	}
-	if (!texturesLoaded && !texturesFailed) {
-		texturesLoaded = LoadTextures();
-		texturesFailed = !texturesLoaded;
 	}
 	if (!texturesLoaded) {
 		return;
 	}
 	if (!baked && !bakeFailed) {
-		baked = Bake();
-		bakeFailed = !baked;
+		Bake();
 	}
 	if (!baked) {
 		return;
@@ -1468,6 +1607,7 @@ void IceCover::DispatchProbes()
 	if (!shader || !staging) {
 		return;
 	}
+	// nobody on the ice still takes a turn in the ring, so older readbacks cannot come back after it
 	if (!footings.empty()) {
 		RunProbes(shader, staging.get());
 	}
@@ -1495,6 +1635,8 @@ void IceCover::RunProbes(ID3D11ComputeShader* a_shader, ID3D11Buffer* a_staging)
 	context->CSSetShaderResources(DETAIL_SLOT, 1, &detailView);
 	ID3D11ShaderResourceView* landView = GetLandView();
 	context->CSSetShaderResources(LAND_SLOT, 1, &landView);
+	ID3D11ShaderResourceView* vertexView = GetLandVertexView();
+	context->CSSetShaderResources(LAND_VERTEX_SLOT, 1, &vertexView);
 	ID3D11UnorderedAccessView* uav = probeBuffer->uav.get();
 	context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
 	context->CSSetShader(a_shader, nullptr, 0);
@@ -1508,12 +1650,14 @@ void IceCover::RunProbes(ID3D11ComputeShader* a_shader, ID3D11Buffer* a_staging)
 	context->CSSetShaderResources(BREAK_MAP_SLOT, 1, &nullSrv);
 	context->CSSetShaderResources(DETAIL_SLOT, 1, &nullSrv);
 	context->CSSetShaderResources(LAND_SLOT, 1, &nullSrv);
+	context->CSSetShaderResources(LAND_VERTEX_SLOT, 1, &nullSrv);
 	ID3D11Buffer* nullBuffer = nullptr;
 	context->CSSetConstantBuffers(0, 1, &nullBuffer);
 	context->CSSetConstantBuffers(6, 1, &nullBuffer);
 	context->CopyResource(a_staging, probeBuffer->resource.get());
 }
 
+// oldest first, so the newest frame the gpu has finished is the one left held
 void IceCover::ReadProbes()
 {
 	auto context = globals::d3d::context;
@@ -1523,6 +1667,7 @@ void IceCover::ReadProbes()
 		if (!probeFrame.pending || !probeStaging[index]) {
 			continue;
 		}
+		// nothing was probed that frame, so it holds nobody up
 		if (probeFrame.footings.empty()) {
 			probeFrame.pending = false;
 			ClearFootings();
@@ -1541,6 +1686,7 @@ void IceCover::ReadProbes()
 		std::unordered_map<RE::FormID, Footing> latest;
 		for (size_t i = 0; i < probeFrame.footings.size(); ++i) {
 			auto footing = probeFrame.footings[i];
+			// whole ice only, a hole skinning over is still too thin to stand on
 			footing.solid = ice[i] >= 1.0f;
 			latest[footing.actor] = footing;
 		}
@@ -1548,6 +1694,7 @@ void IceCover::ReadProbes()
 		std::unique_lock lock(heldLock);
 		held.swap(latest);
 	}
+	// the floors follow their walkers every frame, not only when a read back lands
 	QueueFloors();
 }
 

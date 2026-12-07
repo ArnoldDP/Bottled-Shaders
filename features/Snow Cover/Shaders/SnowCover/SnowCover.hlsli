@@ -1,11 +1,44 @@
+#ifndef SNOW_COVER_HLSLI
+#define SNOW_COVER_HLSLI
+
+#define COLOR_HSV
+#include "Common/Color.hlsli"
 #include "Common/ColorManagement.hlsli"
+#include "Common/FrameBuffer.hlsli"
 #include "Common/LightingCommon.hlsli"
-#include "Common/Random.hlsli"
+#include "Common/Permutation.hlsli"
 #include "Common/SharedData.hlsli"
 #if defined(PSHADER)
 
 namespace SnowCover
 {
+
+	static const uint MaxFireMeltSources = 8;
+	static const uint WorldMaterialFlags = Permutation::ExtraFlags::InWorld | Permutation::ExtraFlags::InReflection;
+	static const float WeatherDensityScale = 500.0;
+	static const float WeatherFadeWobble = 1000.0;
+	static const float WeatherNoiseScale = 0.001;
+	static const float FoliageTransitionWidth = 5000.0;
+	static const float TextureWorldScale = 100.0;
+	static const float WaterFadeDepth = 64.0;
+	static const float WaterFadeHeight = 8.0;
+	static const float DisplacementInfluence = 5.0;
+	static const float MaterialNoiseScale = 0.01;
+	static const float MaterialNoisePhase = 0.025;
+	static const float MaterialNoiseStrength = 0.05;
+	static const float MinFoliageCoverage = 0.01;
+	static const float LegacySpecularScale = 12500.0;
+	static const float DisabledGlintDensity = 1.0;
+	static const float GlintEnableThreshold = 1.1;
+	static const float SkyVisibilityThreshold = 0.75;
+	static const float GrassBaseVisibility = 0.55;
+	static const float TreeBaseVisibility = 0.15;
+	static const float FoliageNormalBias = 0.5;
+	static const float NormalBlendStrength = 0.75;
+	static const float CoolFoliageHue = 0.55;
+	static const float AutumnHue = 0.1;
+	static const float MinSeasonalSaturation = 0.25;
+	static const float RooftopHeightFadeStart = 0.5;
 
 	Texture2D<float4> SnowAlbedo : register(t38);
 	Texture2D<float3> SnowNormal : register(t39);
@@ -15,35 +48,24 @@ namespace SnowCover
 	Texture2D<float4> IceRmaos : register(t43);
 	Texture2D<float> SnowMap : register(t44);
 
-	static const float2 TreeClump = float2(0.15, 0.45);
-	static const float TreeClumpSize = 40.0;
-	static const float TreeClumpNoise = 0.35;
-
-	// https://blog.selfshadow.com/publications/blending-in-detail/
-	// for when s = (0,0,1)
-	float3 MyReorientNormal(float3 n1, float3 n2)
+	bool IsActive()
 	{
-		n1 += float3(0, 0, 1);
-		n2 *= float3(-1, -1, 1);
-
-		return n1 * dot(n1, n2) / n1.z - n2;
+		return SharedData::snowCoverSettings.EnableSnowCover && (Permutation::ExtraShaderDescriptor & WorldMaterialFlags) != 0;
 	}
 
-	// Weather snow must stay at full strength past the terrain LOD rings or the snow front crawls with the camera.
 	float GetWeatherRange(float3 p, float viewDist)
 	{
 		float fadeStart = SharedData::snowCoverSettings.WeatherFadeStart;
 		float fadeEnd = max(fadeStart + 1, SharedData::snowCoverSettings.WeatherFadeEnd);
-		float wobble = 1000 * sin(p.z * 0.001 + cos(p.x * p.y * 0.001));
-		return 1 - smoothstep(fadeStart, fadeEnd + wobble, viewDist);
+		float wobble = WeatherFadeWobble * sin(p.z * WeatherNoiseScale + cos(p.x * WeatherNoiseScale) + sin(p.y * WeatherNoiseScale));
+		return 1 - smoothstep(fadeStart, max(fadeStart + 1, fadeEnd + wobble), viewDist);
 	}
-
-	// Keeps DynDOLOD ultra-tree billboards from reading as white slabs; 0 amount disables it.
 	float GetObjectFade(float viewDist)
 	{
 		float amount = SharedData::snowCoverSettings.ObjectFadeAmount;
-		if (amount <= 0)
+		if (amount <= 0) {
 			return 1;
+		}
 		float fadeStart = SharedData::snowCoverSettings.ObjectFadeStart;
 		float fadeEnd = max(fadeStart + 1, SharedData::snowCoverSettings.ObjectFadeEnd);
 		return 1 - smoothstep(fadeStart, fadeEnd, viewDist) * amount;
@@ -52,7 +74,7 @@ namespace SnowCover
 	float GetFireMelt(float3 p)
 	{
 		float melt = 0;
-		uint fireCount = min(SharedData::snowCoverSettings.FireMeltCount, 8u);
+		uint fireCount = min(SharedData::snowCoverSettings.FireMeltCount, MaxFireMeltSources);
 		[loop] for (uint i = 0; i < fireCount; i++)
 		{
 			float4 fire = SharedData::snowCoverSettings.FireMeltSpheres[i];
@@ -74,34 +96,36 @@ namespace SnowCover
 
 	float GetEnvironmentalMultiplier(float3 p)
 	{
-		return (GetHeightMult(p) + SharedData::snowCoverSettings.SeasonalAltitude) / max(SharedData::snowCoverSettings.BlendSmoothness, 1.0);
+		return (GetHeightMult(p) + SharedData::snowCoverSettings.SeasonalAltitude) / SharedData::snowCoverSettings.BlendSmoothness;
 	}
 
 	float GetRooftopLift(float modelHeight, float skyVisibility)
 	{
-		float height = max(SharedData::snowCoverSettings.RooftopHeight, 1.0);
+		float height = SharedData::snowCoverSettings.RooftopHeight;
 		float exposure = smoothstep(SharedData::snowCoverSettings.RooftopExposure, 1.0, skyVisibility);
-		return SharedData::snowCoverSettings.RooftopSnow * exposure * smoothstep(0.5 * height, height, modelHeight);
+		return SharedData::snowCoverSettings.RooftopSnow * exposure * smoothstep(RooftopHeightFadeStart * height, height, modelHeight);
 	}
 
 	void ApplyFoliageColor(inout float3 color, float env_mult)
 	{
-		float gmult = saturate(env_mult - SharedData::snowCoverSettings.FoliageHeightOffset / 5000);
-		if (gmult <= 0)
+		float gmult = saturate(env_mult - SharedData::snowCoverSettings.FoliageHeightOffset / FoliageTransitionWidth);
+		if (gmult <= 0) {
 			return;
+		}
 		float3 hsv = Color::RGBtoHSV(color);
-		if (hsv.x > 0.55)
-			hsv.x = frac(lerp(hsv.x, 1.1, gmult));
-		else
-			hsv.x = lerp(hsv.x, 0.1, gmult);
-		hsv.y *= lerp(1, 0.25, 4.0 * gmult * (1.0 - gmult));
+		if (hsv.x > CoolFoliageHue) {
+			hsv.x = frac(lerp(hsv.x, 1 + AutumnHue, gmult));
+		} else {
+			hsv.x = lerp(hsv.x, AutumnHue, gmult);
+		}
+		hsv.y *= lerp(1, MinSeasonalSaturation, 4.0 * gmult * (1.0 - gmult));
 		color = Color::HSVtoRGB(hsv);
 	}
 
 	float GetFoliageSnowBase(float3 worldNormal, float3 p, float viewDist, float distMult, out float env_mult)
 	{
 		env_mult = GetEnvironmentalMultiplier(p);
-		float weatherMult = GetWeatherRange(p, viewDist) * SharedData::snowCoverSettings.TimeSnowing * max(500, SharedData::snowCoverSettings.SnowingDensity) / 500;
+		float weatherMult = GetWeatherRange(p, viewDist) * SharedData::snowCoverSettings.TimeSnowing * max(WeatherDensityScale, SharedData::snowCoverSettings.SnowingDensity) / WeatherDensityScale;
 		float mult = SharedData::snowCoverSettings.MainTint.a * saturate(env_mult);
 		return distMult * saturate(mult + weatherMult) * smoothstep(SharedData::snowCoverSettings.minAngle, SharedData::snowCoverSettings.maxAngle, worldNormal.z);
 	}
@@ -117,12 +141,12 @@ namespace SnowCover
 
 	float2 GetFoliageSnowUV(float3 worldNormal, float3 p)
 	{
-		return frac(SharedData::snowCoverSettings.UVScale * (p.xy + worldNormal.xy) / 100);
+		return SharedData::snowCoverSettings.UVScale * (p.xy + worldNormal.xy) / TextureWorldScale;
 	}
 
-	float3 SampleFoliageSnowAlbedo(float2 uv)
+	float3 SampleFoliageSnowAlbedo(float2 uv, float2 uvDdx, float2 uvDdy)
 	{
-		float3 snowSample = SnowAlbedo.Sample(SampColorSampler, uv).rgb;
+		float3 snowSample = SnowAlbedo.SampleGrad(SampColorSampler, frac(uv), uvDdx, uvDdy).rgb;
 #	if defined(TRUE_PBR)
 		return Color::Albedo(Color::LinearSRGBToWorking(snowSample)) * SharedData::snowCoverSettings.MainTint.rgb;
 #	else
@@ -132,38 +156,48 @@ namespace SnowCover
 
 	void ApplySnowFoliageBase(inout float3 color, float3 worldNormal, float3 p, float env_mult, float mult)
 	{
+		float2 uv = GetFoliageSnowUV(worldNormal, p);
+		float2 uvDdx = ddx(uv);
+		float2 uvDdy = ddy(uv);
 		[branch] if (mult > 0)
+		{
 			mult *= 1 - GetFireMelt(p);
-		if (AffectsFoliageTint())
+		}
+		if (AffectsFoliageTint()) {
 			ApplyFoliageColor(color, env_mult);
-		if (mult < 0.01)
+		}
+		if (mult < MinFoliageCoverage) {
 			return;
-		color = lerp(color, SampleFoliageSnowAlbedo(GetFoliageSnowUV(worldNormal, p)), mult);
+		}
+		color = lerp(color, SampleFoliageSnowAlbedo(uv, uvDdx, uvDdy), mult);
 	}
 
 	void ApplySnowFoliage(inout float3 color, float3 worldNormal, float3 p, float skylight, float viewDist, float distMult)
 	{
-		float env_mult;
-		float mult = GetFoliageSnowBase(worldNormal, p, viewDist, distMult, env_mult) * skylight;
-		ApplySnowFoliageBase(color, worldNormal, p, env_mult, mult);
+		float environment;
+		float coverage = GetFoliageSnowBase(worldNormal, p, viewDist, distMult, environment);
+		ApplySnowFoliageBase(color, worldNormal, p, environment, coverage * skylight);
 	}
 
 #	if defined(TRUE_PBR)
-	void ApplySnowFoliagePBR(inout MaterialProperties material, float3 worldNormal, float3 p, float skylight, float viewDist)
+	void ApplySnowFoliagePBR(inout MaterialProperties material, float3 worldNormal, float3 p, float env_mult, float mult)
 	{
-		float env_mult;
-		float mult = GetFoliageSnowBase(worldNormal, p, viewDist, 1, env_mult) * skylight;
+		float2 uv = GetFoliageSnowUV(worldNormal, p);
+		float2 uvDdx = ddx(uv);
+		float2 uvDdy = ddy(uv);
 		[branch] if (mult > 0)
+		{
 			mult *= 1 - GetFireMelt(p);
+		}
 		if (AffectsFoliageTint()) {
 			ApplyFoliageColor(material.BaseColor, env_mult);
 			ApplyFoliageColor(material.SubsurfaceColor, env_mult);
 		}
-		if (mult < 0.01)
+		if (mult < MinFoliageCoverage) {
 			return;
-		float2 uv = GetFoliageSnowUV(worldNormal, p);
-		float3 albedo = SampleFoliageSnowAlbedo(uv);
-		float4 rmaos = SnowRmaos.Sample(SampColorSampler, uv);
+		}
+		float3 albedo = SampleFoliageSnowAlbedo(uv, uvDdx, uvDdy);
+		float4 rmaos = SnowRmaos.SampleGrad(SampColorSampler, frac(uv), uvDdx, uvDdy);
 		material.BaseColor = lerp(material.BaseColor, albedo, mult);
 		material.SubsurfaceColor = lerp(material.SubsurfaceColor, albedo, mult);
 		material.Roughness = lerp(material.Roughness, rmaos.x, mult);
@@ -173,57 +207,160 @@ namespace SnowCover
 	}
 #	endif
 
-#	if !defined(BASIC_SNOW_COVER)
-	float ApplySnowBase(float3 worldNormal, inout float2 uv, out bool alt, out float2 uvDdx, out float2 uvDdy, float disp, float3 p, float skylight, float waterDist, float viewDist, float lift)
+#	if defined(BASIC_SNOW_COVER)
+	void ApplyDistantTreeSnow(inout float3 color, float3 normal, float3 relativeWorldPos, float2 uv, Texture2D<float4> diffuseTexture)
 	{
-		float2 snowUV = SharedData::snowCoverSettings.UVScale * (p.xy / 100 + worldNormal.xy * disp);
+		if (IsActive()) {
+			float skylight = TreeBaseVisibility;
+			if (SharedData::snowCoverSettings.EnableExpensiveFoliage) {
+				float rx;
+				float ry;
+				diffuseTexture.GetDimensions(rx, ry);
+				skylight = 1 - diffuseTexture.Sample(SampColorSampler, uv - float2(0, 2. / ry)).a;
+			}
+			skylight *= saturate(relativeWorldPos.z - SharedData::GetWaterData(relativeWorldPos).w);
+			// A LOD billboard is a vertical quad, so the raw geometric normal has z == 0 and the angle mask rejects it outright.
+			float3 snowNormal = normalize(normal + float3(0, 0, FoliageNormalBias));
+			float snowViewDist = length(mul(FrameBuffer::CameraView, float4(relativeWorldPos, 1)).xyz);
+			ApplySnowFoliage(color, snowNormal, relativeWorldPos + FrameBuffer::CameraPosAdjust.xyz, skylight, snowViewDist, GetObjectFade(snowViewDist));
+		}
+	}
+
+	float GetGrassSnow(float3 normal, float3 relativeWorldPos, float2 uv, float3 viewPosition, float skyVisibility, bool complex, Texture2D<float4> diffuseTexture, out float3 snowNormal, out float3 snowPosition, out float snowEnvironment)
+	{
+		snowPosition = relativeWorldPos + FrameBuffer::CameraPosAdjust.xyz;
+		snowNormal = float3(uv, normal.z * (1 - FoliageNormalBias) + FoliageNormalBias);
+		float snowCoverage = GetFoliageSnowBase(snowNormal, snowPosition, length(viewPosition), 1.0, snowEnvironment);
+		float snowOcclusion = smoothstep(0, SkyVisibilityThreshold, skyVisibility) * GrassBaseVisibility;
+		[branch] if (snowCoverage > 0 && SharedData::snowCoverSettings.EnableExpensiveFoliage)
+		{
+			float rx;
+			float ry;
+			diffuseTexture.GetDimensions(rx, ry);
+#		if !defined(TRUE_PBR)
+			if (complex) {
+				snowOcclusion = max(snowOcclusion, 1 - diffuseTexture.SampleBias(SampColorSampler, float2(uv.x, uv.y * 0.5 - 0.5 / ry), SharedData::MipBias).a);
+			} else
+#		endif  // !TRUE_PBR
+			{
+				snowOcclusion = max(snowOcclusion, 1 - diffuseTexture.SampleBias(SampColorSampler, uv - float2(0, 1. / ry), SharedData::MipBias).a);
+			}
+		}
+		snowOcclusion *= saturate(relativeWorldPos.z - SharedData::GetWaterData(relativeWorldPos).w);
+		return snowCoverage * snowOcclusion;
+	}
+
+	void ApplyGrassSnow(inout float3 color, float3 normal, float3 relativeWorldPos, float2 uv, float3 viewPosition, float skyVisibility, bool complex, Texture2D<float4> diffuseTexture)
+	{
+		float3 snowNormal;
+		float3 snowPosition;
+		float snowEnvironment;
+		float snowMult = GetGrassSnow(normal, relativeWorldPos, uv, viewPosition, skyVisibility, complex, diffuseTexture, snowNormal, snowPosition, snowEnvironment);
+		ApplySnowFoliageBase(color, snowNormal, snowPosition, snowEnvironment, snowMult);
+	}
+
+#		if defined(TRUE_PBR)
+	void ApplyGrassSnowPBR(inout MaterialProperties material, float3 normal, float3 relativeWorldPos, float2 uv, float3 viewPosition, float skyVisibility, Texture2D<float4> diffuseTexture)
+	{
+		float3 snowNormal;
+		float3 snowPosition;
+		float snowEnvironment;
+		float snowMult = GetGrassSnow(normal, relativeWorldPos, uv, viewPosition, skyVisibility, false, diffuseTexture, snowNormal, snowPosition, snowEnvironment);
+		ApplySnowFoliagePBR(material, snowNormal, snowPosition, snowEnvironment, snowMult);
+	}
+#		endif
+#	endif
+
+#	if !defined(BASIC_SNOW_COVER)
+	float ApplySnowBase(float3 worldNormal, out float2 uv, out float2 uvDdx, out float2 uvDdy, out bool alt, float disp, float3 p, float environment, float skylight, float waterDist, float viewDist, float lift, float cover)
+	{
+		float2 snowUV = SharedData::snowCoverSettings.UVScale * (p.xy / TextureWorldScale + worldNormal.xy * disp);
 		uvDdx = ddx(snowUV);
 		uvDdy = ddy(snowUV);
-		// the range in which water level affects snow
-		waterDist = smoothstep(-64, 8, -waterDist - disp);
-		// the amount of snow based on weather, TimeSnowing transitions smoothly between -1 in rain and 1 when snowing
-		float weatherMult = GetWeatherRange(p, viewDist) * pow(SharedData::snowCoverSettings.TimeSnowing, 3) * max(500, SharedData::snowCoverSettings.SnowingDensity) / 500;
-		weatherMult = clamp((weatherMult) * max(SharedData::snowCoverSettings.minAngle, worldNormal.z), -1, 1);
-		// the amount of snow based on season and weather
-		float env_mult = saturate(max((GetEnvironmentalMultiplier(p + float3(0, 0, lift)) + disp * 5), weatherMult)) - waterDist;
-		// LODLANDNOISE is the LOD4 ring; without it that ring gets snow halved and pops at the cell seam
-#		if !defined(LANDSCAPE) && !defined(LOD) && !defined(LODLANDSCAPE) && !defined(LODLANDNOISE)
-		float distMult = GetObjectFade(viewDist);
-#		else
+		uv = frac(snowUV);
+		waterDist = smoothstep(-WaterFadeDepth, WaterFadeHeight, -waterDist - disp);
+		float weatherMult = GetWeatherRange(p, viewDist) * (SharedData::snowCoverSettings.TimeSnowing * SharedData::snowCoverSettings.TimeSnowing * SharedData::snowCoverSettings.TimeSnowing) * max(WeatherDensityScale, SharedData::snowCoverSettings.SnowingDensity) / WeatherDensityScale;
+		weatherMult = clamp((weatherMult)*max(SharedData::snowCoverSettings.minAngle, worldNormal.z), -1, 1);
+		float env_mult = saturate(max((environment + lift / SharedData::snowCoverSettings.BlendSmoothness + disp * DisplacementInfluence), weatherMult)) - waterDist;
 		float distMult = 1;
+#		if !defined(LANDSCAPE) && !defined(LODLANDSCAPE) && !defined(LODLANDNOISE) && !defined(WORLD_MAP)
+		if (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::SnowLODTree) {
+			distMult = GetObjectFade(viewDist);
+		}
 #		endif
-		float coverage = env_mult * smoothstep(SharedData::snowCoverSettings.minAngle, SharedData::snowCoverSettings.maxAngle, worldNormal.z);
-#		if defined(TREE_ANIM)
-		coverage = smoothstep(TreeClump.x, TreeClump.y, coverage + Random::perlinNoise(p / TreeClumpSize) * TreeClumpNoise);
-#		endif
-		float mult = distMult * skylight * coverage;
+		float mult = distMult * skylight * env_mult * smoothstep(SharedData::snowCoverSettings.minAngle, SharedData::snowCoverSettings.maxAngle, worldNormal.z);
+		// real snow lying here covers whatever the mask says
+		mult = max(mult, cover);
 		[branch] if (mult > 0)
+		{
 			mult *= 1 - GetFireMelt(p);
+		}
 		if (mult <= 0) {
 			alt = false;
 			return 0;
 		}
 		float main_mult = (1 - abs(worldNormal.z - SharedData::snowCoverSettings.peakMainAngle)) + min(0, weatherMult) * SharedData::snowCoverSettings.minAngle;
-		float alt_mult = (1 - abs(worldNormal.z - SharedData::snowCoverSettings.peakAltAngle)) + sin(p.z * 0.01 + cos(p.x * p.y * 0.01) * 0.025) * 0.05;
+		float alt_mult = (1 - abs(worldNormal.z - SharedData::snowCoverSettings.peakAltAngle)) + sin(p.z * MaterialNoiseScale + (cos(p.x * MaterialNoiseScale) + sin(p.y * MaterialNoiseScale)) * MaterialNoisePhase) * MaterialNoiseStrength;
 		alt = alt_mult > main_mult;
-		// apparently LOD landscape color sampler clamps uvs
-		uv = frac(snowUV);
 		return min(1, mult);
 	}
 
-#		if defined(TRUE_PBR)
-	float ApplySnowPBR(inout MaterialProperties material, inout float3 worldNormal, out float mult, float disp, float3 p, float skylight, float waterDist, float viewDist, float2 uv, float lift = 0)
+#		if !defined(LANDSCAPE) && !defined(TREE_ANIM) && !defined(SKINNED)
+	static const float LandscapeCellSize = 4096.0;
+	static const uint NoLandscape = 0;
+	static const uint PBRLandscape = 2;
+	static const uint MixedLandscape = 3;
+	StructuredBuffer<uint> LandscapeMaterials : register(t46);
+
+	bool UsesPBRLandscape(float2 worldPosition, bool nativePBR)
 	{
+		uint mode = SharedData::snowCoverSettings.LandscapeMaterialMode;
+		bool usesPBR = mode == PBRLandscape || (mode == NoLandscape && nativePBR);
+		[branch] if (mode == MixedLandscape)
+		{
+			int width = SharedData::snowCoverSettings.LandscapeGridWidth;
+			int2 cell = clamp(int2(floor(worldPosition / LandscapeCellSize)) - SharedData::snowCoverSettings.LandscapeGridOrigin, 0, width - 1);
+			usesPBR = LandscapeMaterials[cell.y * width + cell.x] != 0;
+		}
+		return usesPBR;
+	}
+#		endif
+
+	float3 SurfaceSnowAlbedo(float3 sampleColor, float3 materialAlbedo, float2 worldPosition)
+	{
+		float3 albedo = materialAlbedo;
+#		if !defined(LANDSCAPE) && !defined(TREE_ANIM) && !defined(SKINNED)
+#			if defined(TRUE_PBR)
+		[branch] if (!UsesPBRLandscape(worldPosition, true))
+		{
+			albedo = Color::EnbColorPow(ColorManagement::DiffuseToWorking(TransferFunctions::LinearToGamma22(sampleColor)));
+		}
+#			else
+		[branch] if (UsesPBRLandscape(worldPosition, false))
+		{
+			albedo = Color::LinearToPBRMaterial(Color::EnbColorPow(ColorManagement::DiffuseToWorking(sampleColor, true)));
+		}
+#			endif
+#		endif
+		return albedo;
+	}
+
+#		if defined(TRUE_PBR)
+	float ApplySnowPBR(inout MaterialProperties material, inout float3 worldNormal, float disp, float3 p, float environment, float skylight, float waterDist, float viewDist, float lift, float cover)
+	{
+		float2 uv;
+		float2 uvDdx;
+		float2 uvDdy;
 		bool alt;
-		float2 uvDdx, uvDdy;
-		mult = ApplySnowBase(worldNormal, uv, alt, uvDdx, uvDdy, disp, p, skylight, waterDist, viewDist, lift);
-		if (mult <= 0)
+		float mult = ApplySnowBase(worldNormal, uv, uvDdx, uvDdy, alt, disp, p, environment, skylight, waterDist, viewDist, lift, cover);
+		if (mult <= 0) {
 			return mult;
+		}
 		float4 rmaos;
 		if (alt) {
 			rmaos = IceRmaos.SampleGrad(SampColorSampler, uv, uvDdx, uvDdy);
 			float3 albedo = IceAlbedo.SampleGrad(SampColorSampler, uv, uvDdx, uvDdy).rgb;
-			albedo = Color::Albedo(Color::LinearSRGBToWorking(albedo)) * SharedData::snowCoverSettings.AltTint.rgb;
+			albedo = SurfaceSnowAlbedo(albedo, Color::Albedo(Color::LinearSRGBToWorking(albedo)), p.xy) * SharedData::snowCoverSettings.AltTint.rgb;
 			material.BaseColor = lerp(material.BaseColor, albedo, mult * SharedData::snowCoverSettings.AltTint.w);
 			worldNormal = TransformNormal(IceNormal.SampleGrad(SampNormalSampler, uv, uvDdx, uvDdy).rgb);
 			material.F0 = lerp(material.F0, rmaos.w * SharedData::snowCoverSettings.altSpec, mult);
@@ -231,15 +368,15 @@ namespace SnowCover
 		} else {
 			rmaos = SnowRmaos.SampleGrad(SampColorSampler, uv, uvDdx, uvDdy);
 			float3 albedo = SnowAlbedo.SampleGrad(SampColorSampler, uv, uvDdx, uvDdy).rgb;
-			albedo = Color::Albedo(Color::LinearSRGBToWorking(albedo)) * SharedData::snowCoverSettings.MainTint.rgb;
+			albedo = SurfaceSnowAlbedo(albedo, Color::Albedo(Color::LinearSRGBToWorking(albedo)), p.xy) * SharedData::snowCoverSettings.MainTint.rgb;
 			material.BaseColor = lerp(material.BaseColor, albedo, mult * SharedData::snowCoverSettings.MainTint.w);
 			worldNormal = TransformNormal(SnowNormal.SampleGrad(SampNormalSampler, uv, uvDdx, uvDdy).rgb);
 			material.F0 = lerp(material.F0, rmaos.w * SharedData::snowCoverSettings.mainSpec, mult);
 		}
 		material.Roughness = lerp(material.Roughness, rmaos.x, mult);
 		material.Metallic = lerp(material.Metallic, rmaos.y, mult);
-		material.AO = lerp(material.AO, rmaos.z, mult * 0.5);  //always leave a part of the original ao to make it more interesting
-		if (material.GlintLogMicrofacetDensity > 1.1) {
+		material.AO = lerp(material.AO, rmaos.z, mult * 0.5);
+		if (material.GlintLogMicrofacetDensity > GlintEnableThreshold) {
 			material.GlintScreenSpaceScale = lerp(material.GlintScreenSpaceScale, SharedData::snowCoverSettings.Glint.x, mult);
 			material.GlintLogMicrofacetDensity = lerp(material.GlintLogMicrofacetDensity, SharedData::snowCoverSettings.Glint.y, mult);
 			material.GlintMicrofacetRoughness = lerp(material.GlintMicrofacetRoughness, SharedData::snowCoverSettings.Glint.z, mult);
@@ -254,32 +391,39 @@ namespace SnowCover
 	}
 #		else
 
-	float ApplySnow(inout MaterialProperties material, inout float3 worldNormal, float disp, float3 p, float skylight, float waterDist, float viewDist, float2 uv, float lift = 0)
+	float ApplySnow(inout MaterialProperties material, inout float3 worldNormal, float disp, float3 p, float environment, float skylight, float waterDist, float viewDist, float lift, float cover)
 	{
+		float2 uv;
+		float2 uvDdx;
+		float2 uvDdy;
 		bool alt;
-		float2 uvDdx, uvDdy;
-		float mult = ApplySnowBase(worldNormal, uv, alt, uvDdx, uvDdy, disp, p, skylight, waterDist, viewDist, lift);
-		if (mult <= 0.0)
+		float mult = ApplySnowBase(worldNormal, uv, uvDdx, uvDdy, alt, disp, p, environment, skylight, waterDist, viewDist, lift, cover);
+		if (mult <= 0.0) {
 			return 0;
+		}
 		float4 rmaos;
 		if (alt) {
-			float3 albedo = IceAlbedo.SampleGrad(SampColorSampler, uv, uvDdx, uvDdy).rgb;
-			albedo = Color::Albedo(ColorManagement::DiffuseToWorking(TransferFunctions::LinearToGamma22(albedo))) * SharedData::snowCoverSettings.AltTint.rgb * Color::PBRLightingScale;
+			float3 sampleColor = IceAlbedo.SampleGrad(SampColorSampler, uv, uvDdx, uvDdy).rgb;
+			float3 albedo = Color::Albedo(ColorManagement::DiffuseToWorking(TransferFunctions::LinearToGamma22(sampleColor)));
+			float3 baseAlbedo = SurfaceSnowAlbedo(sampleColor, albedo, p.xy) * SharedData::snowCoverSettings.AltTint.rgb * Color::PBRLightingScale;
+			albedo = albedo * SharedData::snowCoverSettings.AltTint.rgb * Color::PBRLightingScale;
 			rmaos = IceRmaos.SampleGrad(SampColorSampler, uv, uvDdx, uvDdy);
 			material.Roughness = lerp(material.Roughness, rmaos.x, mult);
-			material.Shininess = lerp(material.Shininess, 25 * 500 * SharedData::snowCoverSettings.altSpec * rmaos.w, mult);
+			material.Shininess = lerp(material.Shininess, LegacySpecularScale * SharedData::snowCoverSettings.altSpec * rmaos.w, mult);
 			worldNormal = TransformNormal(IceNormal.SampleGrad(SampNormalSampler, uv, uvDdx, uvDdy).rgb);
-			material.BaseColor = lerp(material.BaseColor, rmaos.z * albedo, mult * SharedData::snowCoverSettings.AltTint.w);
+			material.BaseColor = lerp(material.BaseColor, rmaos.z * baseAlbedo, mult * SharedData::snowCoverSettings.AltTint.w);
 			material.SpecularColor = lerp(material.SpecularColor, rmaos.y * albedo + float3(1, 1, 1) * (1 - rmaos.y), mult);
 			material.F0 = lerp(material.F0, rmaos.w * SharedData::snowCoverSettings.altSpec, mult);
 		} else {
-			float3 albedo = SnowAlbedo.SampleGrad(SampColorSampler, uv, uvDdx, uvDdy).rgb;
-			albedo = Color::Albedo(ColorManagement::DiffuseToWorking(TransferFunctions::LinearToGamma22(albedo))) * SharedData::snowCoverSettings.MainTint.rgb * Color::PBRLightingScale;
+			float3 sampleColor = SnowAlbedo.SampleGrad(SampColorSampler, uv, uvDdx, uvDdy).rgb;
+			float3 albedo = Color::Albedo(ColorManagement::DiffuseToWorking(TransferFunctions::LinearToGamma22(sampleColor)));
+			float3 baseAlbedo = SurfaceSnowAlbedo(sampleColor, albedo, p.xy) * SharedData::snowCoverSettings.MainTint.rgb * Color::PBRLightingScale;
+			albedo = albedo * SharedData::snowCoverSettings.MainTint.rgb * Color::PBRLightingScale;
 			rmaos = SnowRmaos.SampleGrad(SampColorSampler, uv, uvDdx, uvDdy);
 			material.Roughness = lerp(material.Roughness, rmaos.x, mult);
-			material.Shininess = lerp(material.Shininess, 25 * 500 * SharedData::snowCoverSettings.mainSpec * rmaos.w, mult);
+			material.Shininess = lerp(material.Shininess, LegacySpecularScale * SharedData::snowCoverSettings.mainSpec * rmaos.w, mult);
 			worldNormal = TransformNormal(SnowNormal.SampleGrad(SampNormalSampler, uv, uvDdx, uvDdy).rgb);
-			material.BaseColor = lerp(material.BaseColor, rmaos.z * albedo, mult * SharedData::snowCoverSettings.MainTint.w);
+			material.BaseColor = lerp(material.BaseColor, rmaos.z * baseAlbedo, mult * SharedData::snowCoverSettings.MainTint.w);
 			material.SpecularColor = lerp(material.SpecularColor, rmaos.y * albedo + float3(1, 1, 1) * (1 - rmaos.y), mult);
 			material.F0 = lerp(material.F0, rmaos.w * SharedData::snowCoverSettings.mainSpec, mult);
 		}
@@ -289,4 +433,6 @@ namespace SnowCover
 #	endif
 
 }
+#endif
+
 #endif

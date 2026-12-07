@@ -244,6 +244,14 @@ namespace Util
 	/** @brief Half-angle tangent a sky billboard covers seen from a_viewer, or a_fallback when it has no usable bound. */
 	float GetBillboardHalfTan(const RE::NiAVObject* a_billboard, const RE::NiPoint3& a_viewer, float a_fallback);
 
+	std::string_view GetCurrentWorldspaceEditorID();
+	bool IsObjectLODTree(const char* name, const RE::BSShaderProperty* property);
+	bool IsHarvestableFlora(RE::TESObjectREFR* a_ref);
+	float GetFractionalGameMonth(const RE::Calendar& calendar);
+	float GetPrecipitationIntensity(const RE::TESWeather* weather);
+	bool IsArchitecturalModel(const RE::TESModel* model);
+	bool IsPlacedFireCandidate(RE::TESBoundObject* a_base);
+
 	/**
 	 * @brief Converts a 2D world position to cell coordinates.
 	 *
@@ -272,6 +280,7 @@ namespace Util
 	};
 
 	[[nodiscard]] std::optional<ExteriorGrid> GetExteriorGrid();
+	[[nodiscard]] const RE::TESObjectLAND* GetLoadedLand(const ExteriorGrid& a_grid, uint32_t x, uint32_t y);
 
 	/**
 	 * @brief Derives inward-facing world-space frustum planes from a camera frustum and transform.
