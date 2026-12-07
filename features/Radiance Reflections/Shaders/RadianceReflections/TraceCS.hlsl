@@ -2,11 +2,13 @@
 // sampled stochastically: the hit is shaded from a radiance mip matched to the reflection cone's
 // footprint, so the result has no noise to denoise and stays stable from frame to frame.
 // Output, premultiplied so the upsample filters it linearly: rgb = traced radiance x confidence,
-// a = weight left for the composite's cubemap, (1 - confidence) x occlusion. A ray that runs into
+// plus the world probes (Probes.hlsli) over the rest; a = weight left for the composite's cubemap,
+// (1 - confidence) x occlusion x the share the probes leave. A ray that runs into
 // the back of a surface lowers the occlusion term, so the cubemap does not shine through walls
 // and from under furniture. The composite computes cubemap x a + rgb.
 
 #include "RadianceReflections/Common.hlsli"
+#include "RadianceReflections/Probes.hlsli"
 
 Texture2D<float> Depth : register(t0);
 Texture2D<float4> NormalRough : register(t1);
@@ -33,8 +35,8 @@ float SceneZ(float2 uv)
 	const float4 nr = NormalRough[dtid.xy];
 	const float roughness = nr.w;
 
-	// Rough surfaces and the sky (marked fully rough by the prep) keep the cubemap; skipping them early is what keeps matte scenes cheap.
-	if (roughness >= RoughnessCutoff) {
+	// The sky (marked fully rough by the prep) reflects nothing.
+	if (viewZ >= SharedData::GetScreenDepth(FrameBuffer::FarPlaneDepth()) * 0.999) {
 		OutReflection[dtid.xy] = float4(0, 0, 0, 1);
 		OutHitDist[dtid.xy] = 0;
 		return;
@@ -43,6 +45,15 @@ float SceneZ(float2 uv)
 	const float3 P = UVToViewPosition(uv, viewZ);
 	const float3 N = nr.xyz;
 	const float3 R = reflect(normalize(P), N);
+
+	// Surfaces too rough to trace take the world probes, and the cubemap what they do not cover;
+	// skipping the trace for them is what keeps matte scenes cheap.
+	if (roughness >= RoughnessCutoff) {
+		const float4 probe = ProbeReflection(P, N, R);
+		OutReflection[dtid.xy] = float4(probe.rgb * Strength, 1 - probe.a);
+		OutHitDist[dtid.xy] = 0;
+		return;
+	}
 
 	// Clip the ray to just in front of the near plane so it projects everywhere along its length.
 	float maxT = MaxDistance;
@@ -97,8 +108,9 @@ float SceneZ(float2 uv)
 		prevT = t;
 	}
 
+	const float4 probe = ProbeReflection(P, N, R);
 	if (hitT < 0) {
-		OutReflection[dtid.xy] = float4(0, 0, 0, 1);
+		OutReflection[dtid.xy] = float4(probe.rgb * Strength, 1 - probe.a);
 		OutHitDist[dtid.xy] = 0;
 		return;
 	}
@@ -143,6 +155,8 @@ float SceneZ(float2 uv)
 	const float confidence = trust * facing;
 	const float occlusion = 1 - trust * (1 - facing) * OcclusionStrength;
 
-	OutReflection[dtid.xy] = float4(radiance * Strength * confidence, (1 - confidence) * occlusion);
+	// What the hit does not cover goes to the probes, then the cubemap, both dimmed by the occlusion.
+	const float rest = (1 - confidence) * occlusion;
+	OutReflection[dtid.xy] = float4((radiance * confidence + probe.rgb * rest) * Strength, rest * (1 - probe.a));
 	OutHitDist[dtid.xy] = hitT;
 }

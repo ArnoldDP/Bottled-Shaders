@@ -58,6 +58,7 @@ struct RadianceReflections : public Feature
 		float Occlusion = 1.0f;        ///< How much rays that hit the back of a surface darken the cubemap fallback.
 		float Temporal = 0.85f;        ///< Share of last frame kept each frame by the denoiser; 0 turns its temporal step off.
 		int SpatialPasses = 2;         ///< Edge-aware a-trous passes after the temporal step; 0 turns them off.
+		bool WorldProbes = true;       ///< Radiance Cascades' world probes fill what the ray misses and surfaces too rough to trace.
 	} settings;
 
 private:
@@ -82,7 +83,11 @@ private:
 		float HistoryWeight;
 		uint FrameIndex;
 		uint SpatialStep;
-		float _pad1;
+		uint ProbeFlags;
+		uint FarDims[3];
+		float FarSky;
+		float InteriorStrength;
+		float _pad1[3];
 	};
 	static_assert(sizeof(PassCB) % 16 == 0, "PassCB must be 16-byte aligned");
 
@@ -116,6 +121,7 @@ private:
 	bool packedReady = false;
 	winrt::com_ptr<ID3D11SamplerState> pointSampler = nullptr;
 	winrt::com_ptr<ID3D11SamplerState> linearSampler = nullptr;
+	winrt::com_ptr<ID3D11SamplerState> wrapSampler = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> prepCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> traceCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> temporalCS = nullptr;

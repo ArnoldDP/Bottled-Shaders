@@ -32,7 +32,12 @@ cbuffer RRPerPass : register(b1)
 	float HistoryWeight;  // share of last frame kept by the temporal pass, 0 = denoiser's temporal step off
 	uint FrameIndex;
 	uint SpatialStep;     // pixel step of this a-trous pass
-	float _pad1;
+	uint ProbeFlags;      // Radiance Cascades world probes bound: 1 interior layer, 2 far layer (Probes.hlsli)
+
+	uint3 FarDims;           // far layer cells per axis
+	float FarSky;            // sky weight in the far layer
+	float InteriorStrength;  // multiplier on interior-layer light, as Radiance Cascades applies it
+	float3 _pad1;
 };
 
 SamplerState samplerPointClamp : register(s0);

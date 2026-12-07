@@ -1,6 +1,7 @@
 #include "RadianceReflections.h"
 
 #include "Deferred.h"
+#include "Features/RadianceCascades.h"
 #include "Features/ScreenSpaceReflections.h"
 #include "Globals.h"
 #include "Profiler.h"
@@ -20,7 +21,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	Strength,
 	Occlusion,
 	Temporal,
-	SpatialPasses)
+	SpatialPasses,
+	WorldProbes)
 
 namespace
 {
@@ -92,6 +94,9 @@ void RadianceReflections::DrawSettings()
 	ImGui::SliderFloat(T(TKEY("occlusion"), "Occlusion"), &settings.Occlusion, 0.0f, 1.0f, "%.2f");
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("occlusion_tooltip"), "Darkens cubemap reflections where rays run into the back of an object, so they do not shine through walls or from under furniture."));
+	ImGui::Checkbox(T(TKEY("world_probes"), "World Probes"), &settings.WorldProbes);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("world_probes_tooltip"), "Where rays find nothing, and on surfaces too rough to trace, reflect Radiance Cascades GI's world probes instead of the cubemap: local, lit by the GI and shadowed. Needs Radiance Cascades GI."));
 
 	ImGui::SeparatorText(T(TKEY("denoiser"), "Denoiser"));
 	ImGui::SliderFloat(T(TKEY("temporal"), "Temporal Smoothing"), &settings.Temporal, 0.0f, 0.95f, "%.2f");
@@ -218,6 +223,10 @@ void RadianceReflections::SetupResources()
 	samplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
 	DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, linearSampler.put()));
 	Util::SetResourceName(linearSampler.get(), "RadianceReflections::LinearSampler");
+	// The world probe clipmap is toroidal.
+	samplerDesc.AddressU = samplerDesc.AddressV = samplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+	DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, wrapSampler.put()));
+	Util::SetResourceName(wrapSampler.get(), "RadianceReflections::LinearWrapSampler");
 
 	CompileShaders();
 }
@@ -336,22 +345,30 @@ void RadianceReflections::Draw()
 	cb.HistoryWeight = hasHistory ? settings.Temporal : 0.0f;
 	cb.FrameIndex = globals::state->frameCount;
 	cb.SpatialStep = 1;
+	// Radiance Cascades draws before this, so its probe sources are this frame's.
+	const auto& rc = globals::features::radianceCascades;
+	const RadianceCascades::ProbeSources noProbes{};
+	const auto& probes = settings.WorldProbes && rc.loaded ? rc.GetProbeSources() : noProbes;
+	cb.ProbeFlags = (probes.interiorValidity ? 1u : 0u) | (probes.farLayer && probes.farSky > 0.0f ? 2u : 0u);
+	std::copy(std::begin(probes.farDims), std::end(probes.farDims), cb.FarDims);
+	cb.FarSky = probes.farSky;
+	cb.InteriorStrength = probes.interiorStrength;
 	passCB->Update(&cb, sizeof(cb));
 
 	auto* depth = texDepth[current].get();
 	auto* prevDepth = texDepth[current ^ 1].get();
 
 	ID3D11Buffer* cbs[] = { passCB->CB() };
-	ID3D11SamplerState* samplers[] = { pointSampler.get(), linearSampler.get() };
+	ID3D11SamplerState* samplers[] = { pointSampler.get(), linearSampler.get(), wrapSampler.get() };
 	auto* sharedData = globals::state->sharedDataCB->CB();
 	context->CSSetConstantBuffers(1, 1, cbs);
 	context->CSSetConstantBuffers(5, 1, &sharedData);
-	context->CSSetSamplers(0, 2, samplers);
+	context->CSSetSamplers(0, 3, samplers);
 
-	ID3D11ShaderResourceView* nullSRVs[7] = {};
+	ID3D11ShaderResourceView* nullSRVs[12] = {};
 	ID3D11UnorderedAccessView* nullUAVs[4] = {};
 	auto unbind = [&]() {
-		context->CSSetShaderResources(0, 7, nullSRVs);
+		context->CSSetShaderResources(0, 12, nullSRVs);
 		context->CSSetUnorderedAccessViews(0, 4, nullUAVs, nullptr);
 	};
 
@@ -387,9 +404,14 @@ void RadianceReflections::Draw()
 	{
 		TracyD3D11Zone(globals::state->tracyCtx, "RadianceReflections - Trace");
 		ProfilePass profilePass("RadianceReflections::Trace");
-		ID3D11ShaderResourceView* srvs[] = { depth->srv.get(), texNormalRough->srv.get(), texRadiance->srv.get(), texMoments->srv.get() };
+		ID3D11ShaderResourceView* srvs[] = {
+			depth->srv.get(), texNormalRough->srv.get(), texRadiance->srv.get(), texMoments->srv.get(),
+			probes.interiorFaces[0], probes.interiorFaces[1], probes.interiorFaces[2],
+			probes.interiorFaces[3], probes.interiorFaces[4], probes.interiorFaces[5],
+			probes.interiorValidity, probes.farLayer
+		};
 		ID3D11UnorderedAccessView* uavs[] = { texReflection->uav.get(), texHitDist->uav.get() };
-		context->CSSetShaderResources(0, 4, srvs);
+		context->CSSetShaderResources(0, 12, srvs);
 		context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
 		context->CSSetShader(traceCS.get(), nullptr, 0);
 		context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
@@ -453,9 +475,9 @@ void RadianceReflections::Draw()
 	drawnThisFrame = true;
 
 	ID3D11Buffer* nullCB[] = { nullptr };
-	ID3D11SamplerState* nullSamplers[2] = {};
+	ID3D11SamplerState* nullSamplers[3] = {};
 	context->CSSetConstantBuffers(1, 1, nullCB);
-	context->CSSetSamplers(0, 2, nullSamplers);
+	context->CSSetSamplers(0, 3, nullSamplers);
 	context->CSSetShader(nullptr, nullptr, 0);
 }
 
