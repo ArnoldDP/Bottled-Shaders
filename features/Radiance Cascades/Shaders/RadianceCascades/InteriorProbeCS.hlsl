@@ -274,17 +274,6 @@ groupshared float4 gDir[kProbesPerGroup * kRaysPerProbe];  // direction, hit kin
 		}
 	}
 
-	float3 next = offset;
-	if (backHits * 4 > 6 * kRaysPerFace)
-		next += closestBackDir * (closestBack + 0.5 * kMinFront);
-	else if (closestFront < kMinFront) {
-		if (dot(closestFrontDir, farthestDir) <= 0)
-			next += farthestDir * min(farthest, kRelocateStep);
-	} else if (closestFront > kMinFront + kReturnMargin && dot(offset, offset) > 1e-4)
-		next -= normalize(offset) * min(closestFront - kMinFront - kReturnMargin, length(offset));
-	if (dot(next, next) > kMaxProbeOffset * kMaxProbeOffset)
-		next = offset;
-	const bool moved = length(next - offset) > kRestartDistance;
 	[unroll] for (uint face = 0; face < 6; ++face)
 		faces[face] = seen[face] > 0 ? faces[face] / seen[face] : (keep ? RecordFace(old, face) : 0.0);
 
@@ -301,9 +290,25 @@ groupshared float4 gDir[kProbesPerGroup * kRaysPerProbe];  // direction, hit kin
 		faces[c] = done > 0 ? lerp(RecordFace(cycle, c), faces[c], share) : faces[c];
 		reach[c] = done > 0 ? lerp(RecordReach(cycle, c), reach[c], share) : reach[c];
 	}
+	// offset.y of the running record: closest front hit of the cycle (half) and its back-hit count
+	const float cycleClosest = min(done > 0 ? f16tof32(cycle.offset.y & 0xFFFFu) : 65504.0, min(closestFront, 65504.0));
+	const uint cycleBack = (done > 0 ? cycle.offset.y >> 16 : 0u) + backHits;
 	ProbeRecord running = PackFaces(faces, reach, tag, valid, 0.0, false);
-	running.offset = uint2(done + 1u, 0u);
+	running.offset = uint2(done + 1u, f32tof16(cycleClosest) | (cycleBack << 16));
 	Cycles[index] = running;
+
+	// Relocation follows the whole cycle, as the light does: one rotation alone sees a different closest surface.
+	const bool cycleEnd = phase == 7u;
+	const bool buried = cycleEnd && backHits > 0 && cycleBack * 4 > 6 * kRaysPerFace * (done + 1u);
+	const bool tooClose = cycleEnd && !buried && cycleClosest < kMinFront && closestFront < 1e29 && dot(closestFrontDir, farthestDir) <= 0;
+	const bool drift = cycleEnd && !buried && cycleClosest > kMinFront + kReturnMargin && dot(offset, offset) > 1e-4;
+	float3 next = offset;
+	next += buried ? closestBackDir * (closestBack + 0.5 * kMinFront) : 0.0;
+	next += tooClose ? farthestDir * min(farthest, kRelocateStep) : 0.0;
+	next -= drift ? offset * rsqrt(max(dot(offset, offset), 1e-8)) * min(cycleClosest - kMinFront - kReturnMargin, length(offset)) : 0.0;
+	next = dot(next, next) > kMaxProbeOffset * kMaxProbeOffset ? offset : next;
+	// only leaving geometry makes the old light wrong; a step along open space keeps it
+	const bool moved = buried && length(next - offset) > kRestartDistance;
 
 	// InteriorBlend is the share replaced per update; a whole cycle replaces eight updates' worth.
 	const float blend = phase == 7u ? 1.0 - pow(1.0 - InteriorBlend, 8.0) : 0.0;
