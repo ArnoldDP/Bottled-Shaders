@@ -5,9 +5,17 @@
 // bright pixel's footprint change shape as it crosses a coarse texel, which reads as light crawling
 // when the camera pans; the tent keeps each mip close to a shift-invariant blur.
 // Coverage sits in alpha and rgb is already multiplied by it, so averaging rgba keeps the weighting.
+// Built with MOMENTS it filters the depth moments (view z, z^2) instead, with the same kernel, so
+// each moment mip describes exactly the depths the matching radiance mip averaged.
 
-Texture2D<float4> Source : register(t0);
-RWTexture2D<float4> Output : register(u0);
+#ifdef MOMENTS
+#	define TYPE float2
+#else
+#	define TYPE float4
+#endif
+
+Texture2D<TYPE> Source : register(t0);
+RWTexture2D<TYPE> Output : register(u0);
 SamplerState samplerLinearClamp : register(s1);
 
 [numthreads(8, 8, 1)] void main(uint3 dtid : SV_DispatchThreadID) {
@@ -20,7 +28,7 @@ SamplerState samplerLinearClamp : register(s1);
 	Source.GetDimensions(sourceSize.x, sourceSize.y);
 	const float2 centre = dtid.xy * 2.0 + 1.0;
 	const float2 rcpSize = 1.0 / sourceSize;
-	float4 sum = Source.SampleLevel(samplerLinearClamp, (centre + float2(-0.75, -0.75)) * rcpSize, 0);
+	TYPE sum =Source.SampleLevel(samplerLinearClamp, (centre + float2(-0.75, -0.75)) * rcpSize, 0);
 	sum += Source.SampleLevel(samplerLinearClamp, (centre + float2(0.75, -0.75)) * rcpSize, 0);
 	sum += Source.SampleLevel(samplerLinearClamp, (centre + float2(-0.75, 0.75)) * rcpSize, 0);
 	sum += Source.SampleLevel(samplerLinearClamp, (centre + float2(0.75, 0.75)) * rcpSize, 0);

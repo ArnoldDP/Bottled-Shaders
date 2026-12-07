@@ -2,6 +2,10 @@
 // The trace advances its per-pixel step offset every frame while this runs, so averaging turns
 // step banding and the offset pattern into a smooth result, and a low step count stays clean.
 //
+// A reflection moves like an object behind the mirror, not like the surface, so smooth surfaces
+// take history from where their reflected hit was last frame (the hit pushed along the view ray
+// by its ray length); rough ones, whose blurred reflection barely shifts, use the surface's motion.
+//
 // Values are the trace's premultiplied output (rgb traced radiance x confidence, a cubemap
 // weight), which blend linearly. History is reprojected with the engine's motion vectors (the
 // surface's motion), dropped where depth changed (disocclusion), and clamped to the mean +-
@@ -15,6 +19,8 @@ Texture2D<float4> History : register(t1);
 Texture2D<float2> MotionVectors : register(t2);  // full resolution, uv units
 Texture2D<float> Depth : register(t3);
 Texture2D<float> PrevDepth : register(t4);
+Texture2D<float> HitDist : register(t5);
+Texture2D<float4> NormalRough : register(t6);
 
 RWTexture2D<float4> OutHistory : register(u0);
 
@@ -43,8 +49,19 @@ static const float kClampSigma = 1.25;
 		weight = 0;
 	const uint2 prevPixel = min((uint2)(prevUV * WorkSize), WorkSize - 1);
 	const float viewZ = Depth[dtid.xy];
+	// Disocclusion is judged at the surface: the history is only valid where the surface was seen.
 	weight *= saturate(1.0 - abs(PrevDepth[prevPixel] - viewZ) / max(viewZ * 0.05, 1.0));
 
-	const float4 history = clamp(History[prevPixel], m1 - kClampSigma * sigma, m1 + kClampSigma * sigma);
+	float2 historyUV = prevUV;
+	const float hitT = HitDist[dtid.xy];
+	[branch] if (hitT > 0)
+	{
+		const float3 P = UVToViewPosition(uv, viewZ);
+		const float2 virtualUV = ViewToPrevUV(P + normalize(P) * hitT);
+		const float mirror = 1 - saturate(NormalRough[dtid.xy].w / max(RoughnessCutoff, 1e-3));
+		if (all(virtualUV > 0) && all(virtualUV < 1))
+			historyUV = lerp(prevUV, virtualUV, mirror);
+	}
+	const float4 history = clamp(History.SampleLevel(samplerLinearClamp, WorkToTexUV(historyUV), 0), m1 - kClampSigma * sigma, m1 + kClampSigma * sigma);
 	OutHistory[dtid.xy] = lerp(current, history, weight);
 }

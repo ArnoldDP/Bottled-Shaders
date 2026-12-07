@@ -5,6 +5,7 @@
 #define RR_COMMON_HLSLI
 
 #include "Common/Math.hlsli"
+#include "Common/FrameBuffer.hlsli"
 #include "Common/SharedData.hlsli"
 
 cbuffer RRPerPass : register(b1)
@@ -26,7 +27,7 @@ cbuffer RRPerPass : register(b1)
 	float EdgeFade;   // share of the screen, from each border, over which hits fade out
 	float Strength;           // multiplier on the traced reflection
 	float OcclusionStrength;  // how much back-facing hits darken the cubemap, 0..1
-	float _pad0;
+	uint PrevSceneValid;      // 1 when last frame's composited scene was captured (CaptureCS)
 
 	float HistoryWeight;  // share of last frame kept by the temporal pass, 0 = denoiser's temporal step off
 	uint FrameIndex;
@@ -41,6 +42,25 @@ SamplerState samplerLinearClamp : register(s1);
 float2 WorkToTexUV(float2 uv)
 {
 	return uv * (float2)WorkSize * RcpTextureSize;
+}
+
+// Work uv of camera-relative view position p on last frame's screen.
+float2 ViewToPrevUV(float3 p)
+{
+	const float3 prevWS = FrameBuffer::ViewToWorld(p) + FrameBuffer::CameraPosAdjust.xyz - FrameBuffer::CameraPreviousPosAdjust.xyz;
+	const float4 clip = mul(FrameBuffer::CameraPreviousViewProjUnjittered, float4(prevWS, 1));
+	return clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
+}
+
+// How far a glossy reflection has spread at this pixel, 0 (at contact: keep it sharp) to 1 (as
+// wide as its roughness allows): the reflection cone's footprint on screen, in work pixels, over
+// three pixels. hitT 0 means no hit, which counts as fully spread.
+float ContactSpread(float hitT, float roughness, float viewZ)
+{
+	if (hitT <= 0)
+		return 1;
+	const float footprint = hitT * roughness * roughness * WorkSize.y / (abs(NDCToViewMul.y) * max(viewZ, 1.0));
+	return saturate(footprint / 3.0);
 }
 
 float3 UVToViewPosition(float2 uv, float viewZ)

@@ -11,8 +11,10 @@
 Texture2D<float> Depth : register(t0);
 Texture2D<float4> NormalRough : register(t1);
 Texture2D<float4> Radiance : register(t2);
+Texture2D<float2> Moments : register(t3);  // view z, z^2, mipped like Radiance
 
 RWTexture2D<float4> OutReflection : register(u0);
+RWTexture2D<float> OutHitDist : register(u1);  // ray length to the hit, game units; 0 for no hit
 
 static const uint kRefineSteps = 8;
 static const uint kRadianceMips = 6;
@@ -34,6 +36,7 @@ float SceneZ(float2 uv)
 	// Rough surfaces and the sky (marked fully rough by the prep) keep the cubemap; skipping them early is what keeps matte scenes cheap.
 	if (roughness >= RoughnessCutoff) {
 		OutReflection[dtid.xy] = float4(0, 0, 0, 1);
+		OutHitDist[dtid.xy] = 0;
 		return;
 	}
 
@@ -96,6 +99,7 @@ float SceneZ(float2 uv)
 
 	if (hitT < 0) {
 		OutReflection[dtid.xy] = float4(0, 0, 0, 1);
+		OutHitDist[dtid.xy] = 0;
 		return;
 	}
 
@@ -106,7 +110,24 @@ float SceneZ(float2 uv)
 	// Cone footprint at the hit, in work pixels, picks the radiance mip (GGX alpha as the cone's tangent).
 	const float alpha = roughness * roughness;
 	const float footprint = hitT * alpha * WorkSize.y / (abs(NDCToViewMul.y) * max(hitZ, 1.0));
-	const float mip = min(log2(max(footprint, 1.0)), kRadianceMips - 1);
+	float mip = min(log2(max(footprint, 1.0)), kRadianceMips - 1);
+
+	// A coarse mip averages everything under its footprint, so at a silhouette it mixes the hit
+	// surface with whatever sits in front of or behind it, and a bright foreground bleeds onto the
+	// background it hides. The depth moments say what that mip averaged: when its mean is off the
+	// hit's depth or its spread is wide, it straddles a depth edge, so step to a finer mip until it
+	// fits. The tolerance grows with the mip because a sloped surface legitimately spans more depth
+	// under a wider footprint. A flat patch passes at the first test, so the extra taps land mostly
+	// on edges.
+	[loop] while (mip > 0)
+	{
+		const float2 m = Moments.SampleLevel(samplerLinearClamp, hitTexUV, mip);
+		const float sigma = sqrt(max(m.y - m.x * m.x, 0));
+		const float tolerance = Thickness + hitZ * 0.02 * (1 + mip);
+		if (abs(hitZ - m.x) + sigma < tolerance)
+			break;
+		mip = max(mip - 1, 0);
+	}
 	const float3 radiance = Radiance.SampleLevel(samplerLinearClamp, hitTexUV, mip).rgb;
 
 	// Trust in the hit: fades near the screen edges, near the end of the ray and toward the
@@ -123,4 +144,5 @@ float SceneZ(float2 uv)
 	const float occlusion = 1 - trust * (1 - facing) * OcclusionStrength;
 
 	OutReflection[dtid.xy] = float4(radiance * Strength * confidence, (1 - confidence) * occlusion);
+	OutHitDist[dtid.xy] = hitT;
 }

@@ -1,14 +1,16 @@
 // Denoiser, step 2: one edge-aware a-trous pass on the half-resolution grid; run with step sizes
 // 1, 2, 4... for a wider filter at the same cost per pass. Neighbours are weighted by a 3x3
 // B-spline, by depth and normal similarity (so the filter stops at silhouettes and creases), and
-// by a gaussian whose width follows roughness relative to the cutoff: mirrors stay sharp, glossy
-// surfaces get the blur their wider reflection lobe implies anyway.
+// by a gaussian whose width follows roughness relative to the cutoff and how far the reflection
+// travelled (ContactSpread): mirrors and contact points stay sharp, glossy reflections of distant
+// objects get the blur their wider reflection cone implies anyway.
 
 #include "RadianceReflections/Common.hlsli"
 
 Texture2D<float4> Source : register(t0);
 Texture2D<float> Depth : register(t1);
 Texture2D<float4> NormalRough : register(t2);
+Texture2D<float> HitDist : register(t3);
 
 RWTexture2D<float4> OutFiltered : register(u0);
 
@@ -18,8 +20,9 @@ RWTexture2D<float4> OutFiltered : register(u0);
 
 	const float viewZ = Depth[dtid.xy];
 	const float4 nr = NormalRough[dtid.xy];
-	// Width in work pixels: ~0.4 step for mirrors (nearly a pass-through), ~1.6 steps near the cutoff.
-	const float sigma = (0.4 + 1.2 * saturate(nr.w / max(RoughnessCutoff, 1e-3))) * SpatialStep;
+	// Width in work pixels: ~0.4 step for mirrors (nearly a pass-through), up to ~1.6 steps near the cutoff.
+	const float spread = ContactSpread(HitDist[dtid.xy], nr.w, viewZ);
+	const float sigma = (0.4 + 1.2 * saturate(nr.w / max(RoughnessCutoff, 1e-3)) * lerp(0.25, 1.0, spread)) * SpatialStep;
 	const float rcpTwoSigma2 = 0.5 / (sigma * sigma);
 	const float depthScale = 1.0 / max(viewZ * 0.02, 1.0);
 	static const float kBSpline[3] = { 0.25, 0.5, 0.25 };

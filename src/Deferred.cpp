@@ -514,6 +514,9 @@ void Deferred::DeferredPasses()
 		context->CSSetShader(nullptr, nullptr, 0);
 	}
 
+	// Keep the finished image for next frame's reflections.
+	radianceReflections.CaptureScene(radianceReflections.loaded ? main.SRV : nullptr);
+
 	if (dynamicCubemaps.loaded)
 		dynamicCubemaps.PostDeferred();
 
