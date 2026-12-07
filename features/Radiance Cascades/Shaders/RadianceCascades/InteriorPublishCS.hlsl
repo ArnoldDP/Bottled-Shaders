@@ -1,5 +1,5 @@
 // Interior layer, step 4: copy the probe records into six float 3D textures, one per ambient-cube
-// face, plus their validity, so the cascades can read them per probe (the clipmap is toroidal).
+// face, plus their reaches, validity and offset, so the cascades can read them per probe (the clipmap is toroidal).
 // Faces are stored times validity; readers divide by the weighted validity.
 
 #include "RadianceCascades/Common.hlsli"
@@ -13,7 +13,7 @@ RWTexture3D<float3> FacePY : register(u2);
 RWTexture3D<float3> FaceNY : register(u3);
 RWTexture3D<float3> FacePZ : register(u4);
 RWTexture3D<float3> FaceNZ : register(u5);
-RWTexture3D<unorm float> Validity : register(u6);
+RWTexture3D<uint4> Info : register(u6);  // xyz: reaches +X -X, +Y -Y, +Z -Z as halves; w: PackProbeState
 
 [numthreads(4, 4, 4)] void main(uint3 dtid : SV_DispatchThreadID) {
 	if (any(dtid >= kProbeDim))
@@ -29,5 +29,5 @@ RWTexture3D<unorm float> Validity : register(u6);
 	FaceNY[dtid] = RecordFace(r, 3) * valid;
 	FacePZ[dtid] = RecordFace(r, 4) * valid;
 	FaceNZ[dtid] = RecordFace(r, 5) * valid;
-	Validity[dtid] = valid;
+	Info[dtid] = uint4(r.c.yzw, PackProbeState(valid, RecordOffset(r)));
 }

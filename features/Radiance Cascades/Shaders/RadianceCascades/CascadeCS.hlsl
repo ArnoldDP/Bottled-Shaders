@@ -34,7 +34,7 @@ Texture3D<float3> InteriorPY : register(t7);
 Texture3D<float3> InteriorNY : register(t8);
 Texture3D<float3> InteriorPZ : register(t9);
 Texture3D<float3> InteriorNZ : register(t10);
-Texture3D<float> InteriorValidity : register(t11);
+Texture3D<uint4> InteriorInfo : register(t11);  // per probe: six face reaches as halves (xyz), validity and relocation (w, PackProbeState)
 SamplerState samplerLinearWrap : register(s2);
 Texture2D<float4> ParentEnv : register(t12);
 Texture3D<float3> FarRadiance : register(t14);  // exterior far layer, six ambient-cube faces stacked along z (FarUpdateCS)
@@ -94,10 +94,13 @@ float3 InteriorFace(int3 t, float3 dWS)
 	return L;
 }
 
+static const float kHiddenProbeWeight = 0.05;  // floor on a hidden probe's share, so a point no probe sees still gets light
+
 // Interior probe radiance arriving along direction at view-space position P.
 // Trilinear over the eight probes round a point half a probe spacing in front of the surface, less each
 // probe the further it sits behind the surface's plane: those see the surface, or what lies past it,
 // from behind. Faded out near the clipmap's edge.
+// Probes are tested at their relocated positions and mostly dropped when the point lies outside their reach box.
 float3 InteriorRadiance(float3 P, float3 N, float3 direction)
 {
 	const float3 nWS = normalize(FrameBuffer::ViewToWorld(N, false));
@@ -107,7 +110,8 @@ float3 InteriorRadiance(float3 P, float3 N, float3 direction)
 	const float fade = InteriorClipmapFade(offsetWS);
 
 	const float3 surfaceAbs = surfaceWS + FrameBuffer::CameraPosAdjust.xyz;
-	const float3 grid = (offsetWS + FrameBuffer::CameraPosAdjust.xyz) / kProbeSpacing - 0.5;
+	const float3 offsetAbs = offsetWS + FrameBuffer::CameraPosAdjust.xyz;
+	const float3 grid = offsetAbs / kProbeSpacing - 0.5;
 	const int3 base = (int3)floor(grid);
 	const float3 f = grid - base;
 	float3 sum = 0;
@@ -119,16 +123,26 @@ float3 InteriorRadiance(float3 P, float3 N, float3 direction)
 		{
 			const int3 o = int3(corner & 1, (corner >> 1) & 1, corner >> 2);
 			const int3 wi = base + o;
-			const float3 tri = lerp(1.0 - f, f, (float3)o);
-			const float side = saturate(dot((wi + 0.5) * kProbeSpacing - surfaceAbs, nWS) / (0.5 * kProbeSpacing) + 0.5);
-			const float w = tri.x * tri.y * tri.z * side * side;
 			const int3 t = wi & (int)(kProbeDim - 1);
-			sum += w * InteriorFace(t, dWS);
-			validSum += w * InteriorValidity.Load(int4(t, 0));
-			weightSum += w;
+			const uint4 info = InteriorInfo.Load(int4(t, 0));
+			float valid;
+			float3 relocation;
+			UnpackProbeState(info.w, valid, relocation);
+			const float3 probeAbs = (wi + 0.5) * kProbeSpacing + relocation;
+			const float3 tri = lerp(1.0 - f, f, (float3)o);
+			const float side = saturate(dot(probeAbs - surfaceAbs, nWS) / (0.5 * kProbeSpacing) + 0.5);
+			const float w = tri.x * tri.y * tri.z * side * side;
+			const float3 v = offsetAbs - probeAbs;
+			const float3 reach = f16tof32(v >= 0 ? info.xyz & 0xFFFF : info.xyz >> 16);
+			const float3 inside = saturate(1.0 - (abs(v) - reach) / (0.5 * kProbeSpacing));
+			const float visible = max(inside.x * inside.y * inside.z, kHiddenProbeWeight);
+			const float wv = w * visible * visible;
+			sum += wv * InteriorFace(t, dWS);
+			validSum += wv * valid;
+			weightSum += wv;
 		}
 	}
-	const float norm = weightSum > 1e-4 ? fade / max(validSum, 0.125 * weightSum) : 0.0;
+	const float norm = weightSum > 1e-6 ? fade / max(validSum, 0.125 * weightSum) : 0.0;
 	return sum * norm * InteriorStrength;
 }
 

@@ -514,7 +514,7 @@ void RadianceCascades::SetupInteriorResources()
 		uint words[12];
 		uint tag;
 		float valid;
-		uint pad[2];
+		uint offset[2];
 	};
 	static_assert(sizeof(Probe) == 64);
 
@@ -560,10 +560,10 @@ void RadianceCascades::SetupInteriorResources()
 		interiorFaces[f]->CreateSRV(srvDesc);
 		interiorFaces[f]->CreateUAV(uavDesc);
 	}
-	desc.Format = srvDesc.Format = uavDesc.Format = DXGI_FORMAT_R8_UNORM;
-	interiorValidity = eastl::make_unique<Texture3D>(desc, "RadianceCascades::InteriorValidity");
-	interiorValidity->CreateSRV(srvDesc);
-	interiorValidity->CreateUAV(uavDesc);
+	desc.Format = srvDesc.Format = uavDesc.Format = DXGI_FORMAT_R32G32B32A32_UINT;
+	interiorInfo = eastl::make_unique<Texture3D>(desc, "RadianceCascades::InteriorProbeInfo");
+	interiorInfo->CreateSRV(srvDesc);
+	interiorInfo->CreateUAV(uavDesc);
 	interiorNeedsReset = true;
 }
 
@@ -799,7 +799,7 @@ void RadianceCascades::DrawInterior(PassCB& cb)
 		ID3D11UnorderedAccessView* uavs[7];
 		for (int f = 0; f < 6; ++f)
 			uavs[f] = interiorFaces[f]->uav.get();
-		uavs[6] = interiorValidity->uav.get();
+		uavs[6] = interiorInfo->uav.get();
 		context->CSSetShaderResources(0, 1, srvs);
 		context->CSSetUnorderedAccessViews(0, 7, uavs, nullptr);
 		context->CSSetShader(interiorPublishCS.get(), nullptr, 0);
@@ -1243,7 +1243,7 @@ void RadianceCascades::Draw()
 			if (interiorActive && (top || c == 0)) {
 				for (int f = 0; f < 6; ++f)
 					srvs[5 + f] = interiorFaces[f]->srv.get();
-				srvs[11] = interiorValidity->srv.get();
+				srvs[11] = interiorInfo->srv.get();
 			}
 			if (ambientActive && !top)
 				srvs[12] = texCascadeEnv[write ^ 1]->srv.get();

@@ -31,13 +31,13 @@ struct CacheBin
 	uint state;     // bits 0-15 frames since last seen, 16-23 slabs seen this generation, 24-31 slabs of the last one
 };
 
-// Six faces of three channels as halves, and the world index the record belongs to.
+// Six faces of three channels as halves, each face's reach, and the world index the record belongs to.
 struct ProbeRecord
 {
-	uint4 a, b, c;  // faces +X -X +Y -Y +Z -Z, rgb halves packed two per uint (18 of 24 halves used)
+	uint4 a, b, c;  // faces +X -X +Y -Y +Z -Z: rgb halves 0-17, then the six reaches 18-23 (c.yzw), two per uint
 	uint tag;       // packed world index + 1; 0 = never written
 	float valid;    // 0 when the probe sits behind surfaces
-	uint2 _pad;
+	uint2 offset;   // relocation from the cell centre as xyz halves; top half 1 after a far move (history restarts)
 };
 
 uint PackRadiance(float3 rgb)
@@ -123,6 +123,38 @@ float RecordHalf(ProbeRecord r, uint h)
 float3 RecordFace(ProbeRecord r, uint f)
 {
 	return float3(RecordHalf(r, f * 3), RecordHalf(r, f * 3 + 1), RecordHalf(r, f * 3 + 2));
+}
+
+// Mean distance face f's rays travel along its axis before reaching a surface.
+float RecordReach(ProbeRecord r, uint f)
+{
+	return RecordHalf(r, 18 + f);
+}
+
+float3 RecordOffset(ProbeRecord r)
+{
+	return f16tof32(uint3(r.offset.x & 0xFFFF, r.offset.x >> 16, r.offset.y & 0xFFFF));
+}
+
+bool RecordMoved(ProbeRecord r)
+{
+	return (r.offset.y >> 16) != 0;
+}
+
+static const float kMaxProbeOffset = 0.45 * kProbeSpacing;        // relocation stays within this distance of the cell centre
+static const float kOffsetScale = 127.0 / (0.5 * kProbeSpacing);  // offset -> signed 8 bits in the published probe info
+
+// Published per-probe word: validity in bits 0-7, the offset's x, y, z as signed bytes above it.
+uint PackProbeState(float valid, float3 offset)
+{
+	const uint3 o = (uint3)(int3)round(clamp(offset * kOffsetScale, -127.0, 127.0)) & 0xFFu;
+	return (uint)round(saturate(valid) * 255.0) | (o.x << 8) | (o.y << 16) | (o.z << 24);
+}
+
+void UnpackProbeState(uint packed, out float valid, out float3 offset)
+{
+	valid = (packed & 0xFFu) / 255.0;
+	offset = (float3)((int3)(packed.xxx << uint3(16, 8, 0)) >> 24) / kOffsetScale;
 }
 
 #endif

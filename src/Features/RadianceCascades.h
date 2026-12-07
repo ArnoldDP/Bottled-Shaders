@@ -330,7 +330,7 @@ private:
 	eastl::unique_ptr<StructuredBuffer> interiorBins = nullptr;
 	eastl::unique_ptr<StructuredBuffer> interiorProbes = nullptr;
 	eastl::unique_ptr<Texture3D> interiorFaces[6];
-	eastl::unique_ptr<Texture3D> interiorValidity = nullptr;
+	eastl::unique_ptr<Texture3D> interiorInfo = nullptr;  ///< per probe: face reaches, validity and offset
 	winrt::com_ptr<ID3D11SamplerState> wrapSampler = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> interiorAgeCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> interiorInjectCS = nullptr;

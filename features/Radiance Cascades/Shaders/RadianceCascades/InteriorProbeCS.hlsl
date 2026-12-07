@@ -3,7 +3,8 @@
 // the cache cell by cell: fine cells near the probe, tested against the slabs their surfaces occupy,
 // coarser cells further out; empty coarse cells are skipped whole. A hit takes its radiance from the
 // cache level whose cells match the width of the ray's cone there. A ray that reaches a surface from
-// behind returns nothing and counts against the probe's validity.
+// behind is left out of its face's average and counts against the probe's validity.
+// Each face also keeps its reach (free distance along its axis), and probes relocate out of walls as in DDGI.
 // A probe whose texel now belongs to a different world position (the clipmap scrolled) starts over
 // instead of blending.
 
@@ -29,6 +30,11 @@ static const float kRingTilt[2] = { 0.57735027, 1.7320508 };
 static const uint kMiss = 0;
 static const uint kFront = 1;
 static const uint kBack = 2;
+
+static const float kMinFront = 0.25 * kProbeSpacing;         // closest a probe may sit to a surface it faces
+static const float kReturnMargin = 0.25 * kProbeSpacing;     // room past kMinFront before a probe drifts back to its centre
+static const float kRelocateStep = 0.25 * kProbeSpacing;     // furthest a probe moves toward open space per update
+static const float kRestartDistance = 0.25 * kProbeSpacing;  // a move this long starts the probe's history over
 
 int FindSlot(uint level, int3 cell)
 {
@@ -127,9 +133,10 @@ float3 Footprint(float3 fine, int3 cell, uint face, float t)
 	return lerp(mid, WiderFace(2, cell >> 4, face, mid), lod - 1.0);
 }
 
-uint Trace(float3 origin, float3 dir, out float3 radiance)
+uint Trace(float3 origin, float3 dir, out float3 radiance, out float distance)
 {
 	radiance = 0;
+	distance = kRayReach;
 	dir = abs(dir) < 1e-4 ? 1e-4 : dir;
 	const float3 invDir = 1.0 / dir;
 
@@ -159,8 +166,8 @@ uint Trace(float3 origin, float3 dir, out float3 radiance)
 		const int index = FindSlot(level, cell);
 		if (index >= 0) {
 			uint kind;
+			float tHit = t;
 			if (level == 0) {
-				float tHit;
 				uint face;
 				kind = HitFine((uint)index, cell, origin, dir, invDir, t, tOut, radiance, tHit, face);
 				if (kind == kFront)
@@ -174,15 +181,17 @@ uint Trace(float3 origin, float3 dir, out float3 radiance)
 						radiance = wideRadiance;
 				}
 			}
-			if (kind != kMiss)
+			if (kind != kMiss) {
+				distance = tHit;
 				return kind;
+			}
 		}
 		t = tOut;
 	}
 	return kMiss;
 }
 
-ProbeRecord PackFaces(float3 faces[6], uint tag, float valid)
+ProbeRecord PackFaces(float3 faces[6], float reach[6], uint tag, float valid, float3 offset, bool moved)
 {
 	uint words[12];
 	[unroll] for (uint i = 0; i < 12; ++i)
@@ -195,6 +204,9 @@ ProbeRecord PackFaces(float3 faces[6], uint tag, float valid)
 			const uint v = f32tof16(faces[f][k]);
 			words[h >> 1] |= (h & 1) ? (v << 16) : v;
 		}
+		const uint h = 18 + f;
+		const uint v = f32tof16(reach[f]);
+		words[h >> 1] |= (h & 1) ? (v << 16) : v;
 	}
 	ProbeRecord r;
 	r.a = uint4(words[0], words[1], words[2], words[3]);
@@ -202,7 +214,8 @@ ProbeRecord PackFaces(float3 faces[6], uint tag, float valid)
 	r.c = uint4(words[8], words[9], words[10], words[11]);
 	r.tag = tag;
 	r.valid = valid;
-	r._pad = 0;
+	const uint3 o = f32tof16(offset);
+	r.offset = uint2(o.x | (o.y << 16), o.z | (moved ? 1u << 16 : 0u));
 	return r;
 }
 
@@ -216,18 +229,24 @@ ProbeRecord PackFaces(float3 faces[6], uint tag, float valid)
 	const int3 base = InteriorBase;
 	const int3 wi = ClipmapWorldIndex(dtid, base);
 	const uint tag = PackWorldIndex(wi);
-	const float3 originWS = (wi + 0.5) * kProbeSpacing;
 
 	const uint index = ClipmapLinear(dtid);
 	const ProbeRecord old = Probes[index];
-	const bool keep = old.tag == tag;
+	const bool same = old.tag == tag;
+	const bool keep = same && !RecordMoved(old);
+	const float3 offset = same ? RecordOffset(old) : 0.0;
+	const float3 originWS = (wi + 0.5) * kProbeSpacing + offset;
 
 	static const float3 kFaces[6] = { float3(1, 0, 0), float3(-1, 0, 0), float3(0, 1, 0), float3(0, -1, 0), float3(0, 0, 1), float3(0, 0, -1) };
 	// Each update turns both rings within their quarter turn, through eight evenly spaced angles in
 	// bit-reversed order: an exact period, so the blended probe does not slowly rotate with the sequence.
 	const float spin = (reversebits((FrameIndex >> 3) & 7u) >> 29) / 8.0;
 	float3 faces[6] = { float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0) };
+	float seen[6] = { 0, 0, 0, 0, 0, 0 };
+	float reach[6] = { 0, 0, 0, 0, 0, 0 };
 	uint backHits = 0;
+	float closestBack = 1e30, closestFront = 1e30, farthest = -1.0;
+	float3 closestBackDir = 0, closestFrontDir = 0, farthestDir = 0;
 	[loop] for (uint ray = 0; ray < 6 * kRaysPerFace; ++ray)
 	{
 		const uint f = ray / kRaysPerFace;
@@ -237,11 +256,42 @@ ProbeRecord PackFaces(float3 faces[6], uint tag, float valid)
 		const float3 tu = normalize(cross(n, u));
 		const float3 tv = cross(n, tu);
 		const float a = (spin + (ray & 3) + 0.5 * ring) * (Math::TAU / 4.0);
+		const float3 dir = normalize(n + kRingTilt[ring] * (cos(a) * tu + sin(a) * tv));
 		float3 L;
-		const uint kind = Trace(originWS, normalize(n + kRingTilt[ring] * (cos(a) * tu + sin(a) * tv)), L);
-		faces[f] += L / kRaysPerFace;
-		backHits += kind == kBack ? 1u : 0u;
+		float distance;
+		const uint kind = Trace(originWS, dir, L, distance);
+		const bool back = kind == kBack;
+		faces[f] += back ? 0.0 : L;
+		seen[f] += back ? 0.0 : 1.0;
+		reach[f] += distance * dot(dir, n) / kRaysPerFace;
+		backHits += back ? 1u : 0u;
+		if (back && distance < closestBack) {
+			closestBack = distance;
+			closestBackDir = dir;
+		}
+		if (!back && distance < closestFront) {
+			closestFront = distance;
+			closestFrontDir = dir;
+		}
+		if (!back && distance > farthest) {
+			farthest = distance;
+			farthestDir = dir;
+		}
 	}
+
+	float3 next = offset;
+	if (backHits * 4 > 6 * kRaysPerFace)
+		next += closestBackDir * (closestBack + 0.5 * kMinFront);
+	else if (closestFront < kMinFront) {
+		if (dot(closestFrontDir, farthestDir) <= 0)
+			next += farthestDir * min(farthest, kRelocateStep);
+	} else if (closestFront > kMinFront + kReturnMargin && dot(offset, offset) > 1e-4)
+		next -= normalize(offset) * min(closestFront - kMinFront - kReturnMargin, length(offset));
+	if (dot(next, next) > kMaxProbeOffset * kMaxProbeOffset)
+		next = offset;
+	const bool moved = length(next - offset) > kRestartDistance;
+	[unroll] for (uint face = 0; face < 6; ++face)
+		faces[face] = seen[face] > 0 ? faces[face] / seen[face] : (keep ? RecordFace(old, face) : 0.0);
 
 	// Fully valid while at most a twelfth of the rays reach a surface from behind, invalid from a quarter.
 	float valid = saturate(1.5 - backHits / (float)kRaysPerFace);
@@ -250,7 +300,8 @@ ProbeRecord PackFaces(float3 faces[6], uint tag, float valid)
 		[unroll] for (uint f = 0; f < 6; ++f)
 		{
 			faces[f] = lerp(RecordFace(old, f), faces[f], InteriorBlend);
+			reach[f] = lerp(RecordReach(old, f), reach[f], InteriorBlend);
 		}
 	}
-	Probes[index] = PackFaces(faces, tag, valid);
+	Probes[index] = PackFaces(faces, reach, tag, valid, next, moved);
 }
