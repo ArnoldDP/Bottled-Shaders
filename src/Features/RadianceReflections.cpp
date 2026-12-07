@@ -1,6 +1,7 @@
 #include "RadianceReflections.h"
 
 #include "Deferred.h"
+#include "Features/DynamicCubemaps.h"
 #include "Features/RadianceCascades.h"
 #include "Features/ScreenSpaceReflections.h"
 #include "Globals.h"
@@ -72,8 +73,12 @@ void RadianceReflections::DrawSettings()
 	ImGui::Checkbox(T(TKEY("enabled"), "Enabled"), &settings.Enabled);
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("enabled_tooltip"), "Experimental low-cost reflections."));
-	if (settings.Enabled && !Reflects() && ShadersReady())
-		ImGui::TextColored(ImGui::GetStyle().Colors[ImGuiCol_PlotHistogram], "%s", T(TKEY("ssr_on"), "Not reflecting: turn off Screen Space Reflections, which provides its own reflections."));
+	if (settings.Enabled && !Reflects() && ShadersReady()) {
+		const char* reason = globals::features::dynamicCubemaps.loaded ?
+		                         T(TKEY("ssr_on"), "Not reflecting: turn off Screen Space Reflections, which provides its own reflections.") :
+		                         T(TKEY("needs_cubemaps"), "Not reflecting: needs Dynamic Cubemaps, whose reflections it refines.");
+		ImGui::TextColored(ImGui::GetStyle().Colors[ImGuiCol_PlotHistogram], "%s", reason);
+	}
 
 	ImGui::SliderFloat(T(TKEY("max_distance"), "Ray Length"), &settings.MaxDistance, 50.0f, 10000.0f, "%.0f");
 	if (auto _tt = Util::HoverTooltipWrapper())
@@ -274,7 +279,8 @@ void RadianceReflections::BuildHiZMips()
 bool RadianceReflections::Reflects() const
 {
 	const auto& ssr = globals::features::screenSpaceReflections;
-	return loaded && settings.Enabled && ShadersReady() && !(ssr.loaded && ssr.settings.Enabled);
+	// The deferred composite applies the result only within its Dynamic Cubemaps block.
+	return loaded && settings.Enabled && ShadersReady() && globals::features::dynamicCubemaps.loaded && !(ssr.loaded && ssr.settings.Enabled);
 }
 
 ID3D11ShaderResourceView* RadianceReflections::GetCompositeSRV() const
@@ -289,8 +295,10 @@ void RadianceReflections::Draw()
 		hasHistory = false;
 		return;
 	}
-	if (globals::state->ShouldResetHistory())
+	if (globals::state->ShouldResetHistory()) {
 		hasHistory = false;
+		prevSceneValid = false;
+	}
 
 	ZoneScoped;
 	TracyD3D11Zone(globals::state->tracyCtx, "RadianceReflections");
@@ -353,9 +361,9 @@ void RadianceReflections::Draw()
 
 	ID3D11Buffer* cbs[] = { passCB->CB() };
 	ID3D11SamplerState* samplers[] = { pointSampler.get(), linearSampler.get(), wrapSampler.get() };
-	auto* sharedData = globals::state->sharedDataCB->CB();
+	ID3D11Buffer* sharedBuffers[] = { globals::state->sharedDataCB->CB(), globals::state->featureDataCB->CB() };
 	context->CSSetConstantBuffers(1, 1, cbs);
-	context->CSSetConstantBuffers(5, 1, &sharedData);
+	context->CSSetConstantBuffers(5, 2, sharedBuffers);
 	context->CSSetSamplers(0, 3, samplers);
 
 	ID3D11ShaderResourceView* nullSRVs[14] = {};
@@ -477,7 +485,7 @@ void RadianceReflections::Draw()
 		context->CSSetShaderResources(0, 5, srvs);
 		context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
 		context->CSSetShader(packCS.get(), nullptr, 0);
-		context->Dispatch((workW * 2 + 7) / 8, (workH * 2 + 7) / 8, 1);
+		context->Dispatch(((uint)std::ceil(fullDyn.x) + 7) / 8, ((uint)std::ceil(fullDyn.y) + 7) / 8, 1);
 		unbind();
 		packedReady = true;
 	}
@@ -505,9 +513,11 @@ void RadianceReflections::CaptureScene(ID3D11ShaderResourceView* composited)
 	ProfilePass profilePass("RadianceReflections::Capture");
 	auto context = globals::d3d::context;
 	ID3D11Buffer* cbs[] = { passCB->CB() };
+	ID3D11Buffer* sharedBuffers[] = { globals::state->sharedDataCB->CB(), globals::state->featureDataCB->CB() };
 	ID3D11SamplerState* samplers[] = { pointSampler.get(), linearSampler.get() };
 	ID3D11UnorderedAccessView* uav = texPrevScene->uav.get();
 	context->CSSetConstantBuffers(1, 1, cbs);
+	context->CSSetConstantBuffers(5, 2, sharedBuffers);
 	context->CSSetSamplers(0, 2, samplers);
 	context->CSSetShaderResources(0, 1, &composited);
 	context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);

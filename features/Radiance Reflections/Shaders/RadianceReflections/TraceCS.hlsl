@@ -146,13 +146,14 @@ float3 HiZMarch(float3 origin, float3 direction, out bool validHit)
 		const bool selfHit = all(abs(hit.xy - uv) < RcpWorkSize);
 
 		const float2 edge = min(hit.xy, 1 - hit.xy);
-		float trust = saturate(min(edge.x, edge.y) / max(EdgeFade, 1e-3));
+		// A hit within a pixel of the origin is the surface itself: neither a reflection nor an occluder.
+		float trust = selfHit ? 0.0 : saturate(min(edge.x, edge.y) / max(EdgeFade, 1e-3));
 		trust *= 1 - smoothstep(0.75, 1.0, hitT / MaxDistance);
 		trust *= 1 - smoothstep(RoughnessCutoff * 0.7, RoughnessCutoff, roughness);
 		trust *= depthMatch * depthMatch;
 
 		const float3 hitN = NormalRough.SampleLevel(samplerPointClamp, hitTexUV, 0).xyz;
-		const float facing = selfHit ? 0.0 : saturate(-dot(hitN, L) * 4.0);
+		const float facing = saturate(-dot(hitN, L) * 4.0);
 		confidence = trust * facing;
 		occlusion = 1 - trust * (1 - facing) * OcclusionStrength;
 	}

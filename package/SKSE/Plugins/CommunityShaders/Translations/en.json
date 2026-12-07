@@ -4305,6 +4305,7 @@
     "feature.radiance_reflections.enabled_tooltip": "Experimental low-cost reflections.",
     "feature.radiance_reflections.max_distance": "Ray Length",
     "feature.radiance_reflections.max_distance_tooltip": "Longest reflection ray, in game units. Longer reaches distant objects but spreads the samples thinner.",
+    "feature.radiance_reflections.needs_cubemaps": "Not reflecting: needs Dynamic Cubemaps, whose reflections it refines.",
     "feature.radiance_reflections.occlusion": "Occlusion",
     "feature.radiance_reflections.occlusion_tooltip": "Darkens cubemap reflections where rays run into the back of an object, so they do not shine through walls or from under furniture.",
     "feature.radiance_reflections.output_size": "Trace resolution: %u x %u",

@@ -16,7 +16,10 @@ Texture2D<float> HitDist : register(t4);
 RWTexture2D<float4> OutPacked : register(u0);
 
 [numthreads(8, 8, 1)] void main(uint3 dtid : SV_DispatchThreadID) {
-	const uint2 fullSize = WorkSize * 2;
+	// The full-resolution dynamic region; WorkSize * 2 falls a pixel short when it is odd.
+	uint2 packedSize;
+	OutPacked.GetDimensions(packedSize.x, packedSize.y);
+	const uint2 fullSize = min((uint2)round(FullUVScale * (float2)packedSize), packedSize);
 	if (any(dtid.xy >= fullSize))
 		return;
 
@@ -39,18 +42,18 @@ RWTexture2D<float4> OutPacked : register(u0);
 	float wsum = 0;
 	[unroll] for (int y = -1; y <= 1; ++y)
 		[unroll] for (int x = -1; x <= 1; ++x)
-		{
-			const int2 p = clamp(centre + int2(x, y), 0, (int2)WorkSize - 1);
-			const float2 d = (float2)p - grid;
-			float w = exp(-dot(d, d) * rcpTwoSigma2);
-			w *= exp(-abs(dot(UVToViewPosition((p + 0.5) * RcpWorkSize, Depth[p]) - P, centreNR.xyz)) * planeScale);
-			const float4 pnr = NormalRough[p];
-			const float nd = saturate(dot(pnr.xyz, centreNR.xyz));
-			w *= nd * nd * nd * nd * (pnr.w >= kSkipRoughness ? 0.0 : 1.0);
-			w += 1e-5;
-			acc += w * Reflection[p];
-			wsum += w;
-		}
+	{
+		const int2 p = clamp(centre + int2(x, y), 0, (int2)WorkSize - 1);
+		const float2 d = (float2)p - grid;
+		float w = exp(-dot(d, d) * rcpTwoSigma2);
+		w *= exp(-abs(dot(UVToViewPosition((p + 0.5) * RcpWorkSize, Depth[p]) - P, centreNR.xyz)) * planeScale);
+		const float4 pnr = NormalRough[p];
+		const float nd = saturate(dot(pnr.xyz, centreNR.xyz));
+		w *= nd * nd * nd * nd * (pnr.w >= kSkipRoughness ? 0.0 : 1.0);
+		w += 1e-5;
+		acc += w * Reflection[p];
+		wsum += w;
+	}
 	acc /= wsum;
 
 	OutPacked[dtid.xy] = float4(max(acc.rgb, 0), saturate(acc.a));
