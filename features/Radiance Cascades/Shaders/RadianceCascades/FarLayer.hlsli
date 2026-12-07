@@ -16,10 +16,7 @@ float3 SampleFarFace(float3 uvw, uint face)
 	return FarRadiance.SampleLevel(samplerLinearClamp, float3(uvw.xy, z / (6.0 * FarDims.z)), 0);
 }
 
-// Far-layer radiance arriving along dWS at camera-relative world position positionMS on a surface
-// with normal nWS. Outside the volume only the sky share remains, unoccluded, as Skylighting itself
-// opens to the sky there. The lookup is pushed half a far cell along the normal so it reads the air
-// in front of the surface rather than cells behind a wall or under the ground.
+// Far-layer radiance along dWS, read half a far cell off the surface; side faces above ~15 degrees are bounded by the up face.
 float3 FarLightMS(float3 positionMS, float3 nWS, float3 dWS)
 {
 	const float3 cell = kSkyVolumeSize / FarDims;
@@ -32,9 +29,13 @@ float3 FarLightMS(float3 positionMS, float3 nWS, float3 dWS)
 	{
 		// Ambient cube: each axis contributes the face it points toward, weighted by the direction squared.
 		const float3 w = dWS * dWS;
-		L = w.x * SampleFarFace(uvw, dWS.x >= 0 ? 0 : 1);
-		L += w.y * SampleFarFace(uvw, dWS.y >= 0 ? 2 : 3);
-		L += w.z * SampleFarFace(uvw, dWS.z >= 0 ? 4 : 5);
+		const float3 vertical = SampleFarFace(uvw, dWS.z >= 0 ? 4 : 5);
+		const float3 sideX = SampleFarFace(uvw, dWS.x >= 0 ? 0 : 1);
+		const float3 sideY = SampleFarFace(uvw, dWS.y >= 0 ? 2 : 3);
+		const float aboveHorizon = saturate(dWS.z * 4.0);
+		L = w.x * lerp(sideX, min(sideX, vertical), aboveHorizon);
+		L += w.y * lerp(sideY, min(sideY, vertical), aboveHorizon);
+		L += w.z * vertical;
 		L *= fade;
 	}
 	[branch] if (FarSky > 0 && fade < 1)

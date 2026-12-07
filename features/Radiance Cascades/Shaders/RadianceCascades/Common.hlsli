@@ -80,7 +80,6 @@ static const uint3 kSkyDims = uint3(256, 256, 128);                // Mirrors Sk
 static const float3 kSkyVolumeSize = 10000.0 * float3(1, 1, 0.5);  // Mirrors Skylighting::ARRAY_SIZE.
 static const uint kProbeSpacing0 = 2;
 static const uint kTile0 = 2;
-static const uint kFieldCells = 4;
 uint ProbeSpacing0() { return kProbeSpacing0; }
 
 // Albedo map: top-down world cells around the camera, stored toroidally; row kAlbedoCells holds the

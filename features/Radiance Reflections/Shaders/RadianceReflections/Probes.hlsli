@@ -177,9 +177,13 @@ float3 FarProbeLight(float3 positionWS, float3 nWS, float3 dWS)
 	[branch] if (fade > 0)
 	{
 		const float3 w = dWS * dWS;
-		L = w.x * SampleFarFace(uvw, dWS.x >= 0 ? 0 : 1);
-		L += w.y * SampleFarFace(uvw, dWS.y >= 0 ? 2 : 3);
-		L += w.z * SampleFarFace(uvw, dWS.z >= 0 ? 4 : 5);
+		const float3 vertical = SampleFarFace(uvw, dWS.z >= 0 ? 4 : 5);
+		const float3 sideX = SampleFarFace(uvw, dWS.x >= 0 ? 0 : 1);
+		const float3 sideY = SampleFarFace(uvw, dWS.y >= 0 ? 2 : 3);
+		const float aboveHorizon = saturate(dWS.z * 4.0);
+		L = w.x * lerp(sideX, min(sideX, vertical), aboveHorizon);
+		L += w.y * lerp(sideY, min(sideY, vertical), aboveHorizon);
+		L += w.z * vertical;
 		L *= fade;
 	}
 	if (fade < 1)

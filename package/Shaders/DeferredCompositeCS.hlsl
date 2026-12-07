@@ -339,8 +339,8 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 			maxScale = min(maxScale, diffuseColor.z / directionalAmbientColor.z);
 		directionalAmbientColor *= maxScale;
 
+		// What remains is direct light, already shadowed by its own shadow maps; AO only occludes the ambient.
 		diffuseColor = max(0.0, diffuseColor - directionalAmbientColor);
-		diffuseColor = ColorManagement::SceneColor::ScaleByLinear(diffuseColor, sqrt(multiBounceAo));
 #	if defined(CAPSULE_SHADOWS)
 		diffuseColor = ColorManagement::SceneColor::ScaleByLinear(diffuseColor, capsuleVisibility.y);
 #	endif
