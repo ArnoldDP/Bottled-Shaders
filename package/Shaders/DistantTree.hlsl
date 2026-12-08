@@ -162,16 +162,14 @@ const static float DepthOffsets[16] = {
 
 #	include "Common/ShadowSampling.hlsli"
 
-#	if defined(MESH_QUALITY)
-#		include "MeshQuality/MeshQuality.hlsli"
-#	endif
-
 #	if defined(SNOW_COVER)
 #		undef SNOW
 #		undef PROJECTED_UV
 #		undef SPARKLE
 #		define BASIC_SNOW_COVER
-#		define SampColorSampler SampDiffuse
+#		if !defined(SampColorSampler)
+#			define SampColorSampler SampDiffuse
+#		endif
 #		include "SnowCover/SnowCover.hlsli"
 #	endif
 
@@ -204,9 +202,6 @@ PS_OUTPUT main(PS_INPUT input)
 	}
 
 	float alpha = TexDiffuse.SampleBias(SampDiffuse, input.TexCoord.xy, SharedData::MipBias).w;
-#		if defined(MESH_QUALITY)
-	alpha = MeshQuality::CoverageAlpha(alpha, TexDiffuse, SampDiffuse, input.TexCoord.xy, SharedData::MipBias);
-#		endif
 
 	if ((alpha - AlphaTestRefRS) < 0) {
 		discard;
@@ -218,13 +213,7 @@ PS_OUTPUT main(PS_INPUT input)
 	float4 baseColor = TexDiffuse.SampleBias(SampDiffuse, input.TexCoord.xy, SharedData::MipBias);
 	baseColor.xyz = Color::Albedo(ColorManagement::DiffuseToWorking(baseColor.xyz));
 
-#		if defined(MESH_QUALITY)
-	const float coverageAlpha = MeshQuality::CoverageAlpha(baseColor.w, TexDiffuse, SampDiffuse, input.TexCoord.xy, SharedData::MipBias);
-#		else
-	const float coverageAlpha = baseColor.w;
-#		endif
-
-	if ((coverageAlpha - AlphaTestRefRS) < 0) {
+	if ((baseColor.w - AlphaTestRefRS) < 0) {
 		discard;
 	}
 
@@ -271,30 +260,9 @@ PS_OUTPUT main(PS_INPUT input)
 #			endif
 
 #			if defined(SNOW_COVER)
-	if (SharedData::snowCoverSettings.EnableSnowCover) {
-		// A LOD billboard is a vertical quad, so the raw geometric normal has z == 0 and the angle mask rejects it outright.
-		float3 snowNormal = normalize(normal + float3(0, 0, 0.5));
-		float snowViewDist = length(viewPosition);
-		float3 snowPosition = input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz;
-		float snowEnvMult;
-		float snowMult = SnowCover::GetFoliageSnowBase(snowNormal, snowPosition, snowViewDist, SnowCover::GetObjectFade(snowViewDist), snowEnvMult);
-		float skylight = 0;
-		float2 snowTexDdx = ddx_coarse(input.TexCoord.xy);
-		float2 snowTexDdy = ddy_coarse(input.TexCoord.xy);
-		[branch] if (snowMult >= 0.01)
-		{
-			skylight = 0.15;
-			if (SharedData::snowCoverSettings.EnableExpensiveFoliage) {
-				float rx;
-				float ry;
-				TexDiffuse.GetDimensions(rx, ry);
-				skylight = 1 - TexDiffuse.SampleGrad(SampDiffuse, input.TexCoord.xy - float2(0, 2. / ry), snowTexDdx, snowTexDdy).a;
-			}
-			skylight *= saturate(input.WorldPosition.z - SharedData::GetWaterData(input.WorldPosition.xyz).w);
-		}
-		SnowCover::ApplySnowFoliageBase(baseColor.xyz, snowNormal, snowPosition, snowEnvMult, snowMult * skylight);
-	}
+	SnowCover::ApplyDistantTreeSnow(baseColor.xyz, normal, input.WorldPosition.xyz, input.TexCoord.xy, TexDiffuse);
 #			endif
+
 	diffuseColor += directionalAmbientColor;
 
 	psout.Diffuse.xyz = diffuseColor * baseColor.xyz;
@@ -346,30 +314,9 @@ PS_OUTPUT main(PS_INPUT input)
 #			endif
 
 #			if defined(SNOW_COVER)
-	if (SharedData::snowCoverSettings.EnableSnowCover) {
-		// A LOD billboard is a vertical quad, so the raw geometric normal has z == 0 and the angle mask rejects it outright.
-		float3 snowNormal = normalize(normal + float3(0, 0, 0.5));
-		float snowViewDist = length(mul(FrameBuffer::CameraView, float4(input.WorldPosition.xyz, 1)).xyz);
-		float3 snowPosition = input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz;
-		float snowEnvMult;
-		float snowMult = SnowCover::GetFoliageSnowBase(snowNormal, snowPosition, snowViewDist, SnowCover::GetObjectFade(snowViewDist), snowEnvMult);
-		float skylight = 0;
-		float2 snowTexDdx = ddx_coarse(input.TexCoord.xy);
-		float2 snowTexDdy = ddy_coarse(input.TexCoord.xy);
-		[branch] if (snowMult >= 0.01)
-		{
-			skylight = 0.15;
-			if (SharedData::snowCoverSettings.EnableExpensiveFoliage) {
-				float rx;
-				float ry;
-				TexDiffuse.GetDimensions(rx, ry);
-				skylight = 1 - TexDiffuse.SampleGrad(SampDiffuse, input.TexCoord.xy - float2(0, 2. / ry), snowTexDdx, snowTexDdy).a;
-			}
-			skylight *= saturate(input.WorldPosition.z - SharedData::GetWaterData(input.WorldPosition.xyz).w);
-		}
-		SnowCover::ApplySnowFoliageBase(baseColor.xyz, snowNormal, snowPosition, snowEnvMult, snowMult * skylight);
-	}
+	SnowCover::ApplyDistantTreeSnow(baseColor.xyz, normal, input.WorldPosition.xyz, input.TexCoord.xy, TexDiffuse);
 #			endif
+
 	diffuseColor += directionalAmbientColor;
 
 	float3 color = diffuseColor * baseColor.xyz;

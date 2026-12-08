@@ -18,10 +18,8 @@
 #include "Features/ExponentialHeightFog.h"
 #include "Features/FurShells.h"
 #include "Features/IBL.h"
-#include "Features/NRD.h"
 #include "Features/PhysicalSky.h"
 #include "Features/ReverseZ.h"
-#include "Features/ScreenSpaceReflections.h"
 #include "Features/Skylighting.h"
 #include "Features/SnowDeformation.h"
 #include "Features/SubsurfaceScattering.h"
@@ -365,15 +363,6 @@ void Deferred::DeferredPasses()
 
 	auto& skylighting = globals::features::skylighting;
 
-	auto& ssr = globals::features::screenSpaceReflections;
-
-	if (ssr.loaded)
-		ssr.RefreshE11Overlay();
-
-	auto& nrd = globals::features::nrd;
-	if (nrd.loaded)
-		nrd.PrepareGuides(ssr.loaded && ssr.WantsReblur());
-
 	// Radiance Cascades GI: its light and AO are applied in the deferred composite (t15).
 	auto& radianceCascades = globals::features::radianceCascades;
 	if (radianceCascades.loaded) {
@@ -384,11 +373,6 @@ void Deferred::DeferredPasses()
 	auto& radianceReflections = globals::features::radianceReflections;
 	if (radianceReflections.loaded)
 		radianceReflections.Draw();
-
-	if (ssr.loaded)
-		ssr.DrawSSR();
-
-	auto ssrOutput = ssr.GetOutputTexture();
 
 	auto dispatchCount = Util::GetScreenDispatchCount(true);
 
@@ -433,7 +417,7 @@ void Deferred::DeferredPasses()
 			nullptr,                                                                              // t10
 			ibl.loaded ? ibl.envIBLTexture->srv.get() : nullptr,                                  // t11 EnvIBLTexture
 			ibl.loaded ? ibl.skyIBLTexture->srv.get() : nullptr,                                  // t12 SkyIBLTexture
-			ssrOutput,                                                                            // t13 SsrTexture (Screen Space Reflections)
+			nullptr,                                                                              // t13
 			masks2.SRV,                                                                           // t14 Masks2Texture (vertexAO in .x, character light share in .y)
 			radianceCascades.loaded ? radianceCascades.GetCompositeSRV() : nullptr,               // t15 RcTexture (Radiance Cascades GI)
 			capsuleShadows.loaded ? capsuleShadows.GetOcclusionSRV() : nullptr,                   // t16 CapsuleOcclusionTexture
@@ -744,7 +728,7 @@ void Deferred::DrawSettings()
 		T("menu.advanced.deferred_debug_view.diffuse", "Diffuse"),
 		T("menu.advanced.deferred_debug_view.specular", "Specular"),
 		T("menu.advanced.deferred_debug_view.indirect_light", "Indirect Light"),
-		T("menu.advanced.deferred_debug_view.ssr", "SSR"),
+		T("menu.advanced.deferred_debug_view.reflections", "Reflections"),
 		T("menu.advanced.deferred_debug_view.dynamic_cubemaps", "Dynamic Cubemaps"),
 		T("menu.advanced.deferred_debug_view.diffuse_lighting", "Diffuse Lighting"),
 		T("menu.advanced.deferred_debug_view.ambient_occlusion", "Ambient Occlusion")
@@ -825,9 +809,6 @@ ID3D11ComputeShader* Deferred::GetComputeMainComposite()
 		if (globals::features::skylighting.loaded)
 			defines.push_back({ "SKYLIGHTING", nullptr });
 
-		if (globals::features::screenSpaceReflections.loaded && globals::features::screenSpaceReflections.settings.Enabled)
-			defines.push_back({ "SSR", nullptr });
-
 		if (globals::features::radianceCascades.loaded)
 			defines.push_back({ "RADIANCE_CASCADES", nullptr });
 
@@ -866,9 +847,6 @@ ID3D11ComputeShader* Deferred::GetComputeMainCompositeInterior()
 
 		if (globals::features::dynamicCubemaps.loaded)
 			defines.push_back({ "DYNAMIC_CUBEMAPS", nullptr });
-
-		if (globals::features::screenSpaceReflections.loaded && globals::features::screenSpaceReflections.settings.Enabled)
-			defines.push_back({ "SSR", nullptr });
 
 		if (globals::features::radianceCascades.loaded)
 			defines.push_back({ "RADIANCE_CASCADES", nullptr });

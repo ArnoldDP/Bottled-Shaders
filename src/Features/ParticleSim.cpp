@@ -655,7 +655,7 @@ namespace
 		if (sky && sky->currentWeather && sky->currentWeather->data.flags.any(RE::TESWeather::WeatherDataFlag::kSnow))
 			return true;
 		auto& snowCover = globals::features::snowCover;
-		if (snowCover.loaded && snowCover.wsettings.EnableSnowCover && snowCover.GetEnvironmentSnowAmount(a_position) > kBreathSnowThreshold)
+		if (snowCover.SeasonalSnowAt(a_position).value_or(0.0f) > kBreathSnowThreshold)
 			return true;
 		auto controller = a_actor->GetCharController();
 		return controller && (controller->surfaceMaterial == RE::MATERIAL_ID::kSnow || controller->surfaceMaterial == RE::MATERIAL_ID::kSnowStairs);

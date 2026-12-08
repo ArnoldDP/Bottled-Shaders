@@ -453,7 +453,7 @@ public:
 		IsGalaxyLayer = 1 << 25,
 		PlacedEffect = 1 << 26,
 		CharacterLightEquipment = 1 << 27,
-		NoAlphaCoverage = 1 << 28,
+		SnowInactive = 1 << 29,
 	};
 
 	/** @brief Bitflags describing extra feature-specific properties related to terrain displacement and material models. */

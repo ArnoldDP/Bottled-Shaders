@@ -20,7 +20,6 @@
 #include "Features/EyeShading.h"
 #include "Features/LandscapeSeams.h"
 #include "Features/LightLimitFix.h"
-#include "Features/MeshQuality.h"
 #include "Features/RenderDoc.h"
 #include "Features/ReverseZ.h"
 #include "Features/SnowCover.h"
@@ -665,10 +664,6 @@ namespace SIE
 			}
 			if (descriptor & static_cast<uint32_t>(AlphaTest)) {
 				defines[lastIndex++] = { "ALPHA_TEST", nullptr };
-				auto& meshQuality = globals::features::meshQuality;
-				if (meshQuality.loaded) {
-					defines[lastIndex++] = { meshQuality.GetShaderDefineName().data(), nullptr };
-				}
 			}
 
 			if (descriptor & static_cast<uint32_t>(LodLandscape)) {

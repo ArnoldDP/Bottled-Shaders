@@ -1,3 +1,4 @@
+// baked once at load: slice 0 shards cut along the crack art, slice 1 shore noise in y, slice 2 ice haze and normal, slice 3 distance to the crack centre lines, their strength and the way to them
 #include "Common/Random.hlsli"
 
 cbuffer BakeParams : register(b0)
@@ -21,7 +22,6 @@ static const int ShardCells = 24;
 static const float CrackLimit = 0.12;
 static const uint None = 0xFFFFFFFF;
 static const int DriftCells = 32;
-static const uint DriftOctaves = 3;
 static const int2 Sides[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
 
 int2 Wrap(int2 texel)
@@ -39,11 +39,13 @@ int2 Texel(uint index)
 	return int2(index % Size, index / Size);
 }
 
+// shortest way round the tile
 float2 Offset(float2 delta)
 {
 	return delta - Size * round(delta / Size);
 }
 
+// game textures can be any size, read them at tile scale
 uint2 Scaled(Texture2D<float4> source, uint2 texel)
 {
 	uint width;
@@ -57,6 +59,7 @@ float CrackAlpha(int2 texel)
 	return CrackTexture.Load(int3(Scaled(CrackTexture, uint2(Wrap(texel))), 0)).a;
 }
 
+// centre line of a crack stroke: brightest across it, the strict side keeps flat tops one texel wide
 bool IsCrackRidge(int2 texel)
 {
 	const float crack = CrackAlpha(texel);
@@ -72,6 +75,7 @@ float3 CellSeed(int2 cell, uint salt)
 	return float3(Random::pcg3d(uint3(asuint(cell), salt))) / 4294967295.0;
 }
 
+// voronoi wraps with the tile so shards do not seam
 uint ShardCell(int2 texel)
 {
 	const float2 p = (float2(texel) + 0.5) * (float(ShardCells) / Size);
@@ -97,6 +101,7 @@ uint ShardCell(int2 texel)
 
 float Hash(int2 cell, int period)
 {
+	// cells are never negative here
 	const uint2 wrapped = uint2(cell) % uint(period);
 	return float(Random::pcg2d(wrapped).x) / 4294967295.0;
 }
@@ -114,23 +119,9 @@ float TileNoise(float2 p, int period)
 	return lerp(lerp(a, b, u.x), lerp(d, e, u.x), u.y);
 }
 
-float TileFbm(float2 p, int period)
+// crack art texels are walls, every other texel starts as its own shard
+[numthreads(8, 8, 1)] void Seed(uint3 id : SV_DispatchThreadID)
 {
-	float sum = 0.0;
-	float total = 0.0;
-	float amplitude = 0.5;
-	int scale = 1;
-	[unroll] for (uint i = 0; i < DriftOctaves; i++)
-	{
-		sum += amplitude * TileNoise(p * scale + i * 17.0, period * scale);
-		total += amplitude;
-		scale *= 2;
-		amplitude *= 0.5;
-	}
-	return sum / total;
-}
-
-[numthreads(8, 8, 1)] void Seed(uint3 id : SV_DispatchThreadID) {
 	const float crack = CrackTexture.Load(int3(Scaled(CrackTexture, id.xy), 0)).a;
 	Source[id.xy] = ShardCell(int2(id.xy));
 	Label[id.xy] = crack > CrackLimit ? None : Index(int2(id.xy));
@@ -138,7 +129,8 @@ float TileFbm(float2 p, int period)
 	Sums.Store3(Index(int2(id.xy)) * 12, uint3(0, 0, 0));
 }
 
-	[numthreads(8, 8, 1)] void Spread(uint3 id : SV_DispatchThreadID)
+// lowest index wins inside a plate and a voronoi cell
+[numthreads(8, 8, 1)] void Spread(uint3 id : SV_DispatchThreadID)
 {
 	uint label = Label[id.xy];
 	if (label == None)
@@ -156,7 +148,9 @@ float TileFbm(float2 p, int period)
 	Label[id.xy] = label;
 }
 
-[numthreads(8, 8, 1)] void Fill(uint3 id : SV_DispatchThreadID) {
+// crack art texels join the shard next to them
+[numthreads(8, 8, 1)] void Fill(uint3 id : SV_DispatchThreadID)
+{
 	if (Label[id.xy] != None)
 		return;
 	uint label = None;
@@ -167,7 +161,7 @@ float TileFbm(float2 p, int period)
 	Label[id.xy] = label;
 }
 
-	[numthreads(8, 8, 1)] void Sum(uint3 id : SV_DispatchThreadID)
+[numthreads(8, 8, 1)] void Sum(uint3 id : SV_DispatchThreadID)
 {
 	const uint label = Label[id.xy];
 	if (label == None)
@@ -179,7 +173,9 @@ float TileFbm(float2 p, int period)
 	Sums.InterlockedAdd(address + 8, 1);
 }
 
-[numthreads(8, 8, 1)] void FloodSeed(uint3 id : SV_DispatchThreadID) {
+// jump flood from every texel that touches another shard
+[numthreads(8, 8, 1)] void FloodSeed(uint3 id : SV_DispatchThreadID)
+{
 	const uint label = Label[id.xy];
 	bool edge = label == None;
 	[unroll] for (int i = 0; i < 4; i++)
@@ -189,7 +185,7 @@ float TileFbm(float2 p, int period)
 	Source[id.xy] = edge ? Index(int2(id.xy)) : None;
 }
 
-	[numthreads(8, 8, 1)] void Flood(uint3 id : SV_DispatchThreadID)
+[numthreads(8, 8, 1)] void Flood(uint3 id : SV_DispatchThreadID)
 {
 	uint best = None;
 	float bestDistance = 1e9;
@@ -210,7 +206,9 @@ float TileFbm(float2 p, int period)
 	Target[id.xy] = best;
 }
 
-[numthreads(8, 8, 1)] void CrackDistance(uint3 id : SV_DispatchThreadID) {
+// distance in units to the nearest crack centre line, that crack's strength from the art and the way to it
+[numthreads(8, 8, 1)] void CrackDistance(uint3 id : SV_DispatchThreadID)
+{
 	const uint nearest = Source[id.xy];
 	if (nearest == None) {
 		Detail[uint3(id.xy, 3)] = float4(1e4, 0.0, 0.0, 0.0);
@@ -220,7 +218,8 @@ float TileFbm(float2 p, int period)
 	Detail[uint3(id.xy, 3)] = float4(length(toCrack), CrackAlpha(Texel(nearest)), toCrack);
 }
 
-	[numthreads(8, 8, 1)] void Finish(uint3 id : SV_DispatchThreadID)
+// offset to the shard centre in units, distance to its edge in units, shard random
+[numthreads(8, 8, 1)] void Finish(uint3 id : SV_DispatchThreadID)
 {
 	const uint label = Label[id.xy];
 	const uint nearest = Source[id.xy];
@@ -236,14 +235,15 @@ float TileFbm(float2 p, int period)
 	Detail[uint3(id.xy, 0)] = float4(toCenter, edge, random);
 }
 
-[numthreads(8, 8, 1)] void Snow(uint3 id : SV_DispatchThreadID) {
+// shore noise, the water shader reads it to fray the ice edge
+[numthreads(8, 8, 1)] void Snow(uint3 id : SV_DispatchThreadID)
+{
 	const float2 p = (float2(id.xy) + 0.5) * (float(DriftCells) / Size);
-	const float warp = TileNoise(p * 3.0, DriftCells * 3);
-	const float field = TileFbm(p + warp * 1.5, DriftCells);
-	Detail[uint3(id.xy, 1)] = float4(field, warp, 0.0, 0.0);
+	Detail[uint3(id.xy, 1)] = float4(0.0, TileNoise(p * 3.0, DriftCells * 3), 0.0, 0.0);
 }
 
-	[numthreads(8, 8, 1)] void Ice(uint3 id : SV_DispatchThreadID)
+// ice haze and the normal xy, so the water shader needs no slot for the game textures
+[numthreads(8, 8, 1)] void Ice(uint3 id : SV_DispatchThreadID)
 {
 	const float haze = dot(IceTexture.Load(int3(Scaled(IceTexture, id.xy), 0)).rgb, float3(0.2126, 0.7152, 0.0722));
 	const float2 normal = IceNormalTexture.Load(int3(Scaled(IceNormalTexture, id.xy), 0)).xy;

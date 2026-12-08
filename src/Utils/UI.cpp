@@ -2093,86 +2093,83 @@ namespace Util
 
 	namespace
 	{
-		// Gutter reserved for the disclosure triangle, as a fraction of the font size.
-		constexpr float kCategoryArrowSlotRatio = 0.85f;
-		// Opacity applied to the feature count drawn beside a category label.
-		constexpr float kCategoryCountOpacity = 0.55f;
-
-		/** @brief Vertical padding above and below a category row, in pixels. */
-		float CategoryRowPadding()
+		float CategoryRowHeight()
 		{
-			return ImMax(ImGui::GetStyle().FramePadding.y, 3.0f);
+			return ImGui::GetTextLineHeight() + ThemeManager::Constants::CATEGORY_HEADER_PAD * GetUIScale();
 		}
 
-		/** @brief Draws a left-aligned label, vertically centred in the row, plus an optional dimmed suffix. */
-		void DrawCategoryRowText(const ImVec2& rowPos, float rowHeight, float textX, const char* label, const char* suffix)
+		Icons::GlyphRef CategoryGlyph(std::string_view key)
 		{
-			ImDrawList* drawList = ImGui::GetWindowDrawList();
-			ImVec4 color = globals::menu->GetSettings().Theme.Palette.Text;
-			const ImU32 labelColor = ImGui::GetColorU32(color);
-
-			const ImVec2 labelSize = ImGui::CalcTextSize(label);
-			const float textY = rowPos.y + (rowHeight - labelSize.y) * 0.5f;
-			drawList->AddText(ImVec2(textX, textY), labelColor, label);
-
-			if (suffix && *suffix) {
-				color.w *= kCategoryCountOpacity;
-				drawList->AddText(ImVec2(textX + labelSize.x + ImGui::GetStyle().ItemInnerSpacing.x, textY),
-					ImGui::GetColorU32(color), suffix);
-			}
+			namespace FC = FeatureCategories;
+			if (key == FC::kDisplay)
+				return Icons::TI(ICON_TI_DEVICE_DESKTOP);
+			if (key == FC::kLighting)
+				return Icons::TI(ICON_TI_BULB);
+			if (key == FC::kShadows)
+				return Icons::TI(ICON_TI_SHADOW);
+			if (key == FC::kSkyAndWeather)
+				return Icons::TI(ICON_TI_SUN);
+			if (key == FC::kMaterials)
+				return Icons::TI(ICON_TI_TEXTURE);
+			if (key == FC::kCharacters)
+				return Icons::TI(ICON_TI_USER);
+			if (key == FC::kLandscapeAndTextures)
+				return Icons::TI(ICON_TI_MOUNTAIN);
+			if (key == FC::kGrassAndFoliage)
+				return Icons::TI(ICON_TI_PLANT_2);
+			if (key == FC::kWater)
+				return Icons::TI(ICON_TI_DROPLET);
+			if (key == FC::kPostProcessing)
+				return Icons::TI(ICON_TI_APERTURE);
+			if (key == FC::kUtility)
+				return Icons::TI(ICON_TI_TOOLS);
+			if (key == FC::kOther)
+				return Icons::TI(ICON_TI_CATEGORY);
+			if (key == FeatureListSections::kPinned)
+				return Icons::TI(ICON_TI_PIN);
+			if (key == FeatureListSections::kNoSettings)
+				return Icons::TI(ICON_TI_SETTINGS_OFF);
+			return {};
 		}
 	}
 
 	bool DrawCategoryHeader(const char* categoryKey, const char* displayName, bool& isExpanded, int categoryCount)
 	{
-		// Keep state keyed on the stable category key and render the translated label separately.
-		const std::string countText = std::format("({})", categoryCount);
-
+		using Constants = ThemeManager::Constants;
 		ImDrawList* drawList = ImGui::GetWindowDrawList();
 		const ImVec2 origin = ImGui::GetCursorScreenPos();
 		const float availableWidth = ImGui::GetContentRegionAvail().x;
 		const float fontSize = ImGui::GetFontSize();
-		const float arrowSlot = fontSize * kCategoryArrowSlotRatio;
-		const float topMargin = ImGui::GetStyle().ItemSpacing.y;
-		const float rowHeight = ImGui::GetTextLineHeight() + CategoryRowPadding() * 2.0f;
-		const ImVec2 rowPos(origin.x, origin.y + topMargin);
+		const float lineHeight = ImGui::GetTextLineHeight();
+		const float rowHeight = CategoryRowHeight();
+		const ImVec2 rowPos(origin.x, origin.y + ImGui::GetStyle().ItemSpacing.y);
 
 		ImGui::PushID(categoryKey);
 		ImGui::SetCursorScreenPos(rowPos);
 		const bool clicked = ImGui::InvisibleButton("##CategoryHeader", ImVec2(availableWidth, rowHeight));
 		const bool hovered = ImGui::IsItemHovered();
-		const bool held = ImGui::IsItemActive();
+		if (hovered)
+			ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 
-		// Hover/press feedback matches the selectable rows below the header, so a collapsed
-		// category reads as the same kind of control as an expanded one.
-		if (hovered || held) {
-			drawList->AddRectFilled(rowPos,
-				ImVec2(rowPos.x + availableWidth, rowPos.y + rowHeight),
-				ImGui::GetColorU32(held ? ImGuiCol_HeaderActive : ImGuiCol_HeaderHovered),
-				ImGui::GetStyle().FrameRounding);
+		ImVec4 color = hovered ? ImGui::GetStyleColorVec4(ImGuiCol_Text) : Colors::GetSecondary();
+		if (!isExpanded && !hovered)
+			color.w *= Constants::CATEGORY_HEADER_COLLAPSED_ALPHA;
+		const ImU32 headerColor = ImGui::GetColorU32(color);
+		ImVec4 countColor = color;
+		countColor.w *= Constants::CATEGORY_HEADER_COUNT_ALPHA;
+
+		const float textY = CenterTextTopY(rowPos.y, rowHeight);
+		const float gap = fontSize * Constants::SECTION_ICON_SPACING_SCALE;
+		float x = rowPos.x + CategoryLabelInset();
+		if (const auto glyph = CategoryGlyph(categoryKey)) {
+			const float iconSize = lineHeight;
+			Icons::DrawCenteredGlyph(drawList, ImVec2(x, rowPos.y), ImVec2(iconSize, rowHeight), fontSize, glyph, headerColor);
+			x += iconSize + gap;
 		}
-
-		const ImU32 arrowColor = ImGui::GetColorU32(globals::menu->GetSettings().Theme.Palette.Text);
-		const ImVec2 arrowCenter(rowPos.x + arrowSlot * 0.5f, rowPos.y + rowHeight * 0.5f);
-		if (isExpanded) {
-			const float hx = fontSize * 0.30f;
-			const float hy = fontSize * 0.24f;
-			drawList->AddTriangleFilled(
-				ImVec2(arrowCenter.x - hx, arrowCenter.y - hy * 0.6f),
-				ImVec2(arrowCenter.x + hx, arrowCenter.y - hy * 0.6f),
-				ImVec2(arrowCenter.x, arrowCenter.y + hy),
-				arrowColor);
-		} else {
-			const float hx = fontSize * 0.24f;
-			const float hy = fontSize * 0.30f;
-			drawList->AddTriangleFilled(
-				ImVec2(arrowCenter.x - hx * 0.6f, arrowCenter.y - hy),
-				ImVec2(arrowCenter.x - hx * 0.6f, arrowCenter.y + hy),
-				ImVec2(arrowCenter.x + hx, arrowCenter.y),
-				arrowColor);
-		}
-
-		DrawCategoryRowText(rowPos, rowHeight, rowPos.x + arrowSlot, displayName, countText.c_str());
+		drawList->AddText(ImVec2(x, textY), headerColor, displayName);
+		x += ImGui::CalcTextSize(displayName).x + gap;
+		const std::string countText = std::format("{}", categoryCount);
+		drawList->AddText(ImVec2(x, textY), ImGui::GetColorU32(countColor), countText.c_str());
 
 		if (clicked)
 			isExpanded = !isExpanded;
@@ -2188,12 +2185,11 @@ namespace Util
 	{
 		const ImVec2 origin = ImGui::GetCursorScreenPos();
 		const float availableWidth = ImGui::GetContentRegionAvail().x;
-		const float topMargin = ImGui::GetStyle().ItemSpacing.y;
-		const float rowHeight = ImGui::GetTextLineHeight() + CategoryRowPadding() * 2.0f;
-		const ImVec2 rowPos(origin.x, origin.y + topMargin);
+		const float rowHeight = CategoryRowHeight();
+		const ImVec2 rowPos(origin.x, origin.y + ImGui::GetStyle().ItemSpacing.y);
 
-		// Aligned with the category labels, which are inset by the disclosure-triangle gutter.
-		DrawCategoryRowText(rowPos, rowHeight, rowPos.x + ImGui::GetFontSize() * kCategoryArrowSlotRatio, displayName, nullptr);
+		ImGui::GetWindowDrawList()->AddText(ImVec2(rowPos.x + CategoryLabelInset(), CenterTextTopY(rowPos.y, rowHeight)),
+			ImGui::GetColorU32(Colors::GetSecondary()), displayName);
 
 		ImGui::SetCursorScreenPos(ImVec2(origin.x, rowPos.y + rowHeight));
 		ImGui::Dummy(ImVec2(availableWidth, 0.0f));
@@ -2201,7 +2197,7 @@ namespace Util
 
 	float CategoryLabelInset()
 	{
-		return ImGui::GetFontSize() * kCategoryArrowSlotRatio;
+		return Surface::ListHighlightTextInset();
 	}
 
 	bool DrawSectionHeader(const char* sectionName, bool useWhiteText, bool isCollapsible, bool* isExpanded)
@@ -2468,7 +2464,6 @@ namespace Util
 			{ "LinearLighting", "gamma srgb color space colour space" },
 			{ "LODBlending", "lod pop transition distant" },
 			{ "NightEye", "night vision" },
-			{ "NRD", "denoiser denoise nvidia reblur" },
 			{ "ParticleSim", "footsteps dust splashes leaves fireflies breath spells magic trails" },
 			{ "PerformanceOverlay", "fps frame time vram benchmark" },
 			{ "PhysicalSky", "atmosphere clouds sun moon stars" },
@@ -2476,9 +2471,9 @@ namespace Util
 			{ "ProceduralLightning", "thunder storm bolts" },
 			{ "ProceduralNightSky", "stars aurora" },
 			{ "RadianceCascades", "gi ao ambient occlusion global illumination indirect light bounce" },
+			{ "RadianceReflections", "ssr screen space reflections" },
 			{ "RainRefraction", "raindrops droplets" },
 			{ "ReverseZ", "z-fighting depth precision flicker" },
-			{ "ScreenSpaceReflections", "ssr" },
 			{ "ScreenSpaceShadows", "contact shadows" },
 			{ "Skin", "face pores" },
 			{ "Skylighting", "sky occlusion ambient shadow" },

@@ -35,6 +35,13 @@ namespace MenuPageIds
 	inline constexpr std::string_view kFeatureIssues = kIssues;
 }
 
+/** @brief Keys of the feature list's sections that are not feature categories. */
+namespace FeatureListSections
+{
+	inline constexpr std::string_view kPinned = "__Pinned";
+	inline constexpr std::string_view kNoSettings = "No Settings";
+}
+
 /**
  * @brief Filters of the main menu's feature list, stored as a bitmask in Menu::Settings::FeatureListFilter.
  *

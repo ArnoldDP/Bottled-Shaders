@@ -8,15 +8,8 @@ RWBuffer<float2> Depths : register(u0);
 
 float RaiseAt(float2 windowPosition)
 {
-	float raise = 0.0;
-	[branch] if (BlanketShape.z > 0.5)
-	{
-		const float2 cell = (windowPosition + float2(OriginCell.xy) * Control.z) * (1.0 / BLANKET_CELL);
-		const int2 inside = (int2)floor(cell) - BlanketCell.xy;
-		[branch] if (all(inside >= 0) && all(inside < BLANKET_TEXELS - 1))
-			raise = BlanketRaise.SampleLevel(FieldSampler, (cell + 0.5) * (1.0 / BLANKET_TEXELS), 0);
-	}
-	return raise;
+	const float2 worldPosition = windowPosition + float2(OriginCell.xy) * Control.z;
+	return BlanketRaise.SampleLevel(FieldSampler, worldPosition * (1.0 / (BLANKET_CELL * BLANKET_TEXELS)) + 0.5 / BLANKET_TEXELS, 0) * BlanketFadeAt(windowPosition);
 }
 
 float SurfaceAt(float2 windowPosition)
@@ -28,7 +21,7 @@ float SurfaceAt(float2 windowPosition)
 	uint kind = SurfaceOf(Field.Load(int3((int2)floor(texel) & (FIELD_TEXELS - 1), 0)));
 	float raise = RaiseAt(windowPosition);
 	float surface = raise + field;
-	return BlanketShape.z > 0.5 && kind == SURFACE_SNOW ? max(surface, 0.0) : surface;
+	return BlanketShape.z > 0.5 && kind == SURFACE_SNOW ? BlanketSurface(raise, field) : surface;
 }
 
 [numthreads(64, 1, 1)] void main(uint3 dispatchID : SV_DispatchThreadID) {

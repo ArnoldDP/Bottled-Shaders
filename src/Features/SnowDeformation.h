@@ -8,16 +8,11 @@ struct SnowDeformation : Feature
 	virtual inline std::string GetName() override { return "Snow Deformation"; }
 	virtual std::string GetDisplayName() override { return T("feature.snow_deformation.name", "Snow Deformation"); }
 	virtual inline std::string GetShortName() override { return "SnowDeformation"; }
-	virtual std::string_view GetCategory() const override { return FeatureCategories::kSkyAndWeather; }
+	virtual std::string_view GetCategory() const override { return FeatureCategories::kSky; }
 
 	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
 	{
-		return { T("feature.snow_deformation.description", "Presses footprints and trails into snowy landscape as real displaced geometry that slowly fills back in."),
-			{ T("feature.snow_deformation.key_feature_1", "Footprints and body impressions from the player, NPCs and creatures"),
-				T("feature.snow_deformation.key_feature_2", "Works on vanilla snow textures and on Snow Cover snow"),
-				T("feature.snow_deformation.key_feature_3", "Prints fill back in over time, faster while it snows"),
-				T("feature.snow_deformation.key_feature_4", "Optional snow blanket raises snowy ground so prints become trenches down to the ground"),
-				T("feature.snow_deformation.key_feature_5", "Mud, sand and ash take prints too, each with its own depth, shape and fade time") } };
+		return { T("feature.snow_deformation.description", "Presses footprints and trails into snowy landscape as real displaced geometry that slowly fills back in."), { T("feature.snow_deformation.key_feature_1", "Footprints and body impressions from the player, NPCs and creatures"), T("feature.snow_deformation.key_feature_2", "Works on vanilla snow textures and on Winter Cover snow"), T("feature.snow_deformation.key_feature_3", "Prints fill back in over time, faster while it snows"), T("feature.snow_deformation.key_feature_4", "Optional snow blanket raises snowy ground so prints become trenches down to the ground"), T("feature.snow_deformation.key_feature_5", "Mud, sand and ash take prints too, each with its own depth, shape and fade time") } };
 	}
 
 	static constexpr uint32_t kTexels = 2048;
@@ -50,7 +45,7 @@ struct SnowDeformation : Feature
 		bool UseSnowCover = true;
 		bool DisplaceShadows = true;
 		bool SinkActors = true;
-		bool FirmRoads = true;
+		bool FirmRoads = false;
 		bool SoftGround = true;
 		bool SnowHeightVariable = true;
 		float BlanketHeight = 20.0f;
@@ -70,6 +65,8 @@ struct SnowDeformation : Feature
 	virtual void GameLoaded() override;
 	virtual void Reset() override;
 	virtual void DrawSettings() override;
+	virtual bool HasDebugSection() const override { return true; }
+	virtual void DrawDebugSection() override;
 	virtual void LoadSettings(json& o_json) override;
 	virtual void SaveSettings(json& o_json) override;
 	virtual void RestoreDefaultSettings() override;
@@ -144,7 +141,7 @@ struct SnowDeformation : Feature
 		template <class T>
 		struct Projectile_AddImpact
 		{
-			static void thunk(RE::Projectile* a_projectile, RE::TESObjectREFR* a_ref, const RE::NiPoint3& a_position, const RE::NiPoint3& a_velocity, RE::hkpCollidable* a_collidable, int32_t a_arg6, uint32_t a_arg7);
+			static RE::Projectile::ImpactData* thunk(RE::Projectile* a_projectile, RE::TESObjectREFR* a_ref, const RE::NiPoint3& a_position, const RE::NiPoint3& a_velocity, RE::hkpCollidable* a_collidable, int32_t a_arg6, uint32_t a_arg7);
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
 
@@ -405,11 +402,17 @@ private:
 	void ReadProbes();
 	void PublishMeasurements(const std::vector<std::pair<RE::FormID, float>>& a_measurements);
 	void UpdateSnowHeights(const std::vector<RE::ActorPtr>& a_actors, float a_deltaTime);
-	uint8_t GroundKind(RE::TES* a_tes, const RE::NiPoint3& a_position);
-	void ApplyGround(Stamp& a_stamp, RE::TES* a_tes, const RE::NiPoint3& a_position);
+	uint8_t GroundKind(RE::TESLandTexture* a_texture);
+	void ApplyGround(Stamp& a_stamp, RE::TESLandTexture* a_texture);
 	void UpdateLevel(uint32_t a_index, const RE::NiPoint3& a_position, float a_decay, const float4& a_surfaceKeep, float a_deltaTime, float a_snowfall, bool a_sinking, bool a_gateSnowCover, bool a_skylightingReady);
 	void LoadRoadTextures();
-	bool IsRoad(RE::TES* a_tes, const RE::NiPoint3& a_position) const;
+	bool IsRoad(const RE::TESLandTexture* a_texture) const;
+	using VertexShare = float (SnowDeformation::*)(const RE::TESObjectLAND::LoadedLandData&, uint32_t, uint32_t) const;
+	float VertexRoadShare(const RE::TESObjectLAND::LoadedLandData& a_data, uint32_t a_quad, uint32_t a_vertex) const;
+	float VertexSnowShare(const RE::TESObjectLAND::LoadedLandData& a_data, uint32_t a_quad, uint32_t a_vertex) const;
+	float LandShare(RE::TES* a_tes, const RE::NiPoint3& a_point, VertexShare a_share) const;
+	float RoadShare(RE::TES* a_tes, const RE::NiPoint3& a_point) const;
+	float SnowShare(RE::TES* a_tes, const RE::NiPoint3& a_point) const;
 	void RebuildActivity(Level& a_level);
 	bool OverlapsLevel(const Level& a_level, const RE::NiBound& a_bound) const;
 	bool OverlapsActivity(const RE::NiBound& a_bound) const;
@@ -449,6 +452,8 @@ private:
 	int32_t blanketMinX = 0;
 	int32_t blanketMinY = 0;
 	RE::NiPoint3 blanketCentre;
+	RE::NiPoint3 blanketTextureCentre;
+	bool blanketTextureValid = false;
 	float blanketHeight = 0.0f;
 	bool blanketActive = false;
 	uint32_t blanketReady = 0;

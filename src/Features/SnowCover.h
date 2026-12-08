@@ -4,43 +4,44 @@
 #include "Feature.h"
 #include "IceCover.h"
 #include "State.h"
-#include "TruePBR.h"
-#include "Utils/FormIdParser.h"
 #include "Utils/Game.h"
-#include <DirectXTex.h>
+#include "Utils/HeightMap.h"
 
+// C4324: the 16-byte-aligned PerFrame member requires padding in SnowCover.
 #pragma warning(push)
 #pragma warning(disable: 4324)
 
 struct SnowCover : Feature, RE::BSTEventSink<RE::TESCellFullyLoadedEvent>
 {
 private:
-	static constexpr float DEFAULT_FOLIAGE_EFFECT_OFFSET = -2048.0f;  // color foliage earlier/later than snow appears
+	static constexpr float DEFAULT_FOLIAGE_EFFECT_OFFSET = -2048.0f;
 	static constexpr float DEFAULT_UV_SCALE = 0.5f;
-	static constexpr float DEFAULT_PEAK_MAIN_ANGLE = 0.45f;  // material is strongest at this angle
-	static constexpr float DEFAULT_PEAK_ALT_ANGLE = 0.9f;    // material is strongest at this angle
-	static constexpr float DEFAULT_MIN_ANGLE = 0.3f;         // lowest angle snow appears at
-	static constexpr float DEFAULT_MAX_ANGLE = 0.9f;         // angle for full opacity snow
-	static constexpr float DEFAULT_MAIN_SPEC = 0.02f;        // specular for main material
-	static constexpr float DEFAULT_ALT_SPEC = 0.02f;         // specular for alt material
-	static constexpr float DEFAULT_MAP_ZSCALE = 75000.0f;    // vertical scale of the map of 'altitude offsets'
-	static constexpr float DEFAULT_GLINT_1 = 1.2f;           // glint values based on Faultier's snow
+	static constexpr float DEFAULT_PEAK_MAIN_ANGLE = 0.45f;
+	static constexpr float DEFAULT_PEAK_ALT_ANGLE = 0.9f;
+	static constexpr float DEFAULT_MIN_ANGLE = 0.3f;
+	static constexpr float DEFAULT_MAX_ANGLE = 0.9f;
+	static constexpr float DEFAULT_MAIN_SPEC = 0.02f;
+	static constexpr float DEFAULT_ALT_SPEC = 0.02f;
+	static constexpr float DEFAULT_MAP_ZSCALE = 75000.0f;
+	static constexpr float DEFAULT_GLINT_1 = 1.2f;
 	static constexpr float DEFAULT_GLINT_2 = 33.f;
 	static constexpr float DEFAULT_GLINT_3 = .15f;
 	static constexpr float DEFAULT_GLINT_4 = 2.f;
-	static constexpr float DEFAULT_BLEND_SMOOTHNESS = 5000.0f;              // range in game units in which the snow transition gradually happens
-	static constexpr float DEFAULT_WEATHER_FADE_START = 60000.0f;           // weather snow stays at full strength past the terrain LOD rings
-	static constexpr float DEFAULT_WEATHER_FADE_END = 150000.0f;            // ...and dissolves out around the fog horizon
-	static constexpr float DEFAULT_OBJECT_FADE_START = 6144.0f;             // where snow on statics and trees starts weakening
-	static constexpr float DEFAULT_OBJECT_FADE_END = 9192.0f;               // where that falloff is complete
-	static constexpr float DEFAULT_OBJECT_FADE_AMOUNT = 0.5f;               // fraction of snow removed past the falloff; 0 disables it
-	static constexpr float2 DEFAULT_MAP_MIN = float2(-233472.0, 208896.0);  // one corner of skyrim map (where cells end)
-	static constexpr float2 DEFAULT_MAP_MAX = float2(253952.0, -176128.0);  // other corner of skyrim map
-	static constexpr float DEFAULT_SUMMER_HEIGHT_OFFSET = 20000.0f;         // how high snow is in summer (in game units)
-	static constexpr float DEFAULT_WINTER_HEIGHT_OFFSET = -20000.0f;        // how high snow is in winter (in game units)
+	static constexpr float DEFAULT_BLEND_SMOOTHNESS = 5000.0f;
+	static constexpr float DEFAULT_WEATHER_FADE_START = 60000.0f;
+	static constexpr float DEFAULT_WEATHER_FADE_END = 150000.0f;
+	static constexpr float DEFAULT_OBJECT_FADE_START = 6144.0f;
+	static constexpr float DEFAULT_OBJECT_FADE_END = 9192.0f;
+	static constexpr float DEFAULT_OBJECT_FADE_AMOUNT = 0.0f;
+	static constexpr float2 DEFAULT_MAP_MIN = float2(-233472.0, 208896.0);
+	static constexpr float2 DEFAULT_MAP_MAX = float2(253952.0, -176128.0);
+	static constexpr float DEFAULT_SUMMER_HEIGHT_OFFSET = 20000.0f;
+	static constexpr float DEFAULT_WINTER_HEIGHT_OFFSET = -20000.0f;
+	static constexpr float DEFAULT_SUMMER_SNOW_ALTITUDE = 2000.0f;
+	static constexpr float DEFAULT_WINTER_SNOW_ALTITUDE = -18000.0f;
 	static constexpr uint DEFAULT_PEAK_SUMMER_MONTH = 6;
 	static constexpr uint DEFAULT_PEAK_WINTER_MONTH = 0;
-	static constexpr uint32_t FIRST_SRV_SLOT = 38;  // t38-t44, see SnowCover.hlsli
+	static constexpr uint32_t FIRST_SRV_SLOT = 38;
 	static constexpr uint32_t MAX_FIRE_MELT_SOURCES = 8;
 	static constexpr uint32_t MAX_TRACKED_FIRES = 64;
 	static constexpr float FIRE_MELT_MAX_DISTANCE = 16384.0f;
@@ -48,26 +49,37 @@ private:
 	static constexpr float FIRE_MELT_SLOT_FADE = 512.0f;
 	static constexpr float FIRE_MELT_MIN_RADIUS = 16.0f;
 	static constexpr float FIRE_MELT_MAX_RADIUS = 512.0f;
-	static constexpr float FIRE_MELT_SCAN_INTERVAL = 0.25f;
-	static constexpr std::string_view FIRE_USER_FILE = "SnowCoverUser.json";
-	static constexpr uint32_t FIRE_MELT_GRACE_SCANS = 3;
 	static constexpr float FIRE_MELT_FADE_TIME = 1.0f;
-	static constexpr uint32_t FIRE_MELT_FOOTPRINT_SAMPLES = 32;
-	static constexpr float FIRE_MELT_FOOTPRINT_SMOOTHING = 0.5f;
-	static constexpr float SURVIVAL_SNOW_ON = 0.5f;
-	static constexpr float SURVIVAL_SNOW_OFF = 0.4f;
 	static constexpr float DEFAULT_ROOFTOP_SNOW = 3000.0f;
 	static constexpr float DEFAULT_ROOFTOP_HEIGHT = 192.0f;
 	static constexpr float DEFAULT_ROOFTOP_EXPOSURE = 0.7f;
-	static constexpr float MAX_ROOFTOP_SNOW = 20000.0f;
 
 public:
-	virtual inline std::string GetName() { return "Snow Cover"; }
-	virtual inline std::string GetShortName() { return "SnowCover"; }
-	virtual std::string_view GetCategory() const override { return FeatureCategories::kSkyAndWeather; }
-	inline std::string_view GetShaderDefineName() override { return "SNOW_COVER"; }
+	std::string GetName() override { return "Snow Cover"; }
+	std::string GetShortName() override { return "SnowCover"; }
+	std::string_view GetCategory() const override { return FeatureCategories::kSky; }
+	std::string_view GetShaderDefineName() override { return "SNOW_COVER"; }
 
-	bool HasShaderDefine(RE::BSShader::Type) override { return true; };
+	bool HasShaderDefine(RE::BSShader::Type type) override
+	{
+		return type == RE::BSShader::Type::Lighting || type == RE::BSShader::Type::Grass || type == RE::BSShader::Type::DistantTree || type == RE::BSShader::Type::Water || type == RE::BSShader::Type::Effect;
+	}
+
+	/** @brief Snow coverage from 0 (bare) to 1 (fully covered) at a world position, from altitude, season and current snowfall. */
+	float SnowAmountAt(const RE::NiPoint3& a_position) const;
+	/** @brief Seasonal snow from 0 to 1 at a world position, without the snowfall term, or nothing when Snow Cover is off for this worldspace. */
+	std::optional<float> SeasonalSnowAt(const RE::NiPoint3& a_position) const;
+	/** @brief Seasonal snow at a world position at the height of summer, so snow that never melts. */
+	std::optional<float> SummerSnowAt(const RE::NiPoint3& a_position) const;
+	/** @brief Upper bound of the seasonal snow over a world rectangle at a height, or nothing when Snow Cover is off or the rectangle leaves the map. */
+	std::optional<float> SeasonalSnowMaximum(float a_minX, float a_minY, float a_maxX, float a_maxY, float a_z) const;
+	/** @brief The peak winter month or the one before it. */
+	bool IsPeakWinter() const;
+	std::string GetDisplayName() override { return T("feature.snow_cover.name", "Winter Cover"); }
+	std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
+	{
+		return { T("feature.snow_cover.summary", "Seasonal snow cover, frozen lakes that actors and fire break, weather accumulation, foliage tint and melting near placed fires."), {} };
+	}
 
 	struct UserSettings
 	{
@@ -79,7 +91,7 @@ public:
 		float RooftopSnow = DEFAULT_ROOFTOP_SNOW;
 		float RooftopHeight = DEFAULT_ROOFTOP_HEIGHT;
 		float RooftopExposure = DEFAULT_ROOFTOP_EXPOSURE;
-		uint pad = 0;
+		uint Enable = 0;
 	};
 	static_assert(sizeof(UserSettings) % 16 == 0);
 
@@ -102,8 +114,6 @@ public:
 
 		float2 mapScale;
 		float2 mapOffset;
-
-		//glint
 		float ScreenSpaceScale = DEFAULT_GLINT_1;
 		float LogMicrofacetDensity = DEFAULT_GLINT_2;
 		float MicrofacetRoughness = DEFAULT_GLINT_3;
@@ -119,10 +129,9 @@ public:
 
 		float ObjectFadeEnd = DEFAULT_OBJECT_FADE_END;
 		float ObjectFadeAmount = DEFAULT_OBJECT_FADE_AMOUNT;
-		uint pad[2];
+		uint pad[2]{};
 	};
 	static_assert(sizeof(WorldSettings) % 16 == 0);
-	// Mirrors SharedData.hlsli's SnowCoverSettings; drift corrupts every struct after it.
 	static_assert(sizeof(WorldSettings) == 144);
 
 	struct FireMeltData
@@ -130,10 +139,27 @@ public:
 		uint Count = 0;
 		float Strength = 0.0f;
 		float RadiusScale = 1.0f;
-		uint pad;
-		float4 Spheres[MAX_FIRE_MELT_SOURCES];
+		uint pad = 0;
+		float4 Spheres[MAX_FIRE_MELT_SOURCES]{};
 	};
 	static_assert(sizeof(FireMeltData) == 16 + 16 * MAX_FIRE_MELT_SOURCES);
+
+	enum class LandscapeMaterialMode : uint32_t
+	{
+		Unavailable,
+		Legacy,
+		PBR,
+		Mixed
+	};
+
+	struct LandscapeGrid
+	{
+		int32_t originX = 0;
+		int32_t originY = 0;
+		uint32_t width = 0;
+		LandscapeMaterialMode mode = LandscapeMaterialMode::Unavailable;
+	};
+	static_assert(sizeof(LandscapeGrid) == 16);
 
 	struct alignas(16) PerFrame
 	{
@@ -145,9 +171,10 @@ public:
 		UserSettings settings;
 		WorldSettings wsettings;
 		FireMeltData fireMelt;
+		LandscapeGrid landscapeGrid;
 	};
 	static_assert(sizeof(PerFrame) % 16 == 0);
-	static_assert(sizeof(PerFrame) == 192 + sizeof(FireMeltData));
+	static_assert(sizeof(PerFrame) == 192 + sizeof(FireMeltData) + sizeof(LandscapeGrid));
 
 	struct FireMeltSettings
 	{
@@ -159,191 +186,152 @@ public:
 	UserSettings settings;
 	WorldSettings wsettings;
 	FireMeltSettings fireMeltSettings;
-	PerFrame perFrame;
+	bool survivalEnabled = true;
+	PerFrame perFrame{};
+	IceCover ice;
 
 	struct TrackedFire
 	{
 		RE::FormID refID = 0;
-		uint32_t cluster = 0;
-		RE::NiPoint3 sampleCenter;
-		float sampleRadius = 0.0f;
 		RE::NiPoint3 center;
 		float radius = 0.0f;
 		float strength = 0.0f;
-		uint32_t missedScans = 0;
-		uint32_t samples = 0;
+		bool seen = false;
+	};
+
+	struct FireSource
+	{
+		RE::ObjectRefHandle handle;
+		RE::FormID refID = 0;
+		const RE::NiAVObject* root = nullptr;
+		RE::NiPoint3 center;
+		const float* radius = nullptr;
 	};
 
 	struct FireCluster
 	{
 		RE::FormID refID = 0;
-		uint32_t cluster = 0;
 		RE::NiBound bound;
 		float distanceSq = 0.0f;
 	};
 
 	std::vector<TrackedFire> trackedFires;
+	std::vector<FireSource> fireSources;
 	std::vector<FireCluster> fireClusters;
 	std::vector<std::pair<float, uint32_t>> fireOrder;
 	std::unordered_map<std::string, float> fireModels;
 	std::unordered_set<std::string> userFireModels;
-	ankerl::unordered_dense::map<RE::FormID, const float*> fireBaseCache;
-	std::string fireListStatus;
-	float fireScanTimer = FIRE_MELT_SCAN_INTERVAL;
+	std::unordered_map<RE::FormID, const float*> fireBaseCache;
 	bool fireMeltSnap = true;
-	Util::FrameChecker fireMeltFrame;
 
 	void UpdateFireMelt();
-	bool ScanFireSources();
+	void UpdateFireSources();
 	void UploadFireMelt();
+	/** @brief Fire list key for a model path: lowercase, backslashes, no meshes prefix. */
+	static std::string GetFireModelKey(std::string_view a_model);
 	void LoadFireModels();
 	void SaveUserFire(const std::string& a_model, std::optional<float> a_radius);
 	void DrawFireModels();
-	static std::string GetFireModelKey(std::string_view a_model);
-	static bool IsWorldFireSource(RE::TESBoundObject* a_base);
-	static bool IsFireGeometry(RE::BSGeometry* a_geometry);
-	static void CollectFireGeometry(RE::NiAVObject* a_object, bool a_hidden, bool& a_hasFire, std::vector<RE::NiBound>& a_samples);
+	void UpdateGrassPassFlags(const float* a_lo, const float* a_hi, float a_padding);
 
-	bool survivalEnabled = true;
-	bool survivalSnowy = false;
-	float survivalSnowAmount = 0.0f;
-	RE::TESGlobal* survivalGlobal = nullptr;
-	DirectX::ScratchImage snowMapCpu;
-	std::filesystem::path snowMapCpuPath;
-
-	void UpdateSurvival();
-	void LoadSnowMapCpu();
-	float GetEnvironmentSnowAmount(const RE::NiPoint3& a_position);
-	float GetEnvironmentSnowAmount(const RE::NiPoint3& a_position, float a_altitude);
-
-	struct SnowMapLevel
-	{
-		uint32_t width = 0;
-		uint32_t height = 0;
-		std::vector<uint8_t> texels;
-	};
-	std::vector<SnowMapLevel> snowMapMax;
-
-	void BuildSnowMapMax();
-	bool GetSnowMapMax(float a_u0, float a_v0, float a_u1, float a_v1, float& a_value) const;
-	bool IsSnowFree(RE::BSRenderPass* a_pass, uint32_t a_descriptor, uint32_t a_vanillaDescriptor) const;
-
-	PerFrame GetCommonBufferData();
+	PerFrame GetCommonBufferData(bool inWorld);
 
 	std::array<winrt::com_ptr<ID3D11ShaderResourceView>, 7> views;
 
 	std::string status;
-	std::string last_worldspace;  // owned copy + content comparison; a raw editorID pointer can dangle/rehash
-	std::filesystem::path map_tex;
-	std::filesystem::path main_tex;
-	std::filesystem::path alt_tex;
-	char mapbuf[256] = "";
-	char tbuf[256] = "";
-	char altbuf[256] = "";
+	std::string lastWorldspace;
+	std::filesystem::path mapTexture;
+	std::filesystem::path mainTexture;
+	std::filesystem::path alternateTexture;
+	char mapTextureInput[256] = "";
+	char mainTextureInput[256] = "";
+	char alternateTextureInput[256] = "";
 
-	float snowing_speed = 1.0f;
-	float melting_speed = 1.0f;
+	float snowingSpeed = 1.0f;
+	float meltingSpeed = 1.0f;
 	float2 mapMin = DEFAULT_MAP_MIN;
 	float2 mapMax = DEFAULT_MAP_MAX;
 	uint MaxSummerMonth = DEFAULT_PEAK_SUMMER_MONTH;
 	uint MaxWinterMonth = DEFAULT_PEAK_WINTER_MONTH;
-	float SummerHeightOffset = DEFAULT_SUMMER_HEIGHT_OFFSET;
-	float WinterHeightOffset = DEFAULT_WINTER_HEIGHT_OFFSET;
+	float SummerHeightOffset = DEFAULT_SUMMER_SNOW_ALTITUDE;
+	float WinterHeightOffset = DEFAULT_WINTER_SNOW_ALTITUDE;
 
-	float lastHoursPassed = -1.0f;  // Calendar::GetHoursPassed() at the last accumulation step; negative = no sample yet
+	float lastGameHours = -1.0f;
+	Util::FrameChecker frame;
 	float timeSnowing = 0.0f;
 	float snowingDensity = 0.0f;
-	const char* debug_text = nullptr;
-	std::unordered_set<std::uint64_t> whitelist;
-	std::unordered_set<std::uint64_t> blacklist;
+	std::vector<RE::BSFixedString> geometryNames;
+	std::unordered_set<const char*> whitelist;
+	std::unordered_set<const char*> blacklist;
 
-	float GetSeasonalAltitude()
-	{
-		float maxMonth = static_cast<float>(std::max(MaxSummerMonth, MaxWinterMonth));
-		float minMonth = static_cast<float>(std::min(MaxSummerMonth, MaxWinterMonth));
-		// Equal months make the seasonal cycle degenerate (division by zero below); use a constant midpoint snow line.
-		if (maxMonth == minMonth)
-			return -0.5f * (SummerHeightOffset + WinterHeightOffset);
-		float summerToWinter;
-		auto month = (maxMonth + minMonth) / 2.0f;  // fallback value if calendar not exist
-		if (auto calendar = RE::Calendar::GetSingleton()) {
-			auto time = calendar->GetTime();
-			month = static_cast<float>(time.tm_mon + (time.tm_mday + (time.tm_hour + (time.tm_min + time.tm_sec / 60.0) / 60.0) / 24.0) / 32.0);
-		}
-		if (month > maxMonth) {
-			summerToWinter = (month - maxMonth) / (minMonth + 12.0f - maxMonth);
-			if (MaxWinterMonth > MaxSummerMonth)
-				summerToWinter = 1.0f - summerToWinter;
-		} else if (month < minMonth) {
-			summerToWinter = (12.0f - maxMonth + month) / (minMonth + 12.0f - maxMonth);
-			if (MaxSummerMonth > MaxWinterMonth)
-				summerToWinter = 1.0f - summerToWinter;
-		} else {
-			summerToWinter = (month - minMonth) / (maxMonth - minMonth);
-			if (MaxSummerMonth > MaxWinterMonth)
-				summerToWinter = 1.0f - summerToWinter;
-		}
+	void SetupResources() override;
+	/** @brief Applies the master switch without recompiling shaders. */
+	void Reset() override;
+	void Prepass() override;
+	/** @brief Binds snow textures for cubemap materials. */
+	void ReflectionsPrepass() override { BindSnow(); }
+	/** @brief Adds an optional snow condition to Survival Mode's region spell. */
+	void DataLoaded() override;
+	void PostPostLoad() override;
+	void GameReset() override;
+	void GameLoaded() override { ice.GameLoaded(); }
+	void ClearShaderCache() override { ice.ClearShaderCache(); }
 
-		return -std::lerp(SummerHeightOffset, WinterHeightOffset, summerToWinter);
-	}
+	void DrawSettings() override;
 
-	virtual void SetupResources();
-	virtual void Prepass() override;
-	virtual void DataLoaded() override;
-	/** @brief Drops the accumulated snowfall and restarts its clock: both belong to the session being left. */
-	virtual void GameReset() override;
-	/** @brief Restarts the snowfall clock from the loaded save's game time. */
-	virtual void GameLoaded() override
-	{
-		GameReset();
-		ice.GameLoaded();
-	}
+	void LoadSettings(json& o_json) override;
+	void SaveSettings(json& o_json) override;
 
-	virtual void DrawSettings();
-
-	virtual void LoadSettings(json& o_json) override;
-	virtual void SaveSettings(json& o_json) override;
-
-	virtual void RestoreDefaultSettings() override;
+	void RestoreDefaultSettings() override;
 	void Reload();
 	void SaveConfig();
 	void ResetWorldConfig();
-	void ReleaseTextures();
 	void UpdateMapTransform();
 
-	virtual inline void PostPostLoad() override
-	{
-		Hooks::Install();
-		ice.PostPostLoad();
-	}
-	virtual void ClearShaderCache() override { ice.ClearShaderCache(); }
+	/** @brief Returns the largest altitude-map value in a UV rectangle, or nothing when the map is not loaded or the rectangle leaves it. */
+	std::optional<float> GetSnowMapMaximum(float u0, float v0, float u1, float v1) const { return snowMap.Maximum(u0, v0, u1, v1); }
+
+private:
+	struct Hooks;
+	std::atomic<bool> active{ false };
+	bool resourcesReady = false;
+	bool texturesLoaded = false;
+	void ResetRuntimeState();
+	void BindSnow();
+	void UpdateFrame();
+	void UpdateLandscapeGrid();
+	void UpdatePassFlags(const RE::BSRenderPass* pass);
 	RE::BSEventNotifyControl ProcessEvent(const RE::TESCellFullyLoadedEvent*, RE::BSTEventSource<RE::TESCellFullyLoadedEvent>*) override;
-
-	IceCover ice;
-	std::optional<float> SeasonalSnowAt(const RE::NiPoint3& a_position);
-	std::optional<float> SummerSnowAt(const RE::NiPoint3& a_position);
-	bool IsPeakWinter() const;
-
-	void BSLightingShader_Setup(RE::BSRenderPass* Pass);
-	static bool IsHarvestableFlora(RE::TESObjectREFR* a_ref);
-	bool IsBuilding(RE::TESObjectREFR* a_ref);
-
-	ankerl::unordered_dense::map<RE::FormID, bool> buildingBaseCache;
-
-	struct Hooks
-	{
-		struct BSLightingShader_SetupGeometry
-		{
-			static void thunk(RE::BSShader* This, RE::BSRenderPass* Pass, uint32_t RenderFlags);
-			static inline REL::Relocation<decltype(thunk)> func;
-		};
-
-		static void Install()
-		{
-			stl::write_vfunc<0x6, BSLightingShader_SetupGeometry>(RE::VTABLE_BSLightingShader[0]);
-			logger::info("[SnowCover] Installed hooks");
-		}
-	};
+	std::atomic<bool> landscapeGridDirty{ true };
+	std::unique_ptr<StructuredBuffer> landscapeMaterials;
+	uint32_t landscapeMaterialCount = 0;
+	uint32_t landscapeUploadFailures = 0;
+	std::vector<RE::FormID> fireQueue;
+	std::vector<RE::FormID> fireDrain;
+	RE::BSSpinLock fireQueueLock;
+	std::atomic<bool> fireTracking{ false };
+	void QueueFireSource(RE::TESObjectREFR* a_ref);
+	void SeedFireSources();
+	RE::BSContainer::ForEachResult SeedFireSource(RE::TESObjectREFR* a_ref);
+	void DrainFireQueue();
+	void AddFireSource(RE::TESObjectREFR* a_ref);
+	std::optional<float> GetSnowEnvironment(float a_minX, float a_minY, float a_maxX, float a_maxY, float a_top) const;
+	void LoadGeometryLists();
+	void LoadWorldConfig(const json& config);
+	bool LoadTextures();
+	bool TryLoadTextures();
+	void ValidateSettings();
+	void DrawWorldSettings();
+	void DrawMaterialSettings();
+	bool IsBuilding(RE::TESObjectREFR* ref);
+	bool IsSnowFree(const RE::BSRenderPass* pass, uint32_t flags) const;
+	void UpdateSurvival();
+	void ReleaseTextures();
+	Util::HeightMap snowMap;
+	std::unordered_map<RE::FormID, bool> buildingBaseCache;
+	bool survivalSnowy = false;
+	float survivalSnowAmount = 0.0f;
+	RE::TESGlobal* survivalGlobal = nullptr;
 };
 
 #pragma warning(pop)

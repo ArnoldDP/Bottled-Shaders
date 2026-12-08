@@ -1,6 +1,7 @@
 #include "FeatureListRenderer.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cctype>
 #include <cmath>
@@ -27,6 +28,8 @@
 #include "IconsTabler.h"
 #include "Menu.h"
 #include "Menu/AdvancedSettingsRenderer.h"
+#include "Menu/Icons/helpers/IconFonts.h"
+#include "Menu/MenuIcons.h"
 #include "Menu/PresetsPageRenderer.h"
 #include "Menu/ProfilingRenderer.h"
 #include "Menu/SettingReveal.h"
@@ -40,16 +43,14 @@
 
 namespace
 {
-	constexpr size_t CORE_MENU_COUNT = 4;
-
 	bool IsCoreMenu(std::string_view menuId)
 	{
 		return menuId == MenuPageIds::kPresets || menuId == MenuPageIds::kGeneral ||
 		       menuId == MenuPageIds::kAdvanced || menuId == MenuPageIds::kCSEditor;
 	}
 
-	constexpr std::string_view kNoSettingsSectionKey = "No Settings";
-	constexpr std::string_view kPinnedSectionKey = "__Pinned";
+	constexpr std::string_view kNoSettingsSectionKey = FeatureListSections::kNoSettings;
+	constexpr std::string_view kPinnedSectionKey = FeatureListSections::kPinned;
 
 	void ExpandSectionOf(const std::string& shortName, std::map<std::string, bool>& categoryExpansionStates)
 	{
@@ -296,6 +297,110 @@ namespace
 	ImGuiSelectableFlags NavigationSelectableFlags(bool selectOnNav)
 	{
 		return ImGuiSelectableFlags_SpanAllColumns | (selectOnNav ? ImGuiSelectableFlags_SelectOnNav : ImGuiSelectableFlags_None);
+	}
+
+	constexpr std::array kNavPillOrder = { MenuPageIds::kPresets, MenuPageIds::kCSEditor, MenuPageIds::kGeneral, MenuPageIds::kAdvanced };
+
+	const char* NavPillGlyph(std::string_view id)
+	{
+		if (id == MenuPageIds::kPresets)
+			return MenuIcons::kPresets;
+		if (id == MenuPageIds::kCSEditor)
+			return MenuIcons::kCSEditor;
+		if (id == MenuPageIds::kAdvanced)
+			return MenuIcons::kAdvanced;
+		return MenuIcons::kSettings;
+	}
+
+	/** @brief One page button of the grid above the feature list: icon and label, accent-filled while its page is open. */
+	bool DrawNavPill(const FeatureListRenderer::BuiltInMenu& menu, bool selected, bool dimmed, float width, ImGuiID glideId)
+	{
+		using Constants = ThemeManager::Constants;
+		const auto glyph = Icons::TI(NavPillGlyph(menu.id));
+		const auto& style = ImGui::GetStyle();
+		const float scale = Util::GetUIScale();
+
+		ImGui::PushID(menu.id.data(), menu.id.data() + menu.id.size());
+		const bool clicked = ImGui::InvisibleButton("##NavPill", ImVec2(width, ImGui::GetFrameHeight()));
+		const bool hovered = ImGui::IsItemHovered();
+		if (hovered && !dimmed)
+			ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
+		auto* drawList = ImGui::GetWindowDrawList();
+		const ImVec2 min = ImGui::GetItemRectMin();
+		const ImVec2 max = ImGui::GetItemRectMax();
+		const float rounding = style.FrameRounding;
+		drawList->AddRectFilled(min, max, ImGui::GetColorU32(ImGuiCol_FrameBg), rounding);
+		const auto blend = Util::Anim::ItemBlend(ImGui::GetItemID(), hovered && !dimmed, ImGui::IsItemActive(), selected);
+		if (blend.hover > 0.0f)
+			drawList->AddRectFilled(min, max, ImGui::GetColorU32(ImGuiCol_HeaderHovered, blend.hover), rounding);
+		if (blend.press > 0.0f)
+			drawList->AddRectFilled(min, max, ImGui::GetColorU32(ImGuiCol_HeaderActive, blend.press), rounding);
+		if (selected || blend.selected > 0.0f) {
+			const auto pill = selected ? Util::Anim::SelectionGlide(glideId, min, max) : Util::Anim::GlideRect{ min, max };
+			const float alpha = selected ? 1.0f : blend.selected;
+			ImVec4 accent = Util::Colors::GetAccent();
+			accent.w = Constants::SELECTED_FILL_ALPHA * alpha;
+			drawList->AddRectFilled(pill.min, pill.max, ImGui::GetColorU32(accent), rounding);
+			accent.w = Constants::SELECTED_OUTLINE_ALPHA * alpha;
+			const float stroke = Constants::NAV_PILL_OUTLINE_WIDTH * scale;
+			const float half = stroke * 0.5f;
+			drawList->AddRect(ImVec2(pill.min.x + half, pill.min.y + half), ImVec2(pill.max.x - half, pill.max.y - half),
+				ImGui::GetColorU32(accent), std::max(0.0f, rounding - half), ImDrawFlags_None, stroke);
+		}
+
+		const ImVec4 textColor = ImGui::GetStyleColorVec4(dimmed ? ImGuiCol_TextDisabled : ImGuiCol_Text);
+		const ImVec4 iconColor = dimmed ? textColor : Util::Colors::GetAccent();
+		const float fontSize = ImGui::GetFontSize();
+		const float lineHeight = ImGui::GetTextLineHeight();
+		const float available = std::max(0.0f, (max.x - min.x) - style.FramePadding.x * 2.0f);
+		const float iconSize = std::min(lineHeight, available);
+		const float iconWidth = iconSize + Constants::ICON_LABEL_GAP * scale;
+		const float labelWidth = ImGui::CalcTextSize(menu.name.c_str()).x;
+		const float textWidth = std::max(0.0f, available - iconWidth);
+		const float fit = labelWidth > textWidth && labelWidth > 0.0f ? textWidth / labelWidth : 1.0f;
+		const bool iconOnly = fit < Constants::NAV_PILL_MIN_CONTENT_SCALE;
+		float x = iconOnly ? min.x + ((max.x - min.x) - iconSize) * 0.5f : min.x + style.FramePadding.x;
+
+		drawList->PushClipRect(min, max, true);
+		Icons::DrawCenteredGlyph(drawList, ImVec2(x, min.y), ImVec2(iconSize, max.y - min.y), fontSize * iconSize / lineHeight, glyph, ImGui::GetColorU32(iconColor));
+		if (!iconOnly) {
+			x += iconWidth;
+			const float textY = min.y + (max.y - min.y) * 0.5f - Util::GetTextInkCenterY() * fit;
+			drawList->AddText(ImGui::GetFont(), fontSize * fit, ImVec2(x, textY), ImGui::GetColorU32(textColor), menu.name.c_str());
+		}
+		drawList->PopClipRect();
+		if (iconOnly && hovered)
+			ImGui::SetTooltip("%s", menu.name.c_str());
+		ImGui::PopID();
+		return clicked;
+	}
+
+	/** @brief Fills a feature row that holds edits with a tint that ramps in from the left and fades out to the right. */
+	void DrawEditedRowFill(ImDrawList* drawList, const ImVec2& min, const ImVec2& max, const ImVec4& color)
+	{
+		using Constants = ThemeManager::Constants;
+		const float fade = std::min(ImGui::GetTextLineHeight(), (max.x - min.x) * Constants::FEATURE_ROW_EDIT_FADE_LIMIT);
+		const float peak = min.x + fade;
+		const float radius = std::min({ ImGui::GetStyle().FrameRounding, fade, (max.y - min.y) * 0.5f });
+		const int first = drawList->VtxBuffer.Size;
+		drawList->PathLineTo({ peak, min.y });
+		drawList->PathArcToFast({ max.x - radius, min.y + radius }, radius, 9, 12);
+		drawList->PathArcToFast({ max.x - radius, max.y - radius }, radius, 0, 3);
+		drawList->PathLineTo({ peak, max.y });
+		drawList->PathArcToFast({ min.x + radius, max.y - radius }, radius, 3, 6);
+		drawList->PathArcToFast({ min.x + radius, min.y + radius }, radius, 6, 9);
+		drawList->PathFillConvex(ImGui::GetColorU32(ImVec4(color.x, color.y, color.z, color.w * Constants::LIST_HIGHLIGHT_FILL_ALPHA)));
+		drawList->AddRect(min, max, ImGui::GetColorU32(ImVec4(color.x, color.y, color.z, color.w * Constants::FEATURE_ROW_EDIT_ALPHA)),
+			radius, ImDrawFlags_None, Constants::NAV_PILL_OUTLINE_WIDTH * Util::GetUIScale());
+		for (int i = first; i < drawList->VtxBuffer.Size; ++i) {
+			auto& vertex = drawList->VtxBuffer[i];
+			const float x = vertex.pos.x;
+			const float strength = x < peak ? std::lerp(0.5f, 1.0f, ImSaturate((x - min.x) / std::max(1.0f, fade))) :
+			                                  ImSaturate((max.x - x) / std::max(1.0f, max.x - peak));
+			const auto alpha = static_cast<ImU32>(static_cast<float>(vertex.col >> IM_COL32_A_SHIFT) * strength);
+			vertex.col = (vertex.col & ~IM_COL32_A_MASK) | (alpha << IM_COL32_A_SHIFT);
+		}
 	}
 
 	struct SearchHit
@@ -918,6 +1023,45 @@ bool FeatureListRenderer::RenderNavigation(
 	const Hooks& hooks)
 {
 	bool selectionMade = false;
+	const std::string currentKey = selectedMenu < menuList.size() ? EntryKey(menuList[selectedMenu]) : std::string();
+	const auto& style = ImGui::GetStyle();
+
+	{
+		MenuFonts::FontRoleGuard fontGuard(Menu::FontRole::Subheading);
+		const float gap = style.ItemSpacing.y;
+		const float pillWidth = std::max(1.0f, std::floor((ImGui::GetContentRegionAvail().x - gap) * 0.5f));
+		const ImGuiID glideId = ImGui::GetID("##NavPillGlide");
+		for (size_t slot = 0; slot < kNavPillOrder.size(); ++slot) {
+			if (slot % 2 != 0)
+				ImGui::SameLine(0.0f, gap);
+			const auto found = std::ranges::find_if(menuList, [&](const MenuFuncInfo& entry) {
+				const auto* menu = std::get_if<BuiltInMenu>(&entry);
+				return menu && menu->id == kNavPillOrder[slot];
+			});
+			if (found == menuList.end()) {
+				ImGui::Dummy(ImVec2(pillWidth, ImGui::GetFrameHeight()));
+				continue;
+			}
+			const auto& menu = std::get<BuiltInMenu>(*found);
+			const std::string key = BuiltInEntryKey(menu.id);
+			if (menu.id == MenuPageIds::kCSEditor) {
+				const bool canOpenEditor = EditorWindow::CanBeOpen();
+				if (DrawNavPill(menu, false, !canOpenEditor, pillWidth, glideId)) {
+					if (canOpenEditor)
+						CSEditor::OpenEditorWindow();
+					else
+						EditorWindow::GetSingleton()->WarnOpeningBlocked();
+				}
+				Util::HoverTip(canOpenEditor ? T("menu.features.cs_editor_tooltip", "Opens the CS Editor window") :
+				                               T("menu.features.cs_editor_needs_save", "Load a save to open the CS Editor"));
+			} else if (DrawNavPill(menu, key == currentKey, false, pillWidth, glideId)) {
+				selectedMenu = static_cast<size_t>(std::distance(menuList.begin(), found));
+				g_selectedEntryKey = key;
+				selectionMade = true;
+			}
+		}
+	}
+	ImGui::Spacing();
 
 	if (Util::DrawFeatureSearchBar(featureSearch, 0.0f, focusSearch) && !featureSearch.empty()) {
 		const auto first = std::ranges::find_if(menuList, [](const MenuFuncInfo& entry) { return std::holds_alternative<Feature*>(entry); });
@@ -934,26 +1078,16 @@ bool FeatureListRenderer::RenderNavigation(
 	}
 	focusSearch = false;
 
-	const std::string currentKey = selectedMenu < menuList.size() ? EntryKey(menuList[selectedMenu]) : std::string();
 	const bool selectOnNav = !inPopup;
-	const auto& style = ImGui::GetStyle();
-	{
-		MenuFonts::FontRoleGuard fontGuard(Menu::FontRole::Heading);
-		g_headerLabelInset = Util::CategoryLabelInset();
-	}
-
-	float footerHeight = 0.0f;
-	{
-		MenuFonts::FontRoleGuard fontGuard(Menu::FontRole::Subheading);
-		footerHeight = style.ItemSpacing.y * 2.0f + 1.0f + ImGui::GetTextLineHeightWithSpacing() * static_cast<float>(CORE_MENU_COUNT);
-	}
+	g_headerLabelInset = Util::CategoryLabelInset();
+	globals::state->PrimeUserEdits();
 
 	auto isCoreEntry = [](const MenuFuncInfo& entry) {
 		const auto* menu = std::get_if<BuiltInMenu>(&entry);
 		return menu && IsCoreMenu(menu->id);
 	};
 
-	if (ImGui::BeginChild("##FeatureNavList", ImVec2(0.0f, -footerHeight), ImGuiChildFlags_NavFlattened)) {
+	if (ImGui::BeginChild("##FeatureNavList", ImVec2(0.0f, 0.0f), ImGuiChildFlags_NavFlattened)) {
 		bool anyFeature = false;
 		for (size_t i = 0; i < menuList.size(); i++) {
 			if (isCoreEntry(menuList[i]))
@@ -971,12 +1105,6 @@ bool FeatureListRenderer::RenderNavigation(
 		}
 	}
 	ImGui::EndChild();
-
-	ImGui::Separator();
-	for (size_t i = 0; i < menuList.size(); i++) {
-		if (isCoreEntry(menuList[i]))
-			std::visit(ListMenuVisitor{ i, selectedMenu, categoryExpansionStates, currentKey, selectOnNav, selectionMade, hooks }, menuList[i]);
-	}
 
 	return selectionMade;
 }
@@ -1240,6 +1368,13 @@ void FeatureListRenderer::ListMenuVisitor::DrawFeatureRow(Feature* feat, bool in
 	// The row's text lines up with the category label above it; the highlight still spans the whole row
 	const float rowTextInset = ListRowTextInset();
 	ImGui::SetCursorPosX(ImGui::GetCursorPosX() + rowTextInset);
+	const bool edited = isLoaded && !isDisabled && globals::state->HasUserEdits(feat);
+	auto* drawList = ImGui::GetWindowDrawList();
+	static ImDrawListSplitter editedRowSplitter;
+	if (edited) {
+		editedRowSplitter.Split(drawList, 2);
+		editedRowSplitter.SetCurrentChannel(drawList, 1);
+	}
 	ImGui::PushStyleColor(ImGuiCol_Text, textColor);
 	// The ID comes from the short name, so it survives a language change.
 	if (Util::Selectable(std::format("{} ###Row", feat->GetDisplayName()).c_str(), key == currentKey, NavigationSelectableFlags(selectOnNav && !isUtility))) {
@@ -1251,6 +1386,11 @@ void FeatureListRenderer::ListMenuVisitor::DrawFeatureRow(Feature* feat, bool in
 		}
 	}
 	ImGui::PopStyleColor();
+	if (edited) {
+		editedRowSplitter.SetCurrentChannel(drawList, 0);
+		DrawEditedRowFill(drawList, ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), Util::Colors::GetSuccess());
+		editedRowSplitter.Merge(drawList);
+	}
 	if (g_scrollToSelection && key == currentKey && !ImGui::IsItemVisible())
 		ImGui::SetScrollHereY();
 	const float rowHeight = ImGui::GetItemRectSize().y;

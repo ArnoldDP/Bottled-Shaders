@@ -72,10 +72,6 @@ float2 UpsampleCapsuleOcclusion(uint2 pixel)
 #	include "Skylighting/Skylighting.hlsli"
 #endif
 
-#if defined(SSR)
-#	include "NRD/NRDReblurSH.hlsli"
-#endif
-
 #if defined(DEBUG_VIEW)
 cbuffer DeferredDebugCB : register(b13)
 {
@@ -89,6 +85,20 @@ float GetSpecularOcclusionFromAmbientOcclusion(float NdotV, float ao, float roug
 	return saturate(pow(abs(NdotV + ao), exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
 }
 
+#if defined(RADIANCE_REFLECTIONS)
+// Radiance Reflections at full resolution: rgb traced specular radiance already weighted by its
+// confidence (linear), w the weight left for the cubemap (lowered where rays hit the back of a
+// surface). Bound only while it reflects; an unbound slot reports zero size.
+Texture2D<float4> RrTexture : register(t27);
+
+bool RrActive()
+{
+	uint w, h;
+	RrTexture.GetDimensions(w, h);
+	return w > 0;
+}
+#endif
+
 #if defined(RADIANCE_CASCADES)
 // Radiance Cascades GI at full resolution: rgb irradiance / pi (linear), AO in w. Bound only while
 // it lights the scene; an unbound slot reports zero size, which turns the whole path off.
@@ -101,19 +111,6 @@ bool RcActive()
 	return w > 0;
 }
 
-#if defined(RADIANCE_REFLECTIONS)
-// Radiance Reflections at full resolution: rgb traced specular radiance already weighted by its
-// confidence (linear), w the weight left for the cubemap (lowered where rays hit the back of a
-// surface). Bound only while it reflects (Screen Space Reflections off); an unbound slot reports zero size.
-Texture2D<float4> RrTexture : register(t27);
-
-bool RrActive()
-{
-	uint w, h;
-	RrTexture.GetDimensions(w, h);
-	return w > 0;
-}
-#endif
 // Visibility of the game's ambient traced by Radiance Cascades; bound only while it stands in for the AO there.
 Texture2D<unorm float3> RcAmbientTexture : register(t9);
 
@@ -150,16 +147,6 @@ float4 SampleRcSkin(uint2 pixCoord, out float3 ambient)
 	}
 	ambient /= max(totalWeight, EPSILON_DIVISION);
 	return sum / max(totalWeight, EPSILON_DIVISION);
-}
-#endif
-
-#if defined(SSR)
-Texture2D<float4> SsrTexture : register(t13);
-
-void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out float normHitDist)
-{
-	float4 data = SsrTexture[pixCoord];
-	REBLUR_BackEnd_UnpackRadianceAndNormHitDist(data, specularRadiance, normHitDist);
 }
 #endif
 
@@ -231,21 +218,13 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 	float3 reflectance = ReflectanceTexture[dispatchID.xy];
 	const bool hasReflectance = any(reflectance > 0.0);
 	bool needsCubemapSpecular = hasReflectance;
-#	if defined(SSR)
-	float3 tracedSpecular = 0.0;
-	float tracedAvailability = 0.0;
-	if (hasReflectance && SharedData::ssrSettings.Enabled != 0) {
-		float specNormHitDist;
-		SampleSSRTracedSpecular(dispatchID.xy, tracedSpecular, specNormHitDist);
-		tracedAvailability = saturate(specNormHitDist / NRD_EPS);
-#		if !defined(DEBUG_VIEW)
-		needsCubemapSpecular = tracedAvailability < 1.0;
-#		endif
-	}
-#	endif
 #endif
 
 	const bool notSky = abs(depth - FrameBuffer::FarPlaneDepth()) > 1e-6;
+#if defined(IBL)
+	// Eyes (mask profile 4) take the game's ambient and reflections, as in Lighting.hlsl.
+	const bool iblLit = SharedData::iblSettings.EnableIBL && MasksTexture[dispatchID.xy].y < 3.5;
+#endif
 #if defined(RADIANCE_CASCADES)
 	const bool rcActive = notSky && RcActive();
 #endif
@@ -303,7 +282,7 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 		float3 directionalAmbientColor = 0;
 
 #	if defined(IBL)
-		if (SharedData::iblSettings.EnableIBL) {
+		if (iblLit) {
 			float3 vanillaDALC = Color::Ambient(max(0, SharedData::GetAmbient(normalWS)));
 
 #		if defined(SKYLIGHTING)
@@ -338,8 +317,8 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 			maxScale = min(maxScale, diffuseColor.z / directionalAmbientColor.z);
 		directionalAmbientColor *= maxScale;
 
+		// What remains is direct light, already shadowed by its own shadow maps; AO only occludes the ambient.
 		diffuseColor = max(0.0, diffuseColor - directionalAmbientColor);
-		diffuseColor = ColorManagement::SceneColor::ScaleByLinear(diffuseColor, sqrt(multiBounceAo));
 #	if defined(CAPSULE_SHADOWS)
 		diffuseColor = ColorManagement::SceneColor::ScaleByLinear(diffuseColor, capsuleVisibility.y);
 #	endif
@@ -391,7 +370,7 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 #	endif
 
 #	if defined(IBL)
-			if (SharedData::iblSettings.EnableIBL) {
+			if (iblLit) {
 				float3 envSample = EnvTexture.SampleLevel(LinearSampler, R, level);
 				float3 fullSample = EnvReflectionsTexture.SampleLevel(LinearSampler, R, level);
 				float3 envSpecular, skySpecular;
@@ -464,18 +443,6 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 #	endif
 		}
 
-#	if defined(SSR)
-		if (SharedData::ssrSettings.Enabled != 0)
-			finalIrradiance = lerp(finalIrradiance * SharedData::ssrSettings.SpecCubemapMult, tracedSpecular, tracedAvailability);
-#	endif
-
-#	if defined(RADIANCE_REFLECTIONS)
-		if (RrActive()) {
-			const float4 rr = RrTexture[dispatchID.xy];
-			finalIrradiance = finalIrradiance * rr.a + rr.rgb;
-		}
-#	endif
-
 #	if defined(RADIANCE_CASCADES)
 		if (rcActive)
 			finalIrradiance *= GetSpecularOcclusionFromAmbientOcclusion(saturate(dot(normalWS, V)), ao, roughness);
@@ -485,6 +452,14 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 #		endif
 #	elif defined(CAPSULE_SHADOWS)
 		finalIrradiance *= capsuleVisibility.x;
+#	endif
+
+#	if defined(RADIANCE_REFLECTIONS)
+		// Traced and probe light carry their own visibility; only the cubemap share takes the occlusion above.
+		if (RrActive()) {
+			const float4 rr = RrTexture[dispatchID.xy];
+			finalIrradiance = finalIrradiance * rr.a + rr.rgb;
+		}
 #	endif
 
 		color += reflectance * finalIrradiance;
@@ -544,10 +519,8 @@ void SampleSSRTracedSpecular(uint2 pixCoord, out float3 specularRadiance, out fl
 			color = 0;
 #	endif
 		} else if (DebugView == 9) {
-#	if defined(SSR)
-			float normHitDist;
-			REBLUR_BackEnd_UnpackRadianceAndNormHitDist(SsrTexture[dispatchID.xy], color, normHitDist);
-			color = ColorManagement::LinearToScene(max(color, 0));
+#	if defined(RADIANCE_REFLECTIONS)
+			color = RrActive() ? ColorManagement::LinearToScene(max(RrTexture[dispatchID.xy].rgb, 0)) : 0;
 #	else
 			color = 0;
 #	endif

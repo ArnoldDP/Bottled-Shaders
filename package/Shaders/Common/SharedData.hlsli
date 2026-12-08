@@ -436,14 +436,6 @@ namespace SharedData
 		uint3 _padding;
 	};
 
-	struct SSRSettings
-	{
-		uint Enabled;
-		float SpecularMult;
-		float SpecCubemapMult;
-		uint pad0;
-	};
-
 	struct FireColorSettings
 	{
 		float ColorPreservation;
@@ -618,6 +610,9 @@ namespace SharedData
 		float FireMeltRadiusScale;
 		uint pad3;
 		float4 FireMeltSpheres[8];
+		int2 LandscapeGridOrigin;
+		uint LandscapeGridWidth;
+		uint LandscapeMaterialMode;
 	};
 
 	struct VolumetricLightingSettings
@@ -800,7 +795,8 @@ namespace SharedData
 		float CausticsDispersion;
 		float ParallaxStrength;
 		uint ParallaxQuality;
-		float2 pad0;
+		uint TracedReflections;
+		float pad0;
 	};
 
 	struct EyeShadingSettings
@@ -848,13 +844,6 @@ namespace SharedData
 		row_major float4x4 ViewProjInverse;
 	};
 
-	struct MeshQualitySettings
-	{
-		float AlphaCoverageStrength;
-		float ShadowTerminatorStrength;
-		float2 pad;
-	};
-
 	struct RadianceCascadesSettings
 	{
 		uint ReplaceAmbient;
@@ -891,7 +880,6 @@ namespace SharedData
 		RainRefractionSettings rainRefractionSettings;
 		NightEyeSettings nightEyeSettings;
 		ProceduralNightSkySettings proceduralNightSkySettings;
-		SSRSettings ssrSettings;
 		FireColorSettings fireColorSettings;
 		PhysSkyData physSkyData;
 		ViewAtmosphereSettings viewAtmosphereSettings;
@@ -899,7 +887,6 @@ namespace SharedData
 		EyeShadingSettings eyeShadingSettings;
 		IceCoverSettings iceCoverSettings;
 		WaterEffectsSettings waterEffectsSettings;
-		MeshQualitySettings meshQualitySettings;
 		RadianceCascadesSettings radianceCascadesSettings;
 	};
 

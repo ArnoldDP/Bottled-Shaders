@@ -30,8 +30,6 @@
 #include "Features/LandscapeSeams.h"
 #include "Features/LightLimitFix.h"
 #include "Features/LinearLighting.h"
-#include "Features/MeshQuality.h"
-#include "Features/NRD.h"
 #include "Features/NightEye.h"
 #include "Features/ParticleSim.h"
 #include "Features/PerformanceOverlay.h"
@@ -46,11 +44,9 @@
 #include "Features/ReverseZ.h"
 #include "Features/RadianceCascades.h"
 #include "Features/RadianceReflections.h"
-#include "Features/ScreenSpaceReflections.h"
 #include "Features/ScreenSpaceShadows.h"
 #include "Features/ScreenshotFeature.h"
 #include "Features/Skin.h"
-#include "Features/SoftBodyPhysics.h"
 #include "Features/SkySync.h"
 #include "Features/Skylighting.h"
 #include "Features/SnowCover.h"
@@ -105,10 +101,8 @@ namespace globals
 		InteriorSun interiorSun{};
 		PhysicalSky physicalSky{};
 		RainRefraction rainRefraction{};
-		NRD nrd{};
 		RadianceCascades radianceCascades{};
 		RadianceReflections radianceReflections{};
-		ScreenSpaceReflections screenSpaceReflections{};
 		ScreenSpaceShadows screenSpaceShadows{};
 		Skylighting skylighting{};
 		TerrainVariation terrainVariation{};
@@ -140,7 +134,6 @@ namespace globals
 		TruePBR truePBR{};
 		PostProcessing postProcessing{};
 		Skin skin{};
-		SoftBodyPhysics softBodyPhysics{};
 		SnowCover snowCover{};
 		ParticleSim particleSim{};
 		ProceduralLightning proceduralLightning{};
@@ -153,7 +146,6 @@ namespace globals
 		NightEye nightEye{};
 		FurShells furShells{};
 		DetailMaps detailMaps{};
-		MeshQuality meshQuality{};
 		LandscapeSeams landscapeSeams{};
 		SnowDeformation snowDeformation{};
 		SceneManager sceneManager{};
