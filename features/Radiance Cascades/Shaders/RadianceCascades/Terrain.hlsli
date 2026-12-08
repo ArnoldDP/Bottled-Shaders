@@ -22,35 +22,17 @@ static const uint kTerrainSteps = 12;
 static const float kTerrainFirstStep = 64.0;
 static const float kTerrainStepGrowth = 1.5;    // 12 steps reach about 8000 game units
 static const float kTerrainHitDepth = 24.0;     // how far below the heightfield a sample must be to count as a hit
-static const float kTerrainStartDepth = 128.0;  // origins further below it are under a bridge or in a cave: no trace
+static const float kTerrainStartDepth = 128.0;  // depth below it over which an origin's trace fades out, since it is under a bridge or in a cave
 
-// Linear albedo of the surfaces off-screen light bounces from around camera-relative world position
-// positionMS: the albedo map's top-down average of what the screen has shown there (AlbedoMapCS),
-// filled in by the smoothed screen-wide average where it has seen too little, or the Bounce Albedo
-// setting when nothing is measured.
+// Linear albedo off-screen light bounces from: the smoothed screen-wide average (one value everywhere, so rays never pick up per-cell contrast), or Bounce Albedo when not measured.
 float3 BounceAlbedoAt(float3 positionMS)
 {
 	float3 albedo = ColorManagement::SceneToLinear(FarBounce.xxx);
-	[branch] if (GroundAlbedoMip != 0)
+	[branch] if (MeasureAlbedo != 0)
 	{
 		const float4 screen = AlbedoMap.Load(int3(0, kAlbedoCells, 0));
 		if (screen.a > 1e-4)
 			albedo = screen.rgb;
-		const float2 grid = (positionMS.xy + FrameBuffer::CameraPosAdjust.xy) / kAlbedoCellSize - 0.5;
-		const int2 base = (int2)floor(grid);
-		const float2 f = grid - base;
-		float4 sum = 0;
-		[unroll] for (uint k = 0; k < 4; ++k)
-		{
-			const int2 cell = base + int2(k & 1, k >> 1);
-			const float w = ((k & 1) ? f.x : 1 - f.x) * ((k >> 1) ? f.y : 1 - f.y);
-			if (AlbedoCellInMap(cell)) {
-				const float4 stored = AlbedoMap.Load(int3(AlbedoTexel(cell), 0));
-				const float confidence = saturate(stored.a / kAlbedoConfident);
-				sum += w * float4(stored.rgb * confidence, confidence);
-			}
-		}
-		albedo = sum.rgb + saturate(1.0 - sum.a) * albedo;
 	}
 	return albedo;
 }
@@ -77,17 +59,20 @@ float3 TerrainNormalAt(float2 xyWS, float spacing)
 	return normalize(float3((h.y - h.x) / (2.0 * texel.x), (h.w - h.z) / (2.0 * texel.y), 1.0));
 }
 
-// Marches from originWS along directionWS with growing steps; on a hit, hitWS is the surface point
-// between the last sample above the heightfield and the first one below it.
-bool TraceTerrain(float3 originWS, float3 directionWS, out float3 hitWS)
+// Marches from originWS, lifted onto the heightfield when below it, along directionWS with growing steps; on a hit, hitWS is the surface point
+// between the last sample above the heightfield and the first one below it. weight fades the trace out as the origin sinks under the heightfield;
+// stepJitter in [0, 1) shifts the steps by up to one growth factor so the hit's jumps between ridges dither out over frames.
+bool TraceTerrain(float3 originWS, float3 directionWS, float stepJitter, out float3 hitWS, out float weight)
 {
 	hitWS = 0;
-	float previousGap = originWS.z - TerrainHeightAt(originWS.xy);
-	if (previousGap < -kTerrainStartDepth)
+	const float startGap = originWS.z - TerrainHeightAt(originWS.xy);
+	weight = saturate(1.0 + startGap / kTerrainStartDepth);
+	if (weight <= 0)
 		return false;
-	previousGap = max(previousGap, 0.0);
+	originWS.z -= min(startGap, 0.0);
+	float previousGap = max(startGap, 0.0);
 	float previousT = 0;
-	float t = kTerrainFirstStep;
+	float t = kTerrainFirstStep * pow(kTerrainStepGrowth, -stepJitter);
 	[loop] for (uint i = 0; i < kTerrainSteps; ++i)
 	{
 		const float3 p = originWS + directionWS * t;

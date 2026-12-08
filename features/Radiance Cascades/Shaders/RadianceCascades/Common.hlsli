@@ -60,7 +60,7 @@ cbuffer RCPerPass : register(b1)
 	float DetailAOHistory;  // share of last frame's traced AO kept; 0 without usable history
 
 	uint FarTerrain;            // kTerrainHeight, kTerrainSunProbes: what the off-screen terrain trace has bound
-	uint GroundAlbedoMip;       // 1x1 mip of the on-screen albedo average; 0 when the bounce albedo is not measured (no albedo map either)
+	uint MeasureAlbedo;         // 1 when the albedo map is measured from the screen, 0 when the Bounce Albedo setting stands in
 	float2 TerrainHeightRange;  // world z of heightmap values 0 and 1
 
 	float InteriorReach;  // indoors, distance past which the screen trace leaves light to the interior probes; 0 = no limit
@@ -78,6 +78,9 @@ static const uint kTerrainHeight = 1;
 static const uint kTerrainSunProbes = 2;
 static const uint3 kSkyDims = uint3(256, 256, 128);                // Mirrors Skylighting::ARRAY_DIM.
 static const float3 kSkyVolumeSize = 10000.0 * float3(1, 1, 0.5);  // Mirrors Skylighting::ARRAY_SIZE.
+
+// Skylighting cells the far grid starts before the volume's edge, so far cells stay on world-aligned boundaries as the volume scrolls.
+uint3 FarPhase() { return SharedData::skylightingSettings.ArrayOrigin.xyz & (kSkyDims / FarDims - 1); }
 static const uint kProbeSpacing0 = 2;
 static const uint kTile0 = 2;
 uint ProbeSpacing0() { return kProbeSpacing0; }

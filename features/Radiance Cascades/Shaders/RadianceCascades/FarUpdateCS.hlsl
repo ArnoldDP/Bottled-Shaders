@@ -36,6 +36,7 @@ static const float3 kRays[kRayCount] = {
 };
 static const uint kRaySteps = 5;
 static const float kRayDistances[kRaySteps] = { 2, 4, 7, 11, 16 };  // Skylighting cells, about 40 game units each
+static const float kReachBand = 3.0;                                 // cells over which a ray's reach fades out
 
 float SunVisibility(int3 cellID)
 {
@@ -49,7 +50,7 @@ float SunVisibility(int3 cellID)
 
 	// The 2x2x2 Skylighting cells at the centre of this far cell's footprint.
 	const uint div = kSkyDims.x / FarDims.x;
-	const int3 base = (int3)(dtid * div + div / 2) - 1;
+	const int3 base = (int3)(dtid * div + div / 2) - 1 - (int3)FarPhase();
 
 	[branch] if ((FarTerrain & kTerrainHeight) != 0)
 	{
@@ -82,9 +83,13 @@ float SunVisibility(int3 cellID)
 	[unroll] for (uint r = 0; r < kRayCount; ++r)
 	{
 		const float3 ray = kRays[r];
+		// Rays reach as far as the cell sees open sky above them, so they stop at the walls of a covered passage instead of crossing them.
+		const float3 tilt = normalize(ray + float3(0, 0, 1.001));
+		const float open = saturate(SphericalHarmonics::FuncProductIntegral(sky, SphericalHarmonics::EvaluateCosineLobe(tilt)) * Math::INV_PI);
+		const float reach = lerp(kRayDistances[0], kRayDistances[kRaySteps - 1], open);
 		float lit = sun;
-		[loop] for (uint s = 0; s < kRaySteps && lit < 0.99; ++s)
-			lit = max(lit, SunVisibility((int3)floor(centre + ray * kRayDistances[s])));
+		[loop] for (uint s = 0; s < kRaySteps && lit < 0.99 && kRayDistances[s] < reach + kReachBand; ++s)
+			lit = max(lit, SunVisibility((int3)floor(centre + ray * kRayDistances[s])) * saturate(1.0 + (reach - kRayDistances[s]) / kReachBand));
 		const float3 facing = float3(-ray.xy, 1.0 - ray.z);
 		const float facingLength = length(facing);
 		const float3 surfaceNormal = facingLength > 1e-3 ? facing / max(facingLength, 1e-3) : -ray;

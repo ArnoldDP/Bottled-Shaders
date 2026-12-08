@@ -200,7 +200,7 @@ private:
 		uint DetailAO;
 		float DetailAOHistory;
 		uint FarTerrain;
-		uint GroundAlbedoMip;
+		uint MeasureAlbedo;
 		float TerrainHeightRange[2];
 		float InteriorReach;
 		float _padReach[3];
@@ -277,9 +277,6 @@ private:
 	eastl::unique_ptr<Texture2D> texRadiance = nullptr;  ///< Half res lit radiance with a mip chain.
 	winrt::com_ptr<ID3D11UnorderedAccessView> uavRadianceMips[kRadianceMips];
 	winrt::com_ptr<ID3D11ShaderResourceView> srvRadianceMips[kRadianceMips];
-	eastl::unique_ptr<Texture2D> texGroundAlbedo = nullptr;  ///< Half res albedo weighted toward ground, with a full mip chain down to its average.
-	winrt::com_ptr<ID3D11UnorderedAccessView> uavGroundAlbedoMip0 = nullptr;
-	uint groundAlbedoMips = 0;
 	eastl::unique_ptr<Texture2D> texCascade[2] = { nullptr, nullptr };        ///< Ping-pong merged cascades.
 	eastl::unique_ptr<Texture2D> texCascadeMoment[2] = { nullptr, nullptr };  ///< Ping-pong direction of the merged light, alongside texCascade.
 	eastl::unique_ptr<Texture2D> texCascadeShare[2] = { nullptr, nullptr };
@@ -320,7 +317,7 @@ private:
 	winrt::com_ptr<ID3D11ComputeShader> farCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> albedoSplatCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> albedoMapCS = nullptr;
-	eastl::unique_ptr<Texture2D> texAlbedoSplat = nullptr;                ///< Per-frame fixed-point albedo sums, five texels per map cell.
+	eastl::unique_ptr<Texture2D> texAlbedoSplat = nullptr;                ///< Per-frame fixed-point albedo sums, five texels per map cell, plus a row for the screen totals.
 	eastl::unique_ptr<Texture2D> texAlbedoMap[2] = { nullptr, nullptr };  ///< Ping-pong top-down albedo per world cell, plus a row for the screen-wide average.
 	int albedoMapCurrent = 0;                                             ///< Which albedo map holds this frame's result.
 	int albedoOrigin[2] = { 0, 0 };                                       ///< World cell of the map's lowest corner when it was last updated.

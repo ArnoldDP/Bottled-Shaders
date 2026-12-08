@@ -1,14 +1,13 @@
 // Albedo map update: each cell keeps a running average of the albedo the screen has shown inside it,
 // so off-screen light bounces from the colour of the ground actually there (snow, rock, grass) and it
 // stays put as the camera turns away. Frames count by how much of the cell they saw away from the screen
-// border; readers (Terrain.hlsli) fill low-weight cells from the screen-wide average smoothed in row kAlbedoCells.
+// border; readers (Terrain.hlsli) fill low-weight cells from the screen-wide average (the splat's screen totals) smoothed in row kAlbedoCells.
 // The map is toroidal around the camera: a texel that now stands for another world cell starts over.
 
 #include "RadianceCascades/Common.hlsli"
 
 Texture2D<float4> PrevMap : register(t0);
 Texture2D<uint> Splat : register(t1);
-Texture2D<float4> GroundAlbedo : register(t2);  // screen-wide average at mip GroundAlbedoMip (PrepCS)
 
 RWTexture2D<float4> OutMap : register(u0);  // rgb: average albedo, a: accumulated frame weight (kAlbedoHistory at most)
 
@@ -26,9 +25,9 @@ int2 TexelCell(int2 texel, int2 origin)
 		if (dtid.x != 0)
 			return;
 		float4 screen = reset ? 0 : PrevMap[int2(0, kAlbedoCells)];
-		const float4 ground = GroundAlbedo.Load(int3(0, 0, GroundAlbedoMip));
-		if (ground.a > 1e-4) {
-			const float3 frame = ground.rgb / ground.a;
+		const uint4 total = uint4(Splat[uint2(0, kAlbedoCells)], Splat[uint2(1, kAlbedoCells)], Splat[uint2(2, kAlbedoCells)], Splat[uint2(3, kAlbedoCells)]);
+		if (total.w > 0) {
+			const float3 frame = (float3)total.rgb / (float)total.w;
 			screen = float4(screen.a > 0 ? lerp(screen.rgb, frame, kScreenBlend) : frame, 1.0);
 		}
 		OutMap[int2(0, kAlbedoCells)] = screen;
