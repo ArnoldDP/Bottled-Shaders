@@ -439,24 +439,8 @@ void RadianceCascades::SetupResources()
 		Util::SetResourceName(srvRadianceMips[mip].get(), (viewName + " SRV").c_str());
 	}
 
-	// Ground albedo is averaged by GenerateMips down to 1x1, so it gets the full chain and a hand-made mip-0 UAV.
-	groundAlbedoMips = 1;
-	while ((std::max(outputSize[0], outputSize[1]) >> groundAlbedoMips) > 0)
-		++groundAlbedoMips;
-	texGroundAlbedo = MakeTexture(outputSize[0], outputSize[1], DXGI_FORMAT_R16G16B16A16_FLOAT, groundAlbedoMips, "RadianceCascades::GroundAlbedo", true);
-	{
-		D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {
-			.Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
-			.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D,
-			.Texture2D = { .MipSlice = 0 }
-		};
-		DX::ThrowIfFailed(device->CreateUnorderedAccessView(texGroundAlbedo->resource.get(), &uavDesc, uavGroundAlbedoMip0.put()));
-		Util::SetResourceName(uavGroundAlbedoMip0.get(), "RadianceCascades::GroundAlbedo UAV mip0");
-	}
-
-	// Albedo map: five fixed-point sums per world cell for the splat, and the ping-ponged running
-	// averages with one extra row for the screen-wide average.
-	texAlbedoSplat = MakeTexture(kAlbedoCells * 5, kAlbedoCells, DXGI_FORMAT_R32_UINT, 1, "RadianceCascades::AlbedoSplat");
+	// Albedo map: fixed-point splat sums per world cell plus a screen-totals row, and ping-ponged running averages plus a screen-average row.
+	texAlbedoSplat = MakeTexture(kAlbedoCells * 5, kAlbedoCells + 1, DXGI_FORMAT_R32_UINT, 1, "RadianceCascades::AlbedoSplat");
 	texAlbedoMap[0] = MakeTexture(kAlbedoCells, kAlbedoCells + 1, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceCascades::AlbedoMapA");
 	texAlbedoMap[1] = MakeTexture(kAlbedoCells, kAlbedoCells + 1, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, "RadianceCascades::AlbedoMapB");
 	albedoMapValid = false;
@@ -1065,9 +1049,9 @@ void RadianceCascades::Draw()
 		cb.TerrainHeightRange[0] = terrainShadows.cachedHeightmap->pos0.z;
 		cb.TerrainHeightRange[1] = terrainShadows.cachedHeightmap->pos1.z;
 	}
-	cb.GroundAlbedoMip = offscreenActive && settings.FarMeasureAlbedo && AlbedoMapReady() ? groundAlbedoMips - 1 : 0u;
+	cb.MeasureAlbedo = offscreenActive && settings.FarMeasureAlbedo && AlbedoMapReady() ? 1u : 0u;
 	const void* albedoWorld = nullptr;
-	if (cb.GroundAlbedoMip != 0) {
+	if (cb.MeasureAlbedo != 0) {
 		if (auto tes = RE::TES::GetSingleton())
 			albedoWorld = tes->GetRuntimeData2().worldSpace;
 		const auto camera = globals::game::frameBufferCached.GetCameraPosAdjust();
@@ -1156,18 +1140,16 @@ void RadianceCascades::Draw()
 			prepSkylighting ? skylighting.texProbeArray->srv.get() : nullptr,
 			prevDepthNormal->srv.get(),
 		};
-		const bool measureAlbedo = cb.GroundAlbedoMip != 0;
-		ID3D11UnorderedAccessView* uavs[] = { depthNormal->uav.get(), uavRadianceMips[0].get(), texDepthSlope->uav.get(), measureAlbedo ? uavGroundAlbedoMip0.get() : nullptr };
+		const bool measureAlbedo = cb.MeasureAlbedo != 0;
+		ID3D11UnorderedAccessView* uavs[] = { depthNormal->uav.get(), uavRadianceMips[0].get(), texDepthSlope->uav.get() };
 		context->CSSetShaderResources(0, 9, srvs);
 		context->CSSetShaderResources(76, 2, iblSRVs);
-		context->CSSetUnorderedAccessViews(0, 4, uavs, nullptr);
+		context->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
 		// Under dynamic resolution only the top-left WorkSize region is written; clear the rest so
 		// its stale contents never reach the mip chain.
 		if (workW < outputSize[0] || workH < outputSize[1]) {
 			const float zero[4] = {};
 			context->ClearUnorderedAccessViewFloat(uavRadianceMips[0].get(), zero);
-			if (measureAlbedo)
-				context->ClearUnorderedAccessViewFloat(uavGroundAlbedoMip0.get(), zero);
 		}
 		context->CSSetShader(prepCS.get(), nullptr, 0);
 		context->Dispatch((workW + 7) / 8, (workH + 7) / 8, 1);
@@ -1175,8 +1157,6 @@ void RadianceCascades::Draw()
 		context->CSSetShaderResources(76, 2, nullPair);
 		BuildRadianceMips();
 		if (measureAlbedo) {
-			context->GenerateMips(texGroundAlbedo->srv.get());
-
 			// Albedo map: splat this frame's surfaces into their world cells, then fold them into the running averages.
 			const UINT zero[4] = {};
 			context->ClearUnorderedAccessViewUint(texAlbedoSplat->uav.get(), zero);
@@ -1189,9 +1169,9 @@ void RadianceCascades::Draw()
 			unbind();
 
 			albedoMapCurrent ^= 1;
-			ID3D11ShaderResourceView* mapSRVs[] = { texAlbedoMap[albedoMapCurrent ^ 1]->srv.get(), texAlbedoSplat->srv.get(), texGroundAlbedo->srv.get() };
+			ID3D11ShaderResourceView* mapSRVs[] = { texAlbedoMap[albedoMapCurrent ^ 1]->srv.get(), texAlbedoSplat->srv.get() };
 			ID3D11UnorderedAccessView* mapUAVs[] = { texAlbedoMap[albedoMapCurrent]->uav.get() };
-			context->CSSetShaderResources(0, 3, mapSRVs);
+			context->CSSetShaderResources(0, 2, mapSRVs);
 			context->CSSetUnorderedAccessViews(0, 1, mapUAVs, nullptr);
 			context->CSSetShader(albedoMapCS.get(), nullptr, 0);
 			context->Dispatch((kAlbedoCells + 7) / 8, (kAlbedoCells + 1 + 7) / 8, 1);
@@ -1278,8 +1258,10 @@ void RadianceCascades::Draw()
 				srvs[13] = skylighting.texProbeArray->srv.get();
 			if (farActive && (top || c == 0))
 				srvs[14] = texFar->srv.get();
-			if (offscreenActive && (top || c == 0))
+			if (offscreenActive && (top || c == 0)) {
 				srvs[17] = texAlbedoMap[albedoMapCurrent]->srv.get();
+				srvs[19] = skylighting.texZenithOcclusion ? skylighting.texZenithOcclusion->srv.get() : nullptr;
+			}
 			if (terrainActive && (top || c == 0)) {
 				srvs[15] = terrainShadows.texHeightMap->srv.get();
 				srvs[16] = terrainShadows.IsShadowMapReady() ? terrainShadows.texShadowHeight->srv.get() : nullptr;
