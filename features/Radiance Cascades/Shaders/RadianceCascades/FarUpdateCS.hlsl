@@ -5,7 +5,7 @@
 //   sky    = sky visibility toward d (Skylighting's probe) * the game's directional ambient toward d
 //   bounce = the part of d hidden from the sky * sunlit surface radiance seen around d
 // The surfaces seen around d are found with short rays through Skylighting's sun visibility: a ray
-// that crosses sunlit air before running out ends on a surface the sun reaches. A cell in shade
+// that crosses sunlit air before running out ends on a surface the sun reaches (only rays heading down count). A cell in shade
 // (under an overhang, beside a cliff) so still gathers the sunlit ground beyond its own shadow.
 // Each surface faces back along the ray, tilted toward the sky, with the albedo the map holds for the cell.
 // Cells more than a cell below the terrain heightmap are never read and skip their rays.
@@ -52,7 +52,7 @@ float SunVisibility(int3 cellID)
 	const uint div = kSkyDims.x / FarDims.x;
 	const int3 base = (int3)(dtid * div + div / 2) - 1 - (int3)FarPhase();
 
-	[branch] if ((FarTerrain & kTerrainHeight) != 0)
+	[branch] if (TerrainBound != 0)
 	{
 		const float3 topMS = (float3(base.xy + 1.0, dtid.z * div + div)) / kSkyDims * kSkyVolumeSize - kSkyVolumeSize * 0.5 + SharedData::skylightingSettings.PosOffset.xyz;
 		const float3 topWS = topMS + FrameBuffer::CameraPosAdjust.xyz;
@@ -77,12 +77,16 @@ float SunVisibility(int3 cellID)
 
 	// Sunlit surface seen along each ray: the brightest sun visibility the ray crosses, times the
 	// sun's cosine on a surface facing back along the ray and tilted up toward the sky.
+	// Only rays heading down reach ground: level and climbing rays cross sunlit air between trunks and canopies, which a low sun would light as walls facing it.
 	const float3 L = SharedData::DirLightDirection.xyz;
 	const float3 centre = base + 1.0;
 	float rayLight[kRayCount];
 	[unroll] for (uint r = 0; r < kRayCount; ++r)
 	{
 		const float3 ray = kRays[r];
+		rayLight[r] = 0;
+		if (ray.z >= 0)
+			continue;
 		// Rays reach as far as the cell sees open sky above them, so they stop at the walls of a covered passage instead of crossing them.
 		const float3 tilt = normalize(ray + float3(0, 0, 1.001));
 		const float open = saturate(SphericalHarmonics::FuncProductIntegral(sky, SphericalHarmonics::EvaluateCosineLobe(tilt)) * Math::INV_PI);

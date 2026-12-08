@@ -125,7 +125,6 @@ struct RadianceCascades : public Feature
 		float InteriorScreenReach = 256.0f;  ///< Indoors, distance in game units past which screen rays leave light to the probes; 0 = whole screen.
 		float InteriorAmbientBounce = 0.0f;  ///< Share of the game's ambient term that bounces indoors.
 		float FarSky = 0.01f;                ///< Sky light in the far layer; leave at 0 while the game's ambient is kept.
-		bool FarTerrain = true;              ///< Rays leaving the screen continue over Terrain Shadows' heightmap.
 		bool FarMeasureAlbedo = true;        ///< Off-screen bounce takes the average albedo on screen; FarBounce is the fallback.
 		float TracedAmbient = 1.0f;          ///< Share of the ambient's occlusion taken from the environment traced through the cascades; 0 keeps plain AO.
 		bool ReplaceAmbient = true;          ///< The game's flat ambient gives way to the traced light, down to the kept shares below.
@@ -199,7 +198,7 @@ private:
 		float MultiBounce;
 		uint DetailAO;
 		float DetailAOHistory;
-		uint FarTerrain;
+		uint TerrainBound;
 		uint MeasureAlbedo;
 		float TerrainHeightRange[2];
 		float InteriorReach;
@@ -222,8 +221,8 @@ private:
 	void SetupFarResources();
 	/// Whether the far layer can be built this frame: enabled, outdoors, with Skylighting's probes.
 	bool FarLayerActive() const;
-	/// Whether off-screen rays can be traced over the terrain this frame: enabled, outdoors, with a heightmap for the worldspace.
-	bool TerrainTraceActive() const;
+	/// Whether Terrain Shadows' heightmap for this worldspace is ready for the far layer: outdoors, Terrain Shadows loaded.
+	bool TerrainHeightmapReady() const;
 	/// Creates the interior layer's cache buffers, probe records and face textures.
 	void SetupInteriorResources();
 	/// Whether the interior layer runs this frame: indoors, enabled, shaders compiled.
