@@ -35,7 +35,6 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	FarLayer,
 	FarBounce,
 	FarSky,
-	FarTerrain,
 	FarMeasureAlbedo,
 	TracedAmbient,
 	ReplaceAmbient,
@@ -322,11 +321,6 @@ void RadianceCascades::DrawSettings()
 		ImGui::Text("%s", T(TKEY("far_enabled_tooltip"), "Light from beyond the screen-space reach, from probes on Skylighting's grid. Needs Skylighting; outdoors only."));
 	if (settings.Enabled && settings.FarLayer && !globals::features::skylighting.loaded)
 		ImGui::TextColored(ImGui::GetStyle().Colors[ImGuiCol_PlotHistogram], "%s", T(TKEY("far_needs_skylighting"), "Far layer inactive: Skylighting is not loaded."));
-	ImGui::Checkbox(T(TKEY("far_terrain"), "Trace Terrain"), &settings.FarTerrain);
-	if (auto _tt = Util::HoverTooltipWrapper())
-		ImGui::Text("%s", T(TKEY("far_terrain_tooltip"), "Rays that leave the screen continue over the terrain heightmap from Terrain Shadows, so sunlit slopes and ground off screen light shaded surfaces such as the underside of a cliff. Outdoors only; needs a heightmap for the worldspace."));
-	if (settings.Enabled && settings.FarTerrain && !Util::IsInterior() && !TerrainTraceActive())
-		ImGui::TextColored(ImGui::GetStyle().Colors[ImGuiCol_PlotHistogram], "%s", T(TKEY("far_terrain_inactive"), "Terrain tracing inactive: Terrain Shadows is not loaded or has no heightmap for this worldspace."));
 	ImGui::Checkbox(T(TKEY("far_measure_albedo"), "Measure Albedo From Screen"), &settings.FarMeasureAlbedo);
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("far_measure_albedo_tooltip"), "Light bounced in from off screen takes the colour the ground had where the camera saw it, so a snowfield keeps bouncing white light after you turn away and dark rock stays dark. Places not seen yet use the average colour on screen. Bounce Albedo is used when this is off."));
@@ -844,10 +838,10 @@ bool RadianceCascades::FarLayerActive() const
 	       skylighting.loaded && skylighting.texProbeArray && skylighting.texShadowVisibility;
 }
 
-bool RadianceCascades::TerrainTraceActive() const
+bool RadianceCascades::TerrainHeightmapReady() const
 {
 	auto& terrainShadows = globals::features::terrainShadows;
-	return settings.FarTerrain && !Util::IsInterior() && terrainShadows.loaded && terrainShadows.IsHeightMapReady() &&
+	return !Util::IsInterior() && terrainShadows.loaded && terrainShadows.IsHeightMapReady() &&
 	       terrainShadows.texHeightMap && terrainShadows.texHeightMap->srv;
 }
 
@@ -1041,15 +1035,13 @@ void RadianceCascades::Draw()
 	cb.FarBounce = settings.FarBounce;
 	cb.FarSky = settings.FarSky;
 	auto& terrainShadows = globals::features::terrainShadows;
-	const bool terrainActive = TerrainTraceActive();
-	const bool sunProbes = terrainActive && globals::features::skylighting.loaded && globals::features::skylighting.texShadowVisibility;
-	const bool offscreenActive = farActive || terrainActive;
-	cb.FarTerrain = (terrainActive ? 1u : 0u) | (sunProbes ? 2u : 0u);
+	const bool terrainActive = farActive && TerrainHeightmapReady();
+	cb.TerrainBound = terrainActive ? 1u : 0u;
 	if (terrainActive) {
 		cb.TerrainHeightRange[0] = terrainShadows.cachedHeightmap->pos0.z;
 		cb.TerrainHeightRange[1] = terrainShadows.cachedHeightmap->pos1.z;
 	}
-	cb.MeasureAlbedo = offscreenActive && settings.FarMeasureAlbedo && AlbedoMapReady() ? 1u : 0u;
+	cb.MeasureAlbedo = farActive && settings.FarMeasureAlbedo && AlbedoMapReady() ? 1u : 0u;
 	const void* albedoWorld = nullptr;
 	if (cb.MeasureAlbedo != 0) {
 		if (auto tes = RE::TES::GetSingleton())
@@ -1258,16 +1250,8 @@ void RadianceCascades::Draw()
 				srvs[13] = skylighting.texProbeArray->srv.get();
 			if (farActive && (top || c == 0))
 				srvs[14] = texFar->srv.get();
-			if (offscreenActive && (top || c == 0)) {
-				srvs[17] = texAlbedoMap[albedoMapCurrent]->srv.get();
+			if (farActive && (top || c == 0))
 				srvs[19] = skylighting.texZenithOcclusion ? skylighting.texZenithOcclusion->srv.get() : nullptr;
-			}
-			if (terrainActive && (top || c == 0)) {
-				srvs[15] = terrainShadows.texHeightMap->srv.get();
-				srvs[16] = terrainShadows.IsShadowMapReady() ? terrainShadows.texShadowHeight->srv.get() : nullptr;
-				if (sunProbes)
-					srvs[18] = globals::features::skylighting.texShadowVisibility->srv.get();
-			}
 			if (!top)
 				srvs[20] = texCascadeShare[write ^ 1]->srv.get();
 			ID3D11UnorderedAccessView* uavs[] = { texCascade[write]->uav.get(), texCascadeMoment[write]->uav.get(), ambientActive ? texCascadeEnv[write]->uav.get() : nullptr,

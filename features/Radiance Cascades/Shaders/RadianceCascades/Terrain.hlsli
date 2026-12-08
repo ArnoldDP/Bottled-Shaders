@@ -1,6 +1,5 @@
-// Off-screen light from the terrain: rays that leave the screen continue over Terrain Shadows'
-// heightmap, and the ground they reach is lit by the sun (terrain shadow, Skylighting's sun probes,
-// the slope's own angle) and the game's ambient, with an albedo measured from the screen.
+// Terrain heightmap and bounce lighting shared by the far layer (FarUpdateCS): Terrain Shadows' heightmap,
+// the sun and ambient that light bounce surfaces, and the albedo measured from the screen.
 // Include after Common.hlsli with TerrainHeight and AlbedoMap declared and
 // TERRAIN_SHADOW_REGISTER defined.
 
@@ -17,12 +16,6 @@
 #if defined(PHYSICAL_SKY)
 #	include "PhysicalSky/Common.hlsli"
 #endif
-
-static const uint kTerrainSteps = 12;
-static const float kTerrainFirstStep = 64.0;
-static const float kTerrainStepGrowth = 1.5;    // 12 steps reach about 8000 game units
-static const float kTerrainHitDepth = 24.0;     // how far below the heightfield a sample must be to count as a hit
-static const float kTerrainStartDepth = 128.0;  // depth below it over which an origin's trace fades out, since it is under a bridge or in a cave
 
 // Linear albedo off-screen light bounces from: the smoothed screen-wide average (one value everywhere, so rays never pick up per-cell contrast), or Bounce Albedo when not measured.
 float3 BounceAlbedoAt(float3 positionMS)
@@ -46,49 +39,6 @@ float TerrainHeightAt(float2 xyWS)
 	return lerp(TerrainHeightRange.x, TerrainHeightRange.y, TerrainHeight.SampleLevel(samplerLinearClamp, uv, 0));
 }
 
-float3 TerrainNormalAt(float2 xyWS, float spacing)
-{
-	float2 dims;
-	TerrainHeight.GetDimensions(dims.x, dims.y);
-	const float2 texel = max(abs(1.0 / (SharedData::terraOccSettings.Scale.xy * dims)), spacing);
-	const float4 h = float4(
-		TerrainHeightAt(xyWS + float2(texel.x, 0)), TerrainHeightAt(xyWS - float2(texel.x, 0)),
-		TerrainHeightAt(xyWS + float2(0, texel.y)), TerrainHeightAt(xyWS - float2(0, texel.y)));
-	if (any(h < -1e8))
-		return float3(0, 0, 1);
-	return normalize(float3((h.y - h.x) / (2.0 * texel.x), (h.w - h.z) / (2.0 * texel.y), 1.0));
-}
-
-// Marches from originWS, lifted onto the heightfield when below it, along directionWS with growing steps; on a hit, hitWS is the surface point
-// between the last sample above the heightfield and the first one below it. weight fades the trace out as the origin sinks under the heightfield;
-// stepJitter in [0, 1) shifts the steps by up to one growth factor so the hit's jumps between ridges dither out over frames.
-bool TraceTerrain(float3 originWS, float3 directionWS, float stepJitter, out float3 hitWS, out float weight)
-{
-	hitWS = 0;
-	const float startGap = originWS.z - TerrainHeightAt(originWS.xy);
-	weight = saturate(1.0 + startGap / kTerrainStartDepth);
-	if (weight <= 0)
-		return false;
-	originWS.z -= min(startGap, 0.0);
-	float previousGap = max(startGap, 0.0);
-	float previousT = 0;
-	float t = kTerrainFirstStep * pow(kTerrainStepGrowth, -stepJitter);
-	[loop] for (uint i = 0; i < kTerrainSteps; ++i)
-	{
-		const float3 p = originWS + directionWS * t;
-		const float gap = p.z - TerrainHeightAt(p.xy);
-		if (gap < -kTerrainHitDepth) {
-			hitWS = originWS + directionWS * lerp(previousT, t, saturate(previousGap / (previousGap - gap)));
-			hitWS.z = TerrainHeightAt(hitWS.xy);
-			return true;
-		}
-		previousGap = max(gap, 0.0);
-		previousT = t;
-		t *= kTerrainStepGrowth;
-	}
-	return false;
-}
-
 float3 SunLight()
 {
 	float3 sun = Color::DirectionalLight(SharedData::DirLightColor.rgb);
@@ -107,16 +57,6 @@ float3 SceneAmbient(float3 n, float3 positionMS)
 		ambient = ImageBasedLighting::GetDiffuseIBL(ambient, -n, positionMS);
 #endif
 	return ambient;
-}
-
-// Linear radiance leaving terrain with normal n, on the same scale as the lit scene the cascades
-// sample: albedo times the sun on the slope and the game's ambient (the share of it that bounces).
-// sunVisibility is the terrain shadow times Skylighting's sun probes over the hit's footprint.
-float3 TerrainRadiance(float3 n, float3 positionMS, float sunVisibility, float3 albedo)
-{
-	const float sun = saturate(dot(n, SharedData::DirLightDirection.xyz)) * sunVisibility;
-	const float3 light = SunLight() * sun + SceneAmbient(n, positionMS) * AmbientBounce;
-	return ColorManagement::SceneToLinear(light) * albedo;
 }
 
 #endif

@@ -59,7 +59,7 @@ cbuffer RCPerPass : register(b1)
 	uint DetailAO;          // 1 when the full-resolution traced AO (CORTAO) is bound for the upsample
 	float DetailAOHistory;  // share of last frame's traced AO kept; 0 without usable history
 
-	uint FarTerrain;            // kTerrainHeight, kTerrainSunProbes: what the off-screen terrain trace has bound
+	uint TerrainBound;          // 1 when Terrain Shadows' heightmap is bound, so the far layer can skip cells under the ground
 	uint MeasureAlbedo;         // 1 when the albedo map is measured from the screen, 0 when the Bounce Albedo setting stands in
 	float2 TerrainHeightRange;  // world z of heightmap values 0 and 1
 
@@ -74,8 +74,6 @@ static const float kSkyViewZ = 1e7;
 static const float kFirstPersonDepth = 16.5;  // view depth below which a pixel is the first-person body or weapon; mirrors LightLimitFix::CONTACT_SHADOW_FIRST_PERSON_MAX_DEPTH
 static const uint kEnvSkylighting = 1;
 static const uint kEnvIBL = 2;
-static const uint kTerrainHeight = 1;
-static const uint kTerrainSunProbes = 2;
 static const uint3 kSkyDims = uint3(256, 256, 128);                // Mirrors Skylighting::ARRAY_DIM.
 static const float3 kSkyVolumeSize = 10000.0 * float3(1, 1, 0.5);  // Mirrors Skylighting::ARRAY_SIZE.
 

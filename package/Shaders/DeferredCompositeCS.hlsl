@@ -235,10 +235,6 @@ float4 SampleRcSkin(uint2 pixCoord, out float3 ambient)
 #	if defined(DYNAMIC_CUBEMAPS)
 	needsSkylighting = needsCubemapSpecular;
 #	endif
-#	if defined(RADIANCE_CASCADES) && defined(IBL)
-	if (rcActive && SharedData::iblSettings.EnableIBL)
-		needsSkylighting = true;
-#	endif
 	sh2 skylightingSH = 0;
 	// Normal-biased, like forward Lighting.hlsl: a reflection-vector bias slides along grazing surfaces and shows the probe grid.
 	[branch] if (needsSkylighting)
@@ -279,46 +275,11 @@ float4 SampleRcSkin(uint2 pixCoord, out float3 ambient)
 		if (replaceAmbient)
 			ambientVisibility *= lerp(SharedData::radianceCascadesSettings.AmbientKept, 1.0, masks2.y);
 
-		float3 directionalAmbientColor = 0;
-
-#	if defined(IBL)
-		if (iblLit) {
-			float3 vanillaDALC = Color::Ambient(max(0, SharedData::GetAmbient(normalWS)));
-
-#		if defined(SKYLIGHTING)
-			float skylightingDiffuse = Skylighting::EvaluateDiffuse(skylightingSH, normalWS, Skylighting::GetFadeOutFactor(positionMS));
-			directionalAmbientColor = ImageBasedLighting::GetDiffuseIBLOccluded(vanillaDALC, -normalWS, skylightingDiffuse, positionWS.xyz) * albedo;
-#		else
-			directionalAmbientColor = ImageBasedLighting::GetDiffuseIBL(vanillaDALC, -normalWS, positionWS.xyz) * albedo;
-#		endif
-
-			directionalAmbientColor = Color::RGBToYCoCg(directionalAmbientColor);
-			directionalAmbientColor.x = MasksTexture[dispatchID.xy].z;
-			directionalAmbientColor = Color::YCoCgToRGB(directionalAmbientColor);
-			directionalAmbientColor = max(0, directionalAmbientColor);
-		} else
-#	endif
-		{
-			directionalAmbientColor = Color::Ambient(max(0, SharedData::GetAmbient(normalWS)));
-			directionalAmbientColor *= albedo;
-
-			directionalAmbientColor = Color::RGBToYCoCg(directionalAmbientColor);
-			directionalAmbientColor.x = MasksTexture[dispatchID.xy].z;
-			directionalAmbientColor = Color::YCoCgToRGB(directionalAmbientColor);
-			directionalAmbientColor = max(0, directionalAmbientColor);
-		}
-
-		float maxScale = 1.0;
-		if (directionalAmbientColor.x > 0.0)
-			maxScale = min(maxScale, diffuseColor.x / directionalAmbientColor.x);
-		if (directionalAmbientColor.y > 0.0)
-			maxScale = min(maxScale, diffuseColor.y / directionalAmbientColor.y);
-		if (directionalAmbientColor.z > 0.0)
-			maxScale = min(maxScale, diffuseColor.z / directionalAmbientColor.z);
-		directionalAmbientColor *= maxScale;
-
-		// What remains is direct light, already shadowed by its own shadow maps; AO only occludes the ambient.
-		diffuseColor = max(0.0, diffuseColor - directionalAmbientColor);
+		// The ambient's share of the diffuse target is its luminance (Masks.z) over the target's, split off with the target's own colour so no chroma is left behind as direct light.
+		const float diffuseLuma = Color::RGBToYCoCg(diffuseColor).x;
+		const float ambientShare = diffuseLuma > 0.0 ? saturate(MasksTexture[dispatchID.xy].z / diffuseLuma) : 0.0;
+		float3 directionalAmbientColor = diffuseColor * ambientShare;
+		diffuseColor -= directionalAmbientColor;
 #	if defined(CAPSULE_SHADOWS)
 		diffuseColor = ColorManagement::SceneColor::ScaleByLinear(diffuseColor, capsuleVisibility.y);
 #	endif
