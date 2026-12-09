@@ -24,6 +24,7 @@
 #include "Features/InteriorSun.h"
 #include "Features/LinearLighting.h"
 #include "Features/PerformanceOverlay.h"
+#include "Features/PhysicalWater.h"
 #include "Features/PostProcessing.h"
 #include "Features/PostProcessing/HistogramAutoExposure.h"
 #include "Features/ProceduralNightSky.h"
@@ -1592,6 +1593,9 @@ void State::ModifyShaderLookup(const RE::BSShader& a_shader, uint& a_vertexDescr
 							   (uint32_t)SIE::ShaderCache::WaterShaderFlags::Interior);
 				a_vertexDescriptor &= flags;
 				a_pixelDescriptor &= flags;
+
+				if (globals::features::physicalWater.loaded)
+					a_pixelDescriptor = PhysicalWater::CollapsePixelLookup(a_pixelDescriptor);
 			}
 			break;
 		case RE::BSShader::Type::Effect:
@@ -1626,8 +1630,14 @@ void State::ModifyShaderLookup(const RE::BSShader& a_shader, uint& a_vertexDescr
 
 uint32_t State::GetRuntimePixelBits(const RE::BSShader& a_shader)
 {
+	if (a_shader.shaderType.get() != RE::BSShader::Type::Water)
+		return 0u;
 	// Water's pixel stage branches on Wading at runtime; losing the bit skips the wading displacement without any error.
-	return a_shader.shaderType.get() == RE::BSShader::Type::Water ? static_cast<uint32_t>(SIE::ShaderCache::WaterShaderFlags::Wading) : 0u;
+	uint32_t bits = static_cast<uint32_t>(SIE::ShaderCache::WaterShaderFlags::Wading);
+	// Physical Water's light-pass pixel shader serves every light count and reads it from the technique.
+	if (globals::features::physicalWater.loaded)
+		bits |= PhysicalWater::kWaterTechniqueMask;
+	return bits;
 }
 
 bool State::PerfEventsConsumed() const
