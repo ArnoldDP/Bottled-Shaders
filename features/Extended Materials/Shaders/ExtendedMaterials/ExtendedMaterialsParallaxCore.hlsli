@@ -54,11 +54,7 @@
 		float2 resultCoords = coords;
 
 #if defined(LANDSCAPE) && defined(TRUE_PBR)
-		[branch] if (scale <= 0.001) {
-			if (SharedData::extendedMaterialSettings.EnableHeightBlending) {
-				float unusedHeight = GetTerrainHeight(coords, mipLevel, params, 1.0, w1, w2, sharedOffset, weights);
-			}
-		} else
+		[branch] if (scale > 0.001)
 #elif !defined(LANDSCAPE)
 		[branch] if (scale > 0.001)
 #endif
@@ -195,56 +191,40 @@
 				float tFar = pt2.x;
 				float fFar = pt2.y - tFar;
 
-				// Binary search on f(t) = h(t) - t before secant.
-				[loop] for (uint c = 0; c < contactIters; c++)
+				// Binary search on f(t) = h(t) - t (contactIters steps), then one secant step. One loop
+				// shares a single height lookup between both, which on terrain is the whole all-layer
+				// sample and a large share of the shader's compile time.
+				[loop] for (uint c = 0; c <= contactIters; c++)
 				{
-					float tMid = 0.5 * (tNear + tFar);
-					float2 midCoords = coords.xy + parallaxDir * (((1.0 - tMid) * -maxHeight) + minHeight);
-					float hMid;
-#if defined(LANDSCAPE)
-					hMid = GetTerrainHeight(midCoords, mipLevel, params, marchHeightBlendFactor, w1, w2, sharedOffset, weights) * terrainHeightNormMul + 0.5;
-#else
-					hMid = tex.SampleLevel(texSampler, midCoords, mipLevel)[channel];
-					hMid = AdjustDisplacementNormalized(hMid, params);
-#endif
-					float fMid = hMid - tMid;
-					[branch] if (fMid >= 0.0)
+					float tProbe;
+					[branch] if (c < contactIters)
 					{
-						tNear = tMid;
-						fNear = fMid;
+						tProbe = 0.5 * (tNear + tFar);
 					}
 					else
 					{
-						tFar = tMid;
-						fFar = fMid;
+						float denominator = fNear - fFar;
+						float r = abs(denominator) > EPSILON_DIVISION ? saturate(fNear / denominator) : 0.5;
+						tProbe = lerp(tNear, tFar, r);
 					}
-				}
-
-				// Secant step on f(t) = h(t) - t.
-				{
-					float denominator = fNear - fFar;
-					float r = abs(denominator) > EPSILON_DIVISION ? saturate(fNear / denominator) : 0.5;
-					float tSecant = lerp(tNear, tFar, r);
-					float2 secantCoords = coords.xy + parallaxDir * (((1.0 - tSecant) * -maxHeight) + minHeight);
-
-					float hSecant;
+					float2 probeCoords = coords.xy + parallaxDir * (((1.0 - tProbe) * -maxHeight) + minHeight);
+					float hProbe;
 #if defined(LANDSCAPE)
-					hSecant = GetTerrainHeight(secantCoords, mipLevel, params, marchHeightBlendFactor, w1, w2, sharedOffset, weights) * terrainHeightNormMul + 0.5;
+					hProbe = GetTerrainHeight(probeCoords, mipLevel, params, marchHeightBlendFactor, w1, w2, sharedOffset, weights) * terrainHeightNormMul + 0.5;
 #else
-					hSecant = tex.SampleLevel(texSampler, secantCoords, mipLevel)[channel];
-					hSecant = AdjustDisplacementNormalized(hSecant, params);
+					hProbe = tex.SampleLevel(texSampler, probeCoords, mipLevel)[channel];
+					hProbe = AdjustDisplacementNormalized(hProbe, params);
 #endif
-
-					float fSecant = hSecant - tSecant;
-					[branch] if (fSecant >= 0.0)
+					float fProbe = hProbe - tProbe;
+					[branch] if (fProbe >= 0.0)
 					{
-						tNear = tSecant;
-						fNear = fSecant;
+						tNear = tProbe;
+						fNear = fProbe;
 					}
 					else
 					{
-						tFar = tSecant;
-						fFar = fSecant;
+						tFar = tProbe;
+						fFar = fProbe;
 					}
 				}
 
@@ -257,12 +237,17 @@
 			float2 finalCoords = parallaxDir * offset + coords.xy;
 #if defined(LANDSCAPE)
 			finalCoords = lerp(finalCoords, coords.xy, nearBlendToFar * nearBlendToFar);
-			if (SharedData::extendedMaterialSettings.EnableHeightBlending) {
-				float unusedHeight = GetTerrainHeight(finalCoords, mipLevel, params, 1.0, w1, w2, sharedOffset, weights);
-			}
 #endif
 			resultCoords = finalCoords;
 		}
+
+#if defined(LANDSCAPE)
+		// Height-blended layer weights at the final coordinates: the marched ones when parallax ran,
+		// the input ones on flat terrain. One call site for both keeps the all-layer lookup inlined once.
+		if (SharedData::extendedMaterialSettings.EnableHeightBlending) {
+			float unusedHeight = GetTerrainHeight(resultCoords, mipLevel, params, 1.0, w1, w2, sharedOffset, weights);
+		}
+#endif
 
 		return resultCoords;
 	}

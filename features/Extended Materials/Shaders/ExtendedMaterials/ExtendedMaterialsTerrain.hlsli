@@ -406,20 +406,22 @@
 
 	// Soft shadow along light L, marched like the object path: up to four taps toward the
 	// light, summed with the same 4/tapCount strength so terrain and meshes match.
+	// [loop], not [unroll]: each tap inlines the whole all-layer height lookup, so unrolled taps
+	// multiply this function's share of the terrain shader's compile time.
 	float TerrainParallaxSoftShadow(PS_INPUT input, float2 coords, float mipLevel, float3 L, float sh0, uint tapCount, float noise, DisplacementParams params[TERRAIN_LAYER_COUNT], StochasticOffsets sharedOffset)
 	{
 		float shadowStrength = ShadowIntensity * (4.0 / tapCount);
 		float2 rayDir = L.xy * 0.1;
 		float4 multipliers = rcp(float4(1, 2, 3, 4) + noise);
 		float occlusion = 0.0;
-		[unroll] for (uint i = 0; i < 4; i++)
+		const uint taps = min(tapCount, 4u);
+		[loop] for (uint i = 0; i < taps; i++)
 		{
-			[branch] if (i < tapCount && occlusion * shadowStrength < 1.0)
-			{
-				float weightsScratch[TERRAIN_LAYER_COUNT] = TERRAIN_LAYER_ZEROS;
-				float shi = TERRAIN_HEIGHT_AT(coords + rayDir * multipliers[i], mipLevel, weightsScratch);
-				occlusion += max(0, shi - sh0);
-			}
+			if (occlusion * shadowStrength >= 1.0)
+				break;
+			float weightsScratch[TERRAIN_LAYER_COUNT] = TERRAIN_LAYER_ZEROS;
+			float shi = TERRAIN_HEIGHT_AT(coords + rayDir * multipliers[i], mipLevel, weightsScratch);
+			occlusion += max(0, shi - sh0);
 		}
 		return 1.0 - saturate(occlusion * shadowStrength);
 	}
