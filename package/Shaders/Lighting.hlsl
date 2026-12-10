@@ -1115,6 +1115,10 @@ bool UseSkylightingShadowVisibility()
 #		include "NightEye/NightEye.hlsli"
 #	endif
 
+#	if defined(PHYSICAL_WATER)
+#		include "PhysicalWater/MeshCover.hlsli"
+#	endif
+
 #	if defined(FUR_SHELLS) && !defined(FUR_SHELLS_DEPTH)
 [earlydepthstencil]
 #	endif
@@ -2038,6 +2042,11 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		if !(defined(TREE_ANIM) || defined(LODOBJECTSHD) || defined(LODOBJECTS))
 	alpha *= input.Color.w;
 #		endif  // !(defined(TREE_ANIM) || defined(LODOBJECTSHD) || defined(LODOBJECTS))
+#		if defined(PHYSICAL_WATER)
+	// Rapids foam the flow simulation draws instead
+	[branch] if (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::ShallowWaterMesh)
+		alpha *= 1.0 - PhysicalWater::GetMeshCover(input.WorldPosition.xyz);
+#		endif
 #		if defined(DO_ALPHA_TEST)
 #			if defined(DEPTH_WRITE_DECALS)
 	if (alpha - 0.0156862754 < 0) {
@@ -4079,6 +4088,11 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #			if !(defined(TREE_ANIM) || defined(LODOBJECTSHD) || defined(LODOBJECTS))
 	alpha *= input.Color.w;
 #			endif  // !(defined(TREE_ANIM) || defined(LODOBJECTSHD) || defined(LODOBJECTS))
+#			if defined(PHYSICAL_WATER)
+	// Rapids foam the flow simulation draws instead
+	[branch] if (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::ShallowWaterMesh)
+		alpha *= 1.0 - PhysicalWater::GetMeshCover(input.WorldPosition.xyz);
+#			endif
 #			if defined(DO_ALPHA_TEST)
 #				if defined(DEPTH_WRITE_DECALS)
 	if (alpha - 0.0156862754 < 0) {
