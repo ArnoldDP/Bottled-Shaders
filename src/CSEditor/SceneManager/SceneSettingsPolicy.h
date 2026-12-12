@@ -80,6 +80,9 @@ namespace SceneSettingsPolicy
 		{ "ImageBasedLighting" },
 		{ "LinearLighting" },
 		{ "PhysicalSky" },
+		// The water's colour and clarity belong to the place; its waves and quality stay global
+		{ "PhysicalWater", "Turbidity" },
+		{ "PhysicalWater", "WaterTint" },
 		{ "PostProcessing" },
 		{ "RadianceCascades" },
 		{ "ScreenSpaceShadows" },
